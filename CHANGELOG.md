@@ -1,3 +1,9 @@
+## v0.5.2 (2026-12-03)
+
+### Fix
+
+- **catalog**: keep RFC 3986 pchar literal in local href paths (#389)
+
 ## v0.5.1 (2026-11-26)
 
 ### Feat
