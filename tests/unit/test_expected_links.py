@@ -12,6 +12,7 @@ from urllib.parse import quote
 import pytest
 
 from rashid_core import ValidationOptions, validate
+from rashid_core._href import relative_href
 from rashid_core.api import STRUCTURAL_RELS, CatalogGraph, expected_links
 from rashid_core.model import Severity
 from rashid_core.rules.links import RequiredLinksRule, StructuralLinkTypeRule
@@ -142,6 +143,8 @@ def test_mirror_paths_are_not_encoded_twice(catalog: CatalogBuilder) -> None:
     child.target.kind = "unknown"
     assert expected_links(graph, child.target) == ()
     assert child.target.path == PurePosixPath("my%20roads/collection.json")
+    child.target.path = PurePosixPath("a%3Db/collection.json")
+    assert graph.href_path(child.target) == child.target.path
 
 
 @pytest.mark.parametrize("contents", ['{"note": "not STAC"}', "invalid JSON"])
@@ -162,3 +165,66 @@ def test_rebuild_ignores_unknown_children(catalog: CatalogBuilder, contents: str
     assert not [
         finding for finding in findings if finding.rule_id in ("PTL-LNK-002", "PTL-LNK-006")
     ]
+
+
+def test_hive_partition_href_keeps_literal_equals(catalog: CatalogBuilder) -> None:
+    catalog.collection("tiles").item("quadkey_prefix=00")
+    graph = CatalogGraph.load(catalog.write())
+    collection = next(graph.iter("collection"))
+    item = next(link for link in expected_links(graph, collection) if link.rel == "item")
+    assert item.href == "./quadkey_prefix=00/quadkey_prefix=00.json"
+
+
+@pytest.mark.parametrize(
+    ("name", "spelling"),
+    [
+        *((f"a{char}b", f"a{char}b") for char in "!$&'()*+,;=:@"),
+        ("a b", "a%20b"),
+        ("a#b", "a%23b"),
+        ("a?b", "a%3Fb"),
+        ("a%b", "a%25b"),
+        ("été", "%C3%A9t%C3%A9"),
+    ],
+)
+def test_href_path_encodes_only_non_pchar(
+    catalog: CatalogBuilder, name: str, spelling: str
+) -> None:
+    graph = CatalogGraph.load(catalog.write())
+    assert graph.root is not None
+    graph.root.path = PurePosixPath(f"{name}/catalog.json")
+    assert graph.href_path(graph.root) == PurePosixPath(f"{spelling}/catalog.json")
+
+
+@pytest.mark.parametrize(
+    ("source", "href"),
+    [("catalog.json", "./a:b/collection.json"), ("x/catalog.json", "../a:b/collection.json")],
+)
+def test_colon_segment_href_stays_relative(catalog: CatalogBuilder, source: str, href: str) -> None:
+    graph = CatalogGraph.load(catalog.write())
+    assert graph.root is not None
+    graph.root.path = PurePosixPath("a:b/collection.json")
+    target = str(graph.href_path(graph.root))
+    assert relative_href(source, target) == href
+
+
+def test_encoded_and_literal_equals_resolve_alike(catalog: CatalogBuilder) -> None:
+    catalog.collection("tiles").item("quadkey_prefix=00")
+    root = catalog.write()
+    options = ValidationOptions(structural=False, extensions=False, data=False)
+    collection_path = root / "tiles" / "collection.json"
+    for spelling in ("quadkey_prefix=00", "quadkey_prefix%3D00"):
+        href = f"./{spelling}/{spelling}.json"
+        data = json.loads(collection_path.read_text(encoding="utf-8"))
+        for link in data["links"]:
+            if link["rel"] == "item":
+                link["href"] = href
+        collection_path.write_text(json.dumps(data), encoding="utf-8")
+        graph = CatalogGraph.load(root)
+        collection = next(graph.iter("collection"))
+        item = next(graph.iter("item"))
+        assert graph.resolve_structural_link(collection, href) == (True, item)
+        assert not [
+            finding.rule_id
+            for finding in validate(root, options=options).findings
+            if finding.rule_id.startswith(("PTL-LNK", "PTL-FIL"))
+        ]

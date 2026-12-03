@@ -434,7 +434,8 @@ class CatalogGraph:
         return (
             node.path
             if self.base_url is not None
-            else PurePosixPath(quote(str(node.path), safe="/"))
+            # RFC 3986 pchar: keep sub-delims, ":" and "@" literal in each segment.
+            else PurePosixPath(quote(str(node.path), safe="/!$&'()*+,;=:@"))
         )
 
     def local_path(self, from_node: Node, href: str) -> PurePosixPath | None:
