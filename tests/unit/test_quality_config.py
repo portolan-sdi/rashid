@@ -236,7 +236,21 @@ def test_ci_runs_the_gate_selftest_on_linux() -> None:
     ci = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
     job = ci["jobs"]["guardrail-selftest"]
     assert job["runs-on"] == "ubuntu-latest"
-    assert not job.get("if")
+    assert job["needs"] == "changes"
+    assert " ".join(job["if"].split()) == (
+        "github.event_name == 'schedule' || "
+        "github.event_name == 'workflow_dispatch' || "
+        "needs.changes.outputs.gate-config == 'true'"
+    )
+    changes = ci["jobs"]["changes"]
+    assert changes["outputs"]["gate-config"] == "${{ steps.filter.outputs.gate-config }}"
+    filter_step = next(step for step in changes["steps"] if step.get("id") == "filter")
+    assert yaml.safe_load(filter_step["with"]["filters"])["gate-config"] == [
+        "pyproject.toml",
+        ".pre-commit-config.yaml",
+        "scripts/gate_*",
+        ".github/workflows/**",
+    ]
     assert not job.get("continue-on-error", False)
     steps = job["steps"]
     setup = next(

@@ -8,7 +8,7 @@ __pycache__/
 .coverage.*
 .serena/
 .code-review-graph/
-.claude/
+.claude/settings.local.json
 coverage.xml
 # Seeded scenarios and profiler output (scripts/profile.py)
 .cache/

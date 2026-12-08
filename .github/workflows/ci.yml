@@ -17,18 +17,41 @@ on:
     # these checks; without that, a stacked pull request shows green
     # having run none of them.
   schedule:
-    # Distinct minute so the fleet doesn't fire at once.
-    - cron: "19 2 * * *"
+    # The caller must trigger the weekly full matrix and guardrail self-test.
+    - cron: "19 2 * * 1"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Each non-PR run gets its own group so pending main runs also survive.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      gate-config: ${{ steps.filter.outputs.gate-config }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: filter
+        with:
+          filters: |
+            gate-config:
+              - 'pyproject.toml'
+              - '.pre-commit-config.yaml'
+              - 'scripts/gate_*'
+              - '.github/workflows/**'
+
   ci:
     # v1 is a moving major tag: every merge to ops main that passes its
     # checks moves it (portolan-ops#203), so changes arrive here without a
@@ -58,6 +81,11 @@ jobs:
       codecov: false
 
   guardrail-selftest:
+    needs: changes
+    if: >-
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch' ||
+      needs.changes.outputs.gate-config == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
