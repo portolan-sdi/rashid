@@ -1,3 +1,3 @@
 # portolan-spec commit the vendored fixtures were built from.
 # Regenerate with: uv run python scripts/vendor_spec_fixtures.py
-ef20d12a44283b24864bd85649dbd99818ed9128
+8181e74b8810f73bc128107e600084326fce4bb4
