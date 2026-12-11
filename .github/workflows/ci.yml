@@ -91,6 +91,15 @@ jobs:
           && format('runs-on={0}/runner=16cpu-linux-x64', github.run_id)
           || 'ubuntu-latest'
         }}
+      runner-windows: >-
+        ${{
+          vars.RUNSON_ENABLED == 'true'
+          && (!github.event.pull_request
+              || github.event.pull_request.head.repo.full_name
+                 == github.repository)
+          && format('runs-on={0}/family=c8i+m8i+c7i+m7i/cpu=16/image=windows25-full-x64', github.run_id)
+          || 'windows-latest'
+        }}
 
   guardrail-selftest:
     needs: changes
