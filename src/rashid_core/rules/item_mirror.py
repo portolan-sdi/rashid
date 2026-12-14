@@ -14,6 +14,13 @@ filename. A publisher who gets the role wrong and names the file something
 else escapes both signals, so the asset reads as ordinary collection data.
 ``PTL-MIR-003`` reads the other evidence the metadata carries.
 
+That evidence comes in two strengths. Strong evidence is the stac-geoparquet
+item schema in ``table:columns``, or a role that spells the mirror another
+way. Weak evidence is an items-like name beside an ``assets`` or
+``stac_version`` column. A name alone proves nothing: ``sale_items.parquet``
+is an ordinary table. Only strong evidence answers ``PTL-MIR-001``, so an
+unrelated Parquet file never hides a missing mirror.
+
 All three checks read metadata only. Whether the mirror's rows match the
 collection's items is a bytes question, so it lives in the data pass
 (``PTL-DAT-016``).
@@ -21,33 +28,41 @@ collection's items is a bytes question, so it lives in the data pass
 
 from __future__ import annotations
 
-from collections.abc import Iterable
-from typing import Any
+import re
+from collections.abc import Iterable, Iterator
+from typing import Any, NamedTuple
 
 from rashid_core._href import split_href
 from rashid_core._media import PARQUET_MEDIA_TYPE, is_raster_data_asset
 from rashid_core._stac import (
     MIRROR_ROLE,
     assets_of,
-    declared_columns,
     is_mirror_asset,
     is_source_asset,
     mirror_assets,
     roles_of,
+    stac_item_columns,
 )
 from rashid_core.catalog import CatalogGraph, Node
 from rashid_core.model import Finding, Severity, json_pointer
 from rashid_core.rule import Rule
 
-#: Columns every stac-geoparquet row carries. ``assets`` is the decisive one.
-#: An ordinary spatial table has no column of STAC asset objects.
-_ITEM_COLUMNS = frozenset({"id", "geometry", "assets"})
-#: Columns that only a STAC table has, as the second half of the signature.
-_STAC_ONLY_COLUMNS = frozenset({"stac_version", "collection", "links"})
 #: Role spellings a publisher reaches for in place of ``collection-mirror``.
 _ITEM_ROLES = frozenset({"stac-items", "stac_items", "items", "item-mirror", "items-mirror"})
-#: The word an item-mirror filename or asset key contains.
+#: The word an item-mirror filename, path segment, or asset key contains.
 _ITEMS_WORD = "items"
+#: Characters that separate the words of an asset key or a filename.
+_WORD_SPLIT = re.compile(r"[^a-z0-9]+")
+
+
+class _Unmarked(NamedTuple):
+    """One Parquet asset that reads as an item mirror without the role."""
+
+    pointer: str
+    key: str
+    asset: dict[str, Any]
+    evidence: str
+    strong: bool
 
 
 def _scene_items(node: Node, graph: CatalogGraph) -> list[Node]:
@@ -58,48 +73,52 @@ def _scene_items(node: Node, graph: CatalogGraph) -> list[Node]:
     ]
 
 
-def _declares_item_columns(node: Node, asset: dict[str, Any]) -> bool:
-    """Whether the column list that reaches this asset is a STAC item schema.
-
-    ``declared_columns`` reads the object, its properties, and the asset, so a
-    collection that declares one list for several Parquet assets puts that
-    list on each of them. Metadata cannot say which file holds the items, so
-    rashid names every candidate rather than guess.
-    """
-    columns = declared_columns(node, asset)
-    if not columns:
-        return False
-    names = {str(column.get("name", "")) for column in columns}
-    return names >= _ITEM_COLUMNS and bool(_STAC_ONLY_COLUMNS & names)
+def _words(text: str) -> set[str]:
+    """The lowercase words of a key or a filename, split on every separator."""
+    return {word for word in _WORD_SPLIT.split(text.casefold()) if word}
 
 
 def _names_items(key: str, asset: dict[str, Any]) -> bool:
-    """Whether the asset key or the file it names contains the word ``items``."""
-    if _ITEMS_WORD in key.casefold():
+    """Whether ``items`` is a whole word of the asset key, or of its path.
+
+    A word, not a substring: ``line_items`` matches and ``lineitems`` does
+    not. A directory named ``items`` counts as well, because a publisher who
+    shards the mirror writes ``stac/items/part-0.parquet``.
+    """
+    if _ITEMS_WORD in _words(key):
         return True
     href = asset.get("href")
     parsed = split_href(href) if isinstance(href, str) else None
-    return parsed is not None and _ITEMS_WORD in parsed.path.rsplit("/", 1)[-1].casefold()
+    if parsed is None:
+        return False
+    segments = [segment for segment in parsed.path.split("/") if segment]
+    if any(segment.casefold() == _ITEMS_WORD for segment in segments[:-1]):
+        return True
+    return bool(segments) and _ITEMS_WORD in _words(segments[-1])
 
 
-def _mirror_evidence(node: Node, key: str, asset: dict[str, Any]) -> str | None:
-    """What makes one Parquet asset read as an item mirror, or None."""
-    if _declares_item_columns(node, asset):
-        return "it declares STAC item columns"
+def _mirror_evidence(node: Node, key: str, asset: dict[str, Any]) -> tuple[str, bool] | None:
+    """The reason one Parquet asset reads as an item mirror, and its strength."""
+    columns = stac_item_columns(node, asset)
+    if columns is not None and columns[1]:
+        where = "it declares" if columns[0] == "asset" else "the collection declares"
+        return (f"{where} the STAC item columns", True)
     if _ITEM_ROLES & {role.casefold() for role in roles_of(asset)}:
-        return "a role names STAC items"
-    if _names_items(key, asset):
-        return "its name contains 'items'"
+        return ("one role is an items-like spelling", True)
+    if columns is not None and _names_items(key, asset):
+        where = "it declares" if columns[0] == "asset" else "the collection declares"
+        return (f"its name contains 'items' and {where} a STAC item column", False)
     return None
 
 
-def _unmarked_mirrors(node: Node) -> list[tuple[str, str, dict[str, Any], str]]:
-    """``(pointer, key, asset, evidence)`` for each mirror that carries no role.
+def _unmarked_mirrors(node: Node) -> Iterator[_Unmarked]:
+    """Each mirror of ``node`` that carries no ``collection-mirror`` role.
 
-    An ``is_mirror_asset`` asset is left out. ``PTL-MIR-002`` owns every
-    mirror it recognizes, and two findings for one asset help nobody.
+    Lazy, so ``PTL-MIR-001`` stops at the first strong entry instead of
+    building the whole list that ``PTL-MIR-003`` reports. An
+    ``is_mirror_asset`` asset is left out. ``PTL-MIR-002`` owns every mirror
+    it recognizes, and two findings for one asset help nobody.
     """
-    found: list[tuple[str, str, dict[str, Any], str]] = []
     for pointer, key, asset in assets_of(node):
         if asset.get("type") != PARQUET_MEDIA_TYPE or is_source_asset(asset):
             continue
@@ -107,8 +126,7 @@ def _unmarked_mirrors(node: Node) -> list[tuple[str, str, dict[str, Any], str]]:
             continue
         evidence = _mirror_evidence(node, key, asset)
         if evidence is not None:
-            found.append((pointer, key, asset, evidence))
-    return found
+            yield _Unmarked(pointer, key, asset, evidence[0], evidence[1])
 
 
 class ItemMirrorPresentRule(Rule):
@@ -122,9 +140,11 @@ class ItemMirrorPresentRule(Rule):
     mirror, and a vector or point-cloud collection is outside the ratified
     SHOULD (mirroring those is still incubating). SHOULD-level, so WARNING.
 
-    A mirror that carries the wrong role is still a mirror. This rule accepts
-    the evidence ``PTL-MIR-003`` reads, so the two never contradict each other
-    on one collection.
+    A mirror with the wrong role is still a mirror. This rule accepts the
+    strong evidence of ``PTL-MIR-003``, which keeps the two rules from
+    contradicting each other on one collection. Weak evidence does not count
+    here. An unrelated ``sold_items.parquet`` must never hide a missing
+    mirror.
     """
 
     id = "PTL-MIR-001"
@@ -137,7 +157,7 @@ class ItemMirrorPresentRule(Rule):
         scenes = _scene_items(node, graph)
         if not scenes:
             return
-        if mirror_assets(node) or _unmarked_mirrors(node):
+        if mirror_assets(node) or any(found.strong for found in _unmarked_mirrors(node)):
             return
         yield self.finding(
             node,
@@ -202,6 +222,11 @@ class UnmarkedItemMirrorRule(Rule):
     The evidence here is weaker than a role or a filename, so the finding is
     a warning and PTL-MIR-002 keeps the clear cases. A ``source`` asset is an
     upstream original and owes no role.
+
+    The message states the evidence, and it says when the column list comes
+    from the collection instead of the asset. One list on a collection applies
+    to every Parquet asset of that collection, and metadata cannot say which
+    file holds the items.
     """
 
     id = "PTL-MIR-003"
@@ -213,7 +238,7 @@ class UnmarkedItemMirrorRule(Rule):
     kinds = ("collection",)
 
     def check(self, node: Node, graph: CatalogGraph) -> Iterable[Finding]:
-        for pointer, key, asset, evidence in _unmarked_mirrors(node):
+        for pointer, key, asset, evidence, _strong in _unmarked_mirrors(node):
             yield self.finding(
                 node,
                 f"Parquet asset '{key}' reads as a stac-geoparquet item mirror"

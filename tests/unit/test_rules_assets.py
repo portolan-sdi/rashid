@@ -481,6 +481,80 @@ def test_raster_exemption_ignores_assets_without_raster_data_intent(
     assert findings[0].json_pointer == "/assets/map"
 
 
+_STAC_ITEM_COLUMNS = [
+    {"name": "id", "type": "byte_array"},
+    {"name": "stac_version", "type": "byte_array"},
+    {"name": "geometry", "type": "binary"},
+    {"name": "assets", "type": "struct"},
+]
+
+
+@pytest.mark.parametrize("declaration", ["primary-geometry", "geometry-column"])
+@pytest.mark.parametrize("scope", ["collection", "asset"])
+def test_a_vector_pmtiles_beside_a_cog_keeps_the_requirement(
+    catalog: CatalogBuilder, declaration: str, scope: str
+) -> None:
+    """A mixed collection must not lose the reference on its vector layer.
+
+    The collection publishes vector features and registers no GeoParquet for
+    them. That absence is the defect PORTO-FMT-062 names, so the raster
+    overview beside the tiles cannot excuse it.
+    """
+    fields: dict[str, Any] = (
+        {"table:primary_geometry": "geometry"}
+        if declaration == "primary-geometry"
+        else table_columns([{"name": "geometry", "type": "binary"}])
+    )
+    pmtiles = _raster_pmtiles()
+    if scope == "asset":
+        pmtiles.update(fields)
+    collection = catalog.collection(
+        "roads", assets={"overview": _cog_asset("./overview.tif"), "map": pmtiles}
+    )
+    if scope == "collection":
+        collection.overrides.update(fields)
+    findings = findings_for(validate(catalog.write()), "PTL-AST-009")
+    assert len(findings) == 1
+    assert findings[0].json_pointer == "/assets/map"
+    assert findings[0].severity is Severity.ERROR
+
+
+def test_a_mirror_schema_is_not_a_vector_table(catalog: CatalogBuilder) -> None:
+    """A mosaic collection's item index has a geometry column of footprints.
+
+    Those rows are scenes, not the features a PMTiles would draw, so the
+    collection keeps its exemption.
+    """
+    mirror = _asset(href="./items.parquet", roles=["collection-mirror"])
+    catalog.collection(
+        "naip-basemap",
+        **table_columns(_STAC_ITEM_COLUMNS),
+        assets={
+            "overview": _cog_asset("./overview.tif"),
+            "mirror": mirror,
+            "map": _raster_pmtiles(),
+        },
+    )
+    assert findings_for(validate(catalog.write()), "PTL-AST-009") == []
+
+
+def test_the_exemption_is_judged_for_each_pmtiles_asset(catalog: CatalogBuilder) -> None:
+    """Two PMTiles assets, one raster and one vector, get separate verdicts."""
+    vector = _raster_pmtiles()
+    vector["href"] = "./roads.pmtiles"
+    vector.update(table_columns([{"name": "geometry", "type": "binary"}]))
+    catalog.collection(
+        "mixed",
+        assets={
+            "overview": _cog_asset("./overview.tif"),
+            "basemap": _raster_pmtiles(),
+            "roads": vector,
+        },
+    )
+    findings = findings_for(validate(catalog.write()), "PTL-AST-009")
+    assert [f.json_pointer for f in findings] == ["/assets/roads"]
+
+
 @pytest.mark.parametrize("roles", [["visual"], ["data"], [], None])
 def test_pmtiles_visual_role(catalog: CatalogBuilder, roles: object) -> None:
     catalog.collection(
