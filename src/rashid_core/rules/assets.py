@@ -7,7 +7,7 @@ against actual bytes is a data-pass job.
 from __future__ import annotations
 
 from collections.abc import Iterable
-from typing import Any, NamedTuple
+from typing import Any
 
 from rashid_core._href import split_href
 from rashid_core._media import (
@@ -25,7 +25,6 @@ from rashid_core._stac import (
     https_alternate,
     is_source_asset,
     roles_of,
-    stac_item_columns,
 )
 from rashid_core.catalog import CatalogGraph, Node
 from rashid_core.model import Finding, Severity, json_pointer
@@ -416,12 +415,11 @@ class PMTilesDataRule(Rule):
     Check the reference once per collection, emitting findings on each asset's
     owner. Item visits only handle orphans, which have no collection reference.
 
-    A raster PMTiles asset owes no GeoParquet reference. formats.md puts
-    PMTiles under Vector, and PORTO-FMT-062 asks for "the GeoParquet data used
-    to create the PMTiles file". A rendered tile pyramid of COG pixels has no
-    such file. The exemption is judged per asset, so a vector PMTiles beside a
-    raster asset keeps the requirement. The ``visual`` role still binds every
-    PMTiles asset, raster tiles included.
+    A PMTiles archive of rendered raster tiles gets no exemption. formats.md
+    puts PMTiles under Vector, and Portolan publishes raster as COG. A raster
+    basemap belongs to a tile service, which renders XYZ tiles from the COGs,
+    so a catalog has no reason to ship the pyramid as an asset. The rule
+    reports such an archive, and the hint names the COG route.
     """
 
     id = "PTL-AST-009"
@@ -434,17 +432,13 @@ class PMTilesDataRule(Rule):
         if node.kind == "item":
             # Collection checks visit their own items; retain orphan diagnostics.
             if graph.enclosing_collection_of(node) is None:
-                yield from self._check_assets(node, _NO_SOURCE)
+                yield from self._check_assets(node, False)
             return
-        source = _PMTilesSource(
-            reference=_has_geoparquet_reference(node, graph),
-            raster=_has_raster_data(node, graph),
-            collection=node,
-        )
+        reference = _has_geoparquet_reference(node, graph)
         for owner in [node, *graph.items_of(node)]:
-            yield from self._check_assets(owner, source)
+            yield from self._check_assets(owner, reference)
 
-    def _check_assets(self, node: Node, source: _PMTilesSource) -> Iterable[Finding]:
+    def _check_assets(self, node: Node, reference: bool) -> Iterable[Finding]:
         for pointer, key, asset in assets_of(node):
             if not is_pmtiles_asset(asset) or is_source_asset(asset):
                 continue  # an upstream original is exempt (PORTO-FMT-045)
@@ -455,69 +449,16 @@ class PMTilesDataRule(Rule):
                     json_pointer=json_pointer("roles", prefix=pointer),
                     fix_hint="add visual to the PMTiles asset's roles",
                 )
-            if not source.satisfied(node, asset):
+            if not reference:
                 yield self.finding(
                     node,
                     f"PMTiles asset '{key}' has no GeoParquet reference in its collection",
                     json_pointer=pointer,
                     fix_hint="register the rendered GeoParquet as a data asset on the same"
-                    " collection or its items, or set the collection's partition:glob",
+                    " collection or its items, or set the collection's partition:glob;"
+                    " for a raster basemap, publish the COG and let a tile service"
+                    " serve the tiles",
                 )
-
-
-class _PMTilesSource(NamedTuple):
-    """What a collection says about the data behind one PMTiles asset."""
-
-    #: A GeoParquet reference exists, which satisfies PORTO-FMT-062 outright.
-    reference: bool
-    #: The collection's primary data is raster.
-    raster: bool
-    #: The enclosing collection, or None for an orphan item.
-    collection: Node | None
-
-    def satisfied(self, owner: Node, asset: dict[str, Any]) -> bool:
-        """Whether PORTO-FMT-062's reference half is met for this asset."""
-        if self.reference:
-            return True
-        if not self.raster or self.collection is None:
-            return False
-        return not _declares_vector_table(owner, asset, self.collection)
-
-
-#: An orphan item has no collection, so it has no reference and no exemption.
-_NO_SOURCE = _PMTilesSource(reference=False, raster=False, collection=None)
-
-
-def _has_raster_data(collection: Node, graph: CatalogGraph) -> bool:
-    """Whether the collection's primary data is raster.
-
-    Raster intent comes from the signal PTL-AST-006 already uses: a ``data``
-    asset with a TIFF media type or a TIFF href, which excludes an upstream
-    ``source`` original. The scan covers the collection and its items, plus
-    its ``item_assets`` templates. A mosaic collection keeps its scenes in an
-    item mirror and declares their COGs as templates alone.
-    """
-    declared = [*_item_asset_templates(collection)]
-    for owner in [collection, *graph.items_of(collection)]:
-        declared += assets_of(owner)
-    return any(is_raster_data_asset(asset) for _pointer, _key, asset in declared)
-
-
-def _declares_vector_table(owner: Node, asset: dict[str, Any], collection: Node) -> bool:
-    """Whether a vector table stands behind this PMTiles asset.
-
-    A geometry declaration that reaches the asset says the collection
-    publishes vector features, even when it registers no Parquet file. That
-    missing file is the defect PORTO-FMT-062 names, so the asset keeps the
-    requirement however much raster data sits beside it.
-
-    A stac-geoparquet item index is the exception. Its ``geometry`` column
-    holds scene footprints, not the features a PMTiles would draw, so a raster
-    mosaic that declares its mirror's schema stays exempt.
-    """
-    if declares_geometry(owner, asset, collection) is not True:
-        return False
-    return stac_item_columns(owner, asset) is None
 
 
 def _reference_has_geometry(owner: Node, asset: dict[str, Any], collection: Node) -> bool:
