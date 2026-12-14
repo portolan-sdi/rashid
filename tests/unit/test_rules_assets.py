@@ -411,11 +411,74 @@ def test_pmtiles_requires_own_collection_data(
     elif reference == "source":
         collection.overrides["assets"]["data"] = _asset(roles=["source"])
     findings = findings_for(validate(catalog.write()), "PTL-AST-009")
-    assert len(findings) == (0 if reference in {"collection", "item", "glob"} else 1)
+    # "raster" exempts the collection: its PMTiles renders COG pixels, and no
+    # GeoParquet exists behind them.
+    assert len(findings) == (0 if reference in {"collection", "item", "glob", "raster"} else 1)
     for finding in findings:
         assert finding.severity is Severity.ERROR
         assert finding.json_pointer
         assert finding.fix_hint
+
+
+def _cog_asset(href: str = "./scene.tif") -> dict[str, Any]:
+    return _asset(href=href, type="image/tiff; application=geotiff; profile=cloud-optimized")
+
+
+def _raster_pmtiles() -> dict[str, Any]:
+    """A rendered raster tile archive, as taylor-geospatial/st-louis-naip serves it."""
+    return {
+        "href": "./naip-stl.pmtiles",
+        "type": "application/vnd.pmtiles",
+        "title": "NAIP basemap",
+        "description": "JPEG raster tiles of the NAIP mosaic.",
+        "roles": ["visual"],
+        "file:size": 2481612811,
+        "file:checksum": VALID_MULTIHASH,
+    }
+
+
+@pytest.mark.parametrize("scope", ["collection", "item", "item-assets"])
+def test_raster_pmtiles_needs_no_geoparquet_reference(catalog: CatalogBuilder, scope: str) -> None:
+    """A raster collection's PMTiles renders COGs, so no GeoParquet mirrors it."""
+    collection = catalog.collection("naip-basemap", assets={"map": _raster_pmtiles()})
+    if scope == "collection":
+        collection.overrides["assets"]["overview"] = _cog_asset("./overview.tif")
+    elif scope == "item":
+        collection.item("quad", assets={"image": _cog_asset()})
+    else:
+        collection.overrides["item_assets"] = {
+            "image": {
+                "type": "image/tiff; application=geotiff; profile=cloud-optimized",
+                "roles": ["data"],
+            }
+        }
+    assert findings_for(validate(catalog.write()), "PTL-AST-009") == []
+
+
+def test_raster_pmtiles_still_needs_the_visual_role(catalog: CatalogBuilder) -> None:
+    """The exemption covers the GeoParquet half of PORTO-FMT-062 only."""
+    pmtiles = _raster_pmtiles()
+    pmtiles["roles"] = ["data"]
+    catalog.collection(
+        "naip-basemap", assets={"overview": _cog_asset("./overview.tif"), "map": pmtiles}
+    )
+    findings = findings_for(validate(catalog.write()), "PTL-AST-009")
+    assert len(findings) == 1
+    assert findings[0].json_pointer == "/assets/map/roles"
+    assert findings[0].severity is Severity.ERROR
+
+
+@pytest.mark.parametrize("roles", [["data", "source"], ["overview"]])
+def test_raster_exemption_ignores_assets_without_raster_data_intent(
+    catalog: CatalogBuilder, roles: list[str]
+) -> None:
+    """An upstream original and a role-only preview declare no primary raster data."""
+    cog = _cog_asset("./overview.tif")
+    cog["roles"] = roles
+    catalog.collection("roads", assets={"overview": cog, "map": _raster_pmtiles()})
+    findings = findings_for(validate(catalog.write()), "PTL-AST-009")
+    assert len(findings) == 1
+    assert findings[0].json_pointer == "/assets/map"
 
 
 @pytest.mark.parametrize("roles", [["visual"], ["data"], [], None])

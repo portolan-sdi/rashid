@@ -229,3 +229,124 @@ def _links(root: Path) -> list[dict[str, Any]]:
     data = json.loads(_collection(root).read_text())
     links = data.get("links")
     return links if isinstance(links, list) else []
+
+
+# --- PTL-MIR-003: the mirror that PTL-MIR-002 cannot see ---------------------
+
+_ITEM_COLUMNS = [
+    {"name": "stac_version", "type": "byte_array"},
+    {"name": "id", "type": "byte_array"},
+    {"name": "collection", "type": "byte_array"},
+    {"name": "geometry", "type": "binary"},
+    {"name": "bbox", "type": "struct"},
+    {"name": "datetime", "type": "timestamp[us]"},
+    {"name": "assets", "type": "struct"},
+]
+
+
+def _unmarked(**overrides: Any) -> dict[str, Any]:
+    """A mirror that neither the role nor the filename gives away."""
+    fields: dict[str, Any] = {"href": "./naip.parquet", "roles": ["data"]}
+    fields.update(overrides)
+    return _mirror_asset(**fields)
+
+
+def _warnings(root: Path) -> list[Any]:
+    return findings_for(validate(root), "PTL-MIR-003")
+
+
+def test_declared_item_columns_name_an_unmarked_mirror(catalog: CatalogBuilder) -> None:
+    """nthh/data-publications naip's measured shape: key 'quads', role 'data'."""
+    root = _scene_collection(catalog, "scene-a")
+    _register(root, _unmarked(_key="quads", **{"table:columns": _ITEM_COLUMNS}))
+    findings = _warnings(root)
+    assert len(findings) == 1
+    assert findings[0].severity is Severity.WARNING
+    assert findings[0].json_pointer == "/assets/quads/roles"
+    assert "declares STAC item columns" in findings[0].message
+    assert MIRROR_ROLE in findings[0].fix_hint
+    assert "mosaic" in findings[0].fix_hint
+
+
+def test_a_role_that_names_items_marks_an_unmarked_mirror(catalog: CatalogBuilder) -> None:
+    """planet/disasterdata writes 'stac-items' where the spec says collection-mirror."""
+    root = _scene_collection(catalog, "scene-a")
+    _register(root, _unmarked(_key="index", roles=["metadata", "stac-items"]))
+    findings = _warnings(root)
+    assert len(findings) == 1
+    assert "a role names STAC items" in findings[0].message
+
+
+@pytest.mark.parametrize("field", ["key", "href"])
+def test_an_items_name_marks_an_unmarked_mirror(catalog: CatalogBuilder, field: str) -> None:
+    root = _scene_collection(catalog, "scene-a")
+    asset = _unmarked(_key="geoparquet-items") if field == "key" else _unmarked(href="./x-items.pq")
+    _register(root, asset)
+    findings = _warnings(root)
+    assert len(findings) == 1
+    assert "its name contains 'items'" in findings[0].message
+
+
+def test_one_collection_column_list_names_every_parquet_candidate(
+    catalog: CatalogBuilder,
+) -> None:
+    """A shared declaration cannot say which file holds the items."""
+    root = _scene_collection(catalog, "scene-a")
+    _register(root, _unmarked(_key="quads"))
+    _register(root, _unmarked(_key="overviews", href="./naip-overviews.parquet"))
+    mutate_json(_collection(root), lambda d: d.__setitem__("table:columns", _ITEM_COLUMNS))
+    assert {f.json_pointer for f in _warnings(root)} == {
+        "/assets/quads/roles",
+        "/assets/overviews/roles",
+    }
+
+
+def test_an_ordinary_data_parquet_is_not_a_mirror(catalog: CatalogBuilder) -> None:
+    catalog.collection("scenes").item("seg1")
+    assert _warnings(catalog.write()) == []
+
+
+def test_a_partial_item_schema_is_not_a_mirror(catalog: CatalogBuilder) -> None:
+    """Without an 'assets' column the table is an ordinary spatial table."""
+    root = _scene_collection(catalog, "scene-a")
+    columns = [c for c in _ITEM_COLUMNS if c["name"] != "assets"]
+    _register(root, _unmarked(_key="quads", **{"table:columns": columns}))
+    assert _warnings(root) == []
+
+
+def test_a_recognized_mirror_is_left_to_the_registration_rule(catalog: CatalogBuilder) -> None:
+    """One asset gets one finding: PTL-MIR-002 owns items.parquet."""
+    root = _scene_collection(catalog, "scene-a")
+    _register(root, _mirror_asset(_key="quads", roles=["data"], **{"table:columns": _ITEM_COLUMNS}))
+    report = validate(root)
+    assert len(findings_for(report, "PTL-MIR-002")) == 1
+    assert findings_for(report, "PTL-MIR-003") == []
+
+
+def test_the_right_role_leaves_every_mirror_rule_quiet(catalog: CatalogBuilder) -> None:
+    root = _scene_collection(catalog, "scene-a")
+    _register(
+        root, _unmarked(_key="quads", roles=[MIRROR_ROLE], **{"table:columns": _ITEM_COLUMNS})
+    )
+    report = validate(root)
+    for rule_id in ("PTL-MIR-001", "PTL-MIR-002", "PTL-MIR-003"):
+        assert findings_for(report, rule_id) == []
+
+
+def test_a_source_parquet_owes_no_mirror_role(catalog: CatalogBuilder) -> None:
+    """A source asset is an upstream original, not a mirror this catalog publishes."""
+    root = _scene_collection(catalog, "scene-a")
+    _register(
+        root,
+        _unmarked(_key="upstream", roles=["data", "source"], **{"table:columns": _ITEM_COLUMNS}),
+    )
+    assert _warnings(root) == []
+
+
+def test_an_unmarked_mirror_satisfies_the_presence_rule(catalog: CatalogBuilder) -> None:
+    """PTL-MIR-001 must not claim the collection publishes no mirror."""
+    root = _scene_collection(catalog, "scene-a", "scene-b")
+    _register(root, _unmarked(_key="quads", **{"table:columns": _ITEM_COLUMNS}))
+    report = validate(root)
+    assert findings_for(report, "PTL-MIR-001") == []
+    assert len(findings_for(report, "PTL-MIR-003")) == 1

@@ -58,7 +58,11 @@ from rashid_core.rules.files import (
     ReadmeSectionsRule,
     RequiredFilesRule,
 )
-from rashid_core.rules.item_mirror import ItemMirrorPresentRule, ItemMirrorRegistrationRule
+from rashid_core.rules.item_mirror import (
+    ItemMirrorPresentRule,
+    ItemMirrorRegistrationRule,
+    UnmarkedItemMirrorRule,
+)
 from rashid_core.rules.license import (
     LicenseDeclaredRule,
     NoProprietaryLicenseRule,
@@ -212,6 +216,7 @@ DEFAULT_RULES: tuple[Rule, ...] = (
     SubcatalogFanoutRule(),
     ItemMirrorPresentRule(),
     ItemMirrorRegistrationRule(),
+    UnmarkedItemMirrorRule(),
 )
 
 

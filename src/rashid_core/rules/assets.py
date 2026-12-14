@@ -414,6 +414,12 @@ class PMTilesDataRule(Rule):
 
     Check the reference once per collection, emitting findings on each asset's
     owner. Item visits only handle orphans, which have no collection reference.
+
+    A raster collection owes no GeoParquet reference. formats.md puts PMTiles
+    under Vector, and PORTO-FMT-062 asks for "the GeoParquet data used to
+    create the PMTiles file". A collection whose primary data is COG raster
+    tiles those pixels instead, so no GeoParquet exists to name. The ``visual``
+    role still binds every PMTiles asset, raster tiles included.
     """
 
     id = "PTL-AST-009"
@@ -428,7 +434,7 @@ class PMTilesDataRule(Rule):
             if graph.enclosing_collection_of(node) is None:
                 yield from self._check_assets(node, False)
             return
-        reference = _has_geoparquet_reference(node, graph)
+        reference = _has_geoparquet_reference(node, graph) or _renders_raster_data(node, graph)
         for owner in [node, *graph.items_of(node)]:
             yield from self._check_assets(owner, reference)
 
@@ -451,6 +457,22 @@ class PMTilesDataRule(Rule):
                     fix_hint="register the rendered GeoParquet as a data asset on the same"
                     " collection or its items, or set the collection's partition:glob",
                 )
+
+
+def _renders_raster_data(collection: Node, graph: CatalogGraph) -> bool:
+    """Whether the collection's primary data is raster rather than vector.
+
+    Raster intent comes from the signal PTL-AST-006 already uses: a ``data``
+    asset with a TIFF media type or a TIFF href, which excludes an upstream
+    ``source`` original. The scan covers the collection, its items, and its
+    ``item_assets`` templates, because a mosaic collection keeps its scenes in
+    an item mirror and declares their COGs as templates only. A collection
+    with no raster data asset keeps the whole requirement.
+    """
+    declared = [*_item_asset_templates(collection)]
+    for owner in [collection, *graph.items_of(collection)]:
+        declared += assets_of(owner)
+    return any(is_raster_data_asset(asset) for _pointer, _key, asset in declared)
 
 
 def _reference_has_geometry(owner: Node, asset: dict[str, Any], collection: Node) -> bool:
