@@ -661,3 +661,24 @@ breaks("PTL-MIR-002")(
         )
     )
 )
+
+
+breaks("PTL-MIR-003")(
+    _edit_collection(
+        lambda data: data["assets"].__setitem__(
+            "quads",
+            _asset(
+                href="./quads.parquet",
+                roles=["data"],
+                **{
+                    "table:columns": [
+                        {"name": "id", "type": "byte_array"},
+                        {"name": "stac_version", "type": "byte_array"},
+                        {"name": "geometry", "type": "binary"},
+                        {"name": "assets", "type": "struct"},
+                    ]
+                },
+            ),
+        )
+    )
+)

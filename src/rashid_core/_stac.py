@@ -6,7 +6,7 @@ import os.path
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, TypeGuard
+from typing import Any, Literal, TypeGuard
 from urllib.parse import quote
 
 from rashid_core._href import (
@@ -381,6 +381,68 @@ def has_table_columns(node: Node, asset: dict[str, Any]) -> bool:
 
 MIRROR_ROLE = "collection-mirror"
 MIRROR_FILENAME = "items.parquet"
+
+# The column names a stac-geoparquet row always has. ``assets`` is the
+# decisive one. An ordinary spatial table has no column of STAC asset objects.
+STAC_ITEM_COLUMNS = frozenset({"id", "geometry", "assets"})
+# Column names that belong to a STAC table and to nothing else.
+STAC_ONLY_COLUMNS = frozenset({"stac_version", "collection", "links"})
+# The two names that no ordinary table has a reason to carry. One of them is
+# the weakest column evidence that a table holds STAC rows.
+STAC_ITEM_MARKER_COLUMNS = frozenset({"assets", "stac_version"})
+
+ColumnScope = Literal["asset", "object"]
+
+
+def column_names(columns: list[dict[str, Any]]) -> set[str]:
+    """The declared column names, lowercased and trimmed."""
+    return {_column_field(column, "name") for column in columns}
+
+
+def is_stac_item_schema(columns: list[dict[str, Any]]) -> bool:
+    """Whether a column list is the stac-geoparquet item schema.
+
+    The list must name every column in :data:`STAC_ITEM_COLUMNS` and at least
+    one in :data:`STAC_ONLY_COLUMNS`. A spatial table of features meets
+    neither half, so the pair separates an item index from ordinary data.
+    """
+    names = column_names(columns)
+    return names >= STAC_ITEM_COLUMNS and bool(STAC_ONLY_COLUMNS & names)
+
+
+def marks_stac_items(columns: list[dict[str, Any]]) -> bool:
+    """Whether a column list carries ``assets`` or ``stac_version``.
+
+    Weaker than :func:`is_stac_item_schema`, and useful only beside another
+    signal. A publisher who writes one of these two names describes STAC rows.
+    """
+    return bool(STAC_ITEM_MARKER_COLUMNS & column_names(columns))
+
+
+def stac_item_columns(node: Node, asset: dict[str, Any]) -> tuple[ColumnScope, bool] | None:
+    """Where the asset's column list comes from, and whether it holds STAC rows.
+
+    Returns ``("asset", ...)`` when the asset declares its own list, and
+    ``("object", ...)`` when the list comes from the object or its properties.
+    An asset-local list wins: one list on a collection applies to every
+    Parquet asset of that collection, so it cannot say which file holds the
+    items. The second value is True for the full item schema and False when
+    only ``assets`` or ``stac_version`` appears. None means neither.
+    """
+    own = asset.get("table:columns")
+    if isinstance(own, list) and own:
+        entries = [column for column in own if isinstance(column, dict)]
+        return _item_column_verdict(entries, "asset")
+    inherited = declared_columns(node, asset)
+    return None if not inherited else _item_column_verdict(inherited, "object")
+
+
+def _item_column_verdict(
+    columns: list[dict[str, Any]], scope: ColumnScope
+) -> tuple[ColumnScope, bool] | None:
+    if is_stac_item_schema(columns):
+        return (scope, True)
+    return (scope, False) if marks_stac_items(columns) else None
 
 
 def mirror_assets(node: Node) -> list[tuple[str, str, dict[str, object]]]:

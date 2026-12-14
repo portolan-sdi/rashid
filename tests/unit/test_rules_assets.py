@@ -411,11 +411,148 @@ def test_pmtiles_requires_own_collection_data(
     elif reference == "source":
         collection.overrides["assets"]["data"] = _asset(roles=["source"])
     findings = findings_for(validate(catalog.write()), "PTL-AST-009")
-    assert len(findings) == (0 if reference in {"collection", "item", "glob"} else 1)
+    # "raster" exempts the collection: its PMTiles renders COG pixels, and no
+    # GeoParquet exists behind them.
+    assert len(findings) == (0 if reference in {"collection", "item", "glob", "raster"} else 1)
     for finding in findings:
         assert finding.severity is Severity.ERROR
         assert finding.json_pointer
         assert finding.fix_hint
+
+
+def _cog_asset(href: str = "./scene.tif") -> dict[str, Any]:
+    return _asset(href=href, type="image/tiff; application=geotiff; profile=cloud-optimized")
+
+
+def _raster_pmtiles() -> dict[str, Any]:
+    """A rendered raster tile archive, as taylor-geospatial/st-louis-naip serves it."""
+    return {
+        "href": "./naip-stl.pmtiles",
+        "type": "application/vnd.pmtiles",
+        "title": "NAIP basemap",
+        "description": "JPEG raster tiles of the NAIP mosaic.",
+        "roles": ["visual"],
+        "file:size": 2481612811,
+        "file:checksum": VALID_MULTIHASH,
+    }
+
+
+@pytest.mark.parametrize("scope", ["collection", "item", "item-assets"])
+def test_raster_pmtiles_needs_no_geoparquet_reference(catalog: CatalogBuilder, scope: str) -> None:
+    """A raster collection's PMTiles renders COGs, so no GeoParquet mirrors it."""
+    collection = catalog.collection("naip-basemap", assets={"map": _raster_pmtiles()})
+    if scope == "collection":
+        collection.overrides["assets"]["overview"] = _cog_asset("./overview.tif")
+    elif scope == "item":
+        collection.item("quad", assets={"image": _cog_asset()})
+    else:
+        collection.overrides["item_assets"] = {
+            "image": {
+                "type": "image/tiff; application=geotiff; profile=cloud-optimized",
+                "roles": ["data"],
+            }
+        }
+    assert findings_for(validate(catalog.write()), "PTL-AST-009") == []
+
+
+def test_raster_pmtiles_still_needs_the_visual_role(catalog: CatalogBuilder) -> None:
+    """The exemption covers the GeoParquet half of PORTO-FMT-062 only."""
+    pmtiles = _raster_pmtiles()
+    pmtiles["roles"] = ["data"]
+    catalog.collection(
+        "naip-basemap", assets={"overview": _cog_asset("./overview.tif"), "map": pmtiles}
+    )
+    findings = findings_for(validate(catalog.write()), "PTL-AST-009")
+    assert len(findings) == 1
+    assert findings[0].json_pointer == "/assets/map/roles"
+    assert findings[0].severity is Severity.ERROR
+
+
+@pytest.mark.parametrize("roles", [["data", "source"], ["overview"]])
+def test_raster_exemption_ignores_assets_without_raster_data_intent(
+    catalog: CatalogBuilder, roles: list[str]
+) -> None:
+    """An upstream original and a role-only preview declare no primary raster data."""
+    cog = _cog_asset("./overview.tif")
+    cog["roles"] = roles
+    catalog.collection("roads", assets={"overview": cog, "map": _raster_pmtiles()})
+    findings = findings_for(validate(catalog.write()), "PTL-AST-009")
+    assert len(findings) == 1
+    assert findings[0].json_pointer == "/assets/map"
+
+
+_STAC_ITEM_COLUMNS = [
+    {"name": "id", "type": "byte_array"},
+    {"name": "stac_version", "type": "byte_array"},
+    {"name": "geometry", "type": "binary"},
+    {"name": "assets", "type": "struct"},
+]
+
+
+@pytest.mark.parametrize("declaration", ["primary-geometry", "geometry-column"])
+@pytest.mark.parametrize("scope", ["collection", "asset"])
+def test_a_vector_pmtiles_beside_a_cog_keeps_the_requirement(
+    catalog: CatalogBuilder, declaration: str, scope: str
+) -> None:
+    """A mixed collection must not lose the reference on its vector layer.
+
+    The collection publishes vector features and registers no GeoParquet for
+    them. That absence is the defect PORTO-FMT-062 names, so the raster
+    overview beside the tiles cannot excuse it.
+    """
+    fields: dict[str, Any] = (
+        {"table:primary_geometry": "geometry"}
+        if declaration == "primary-geometry"
+        else table_columns([{"name": "geometry", "type": "binary"}])
+    )
+    pmtiles = _raster_pmtiles()
+    if scope == "asset":
+        pmtiles.update(fields)
+    collection = catalog.collection(
+        "roads", assets={"overview": _cog_asset("./overview.tif"), "map": pmtiles}
+    )
+    if scope == "collection":
+        collection.overrides.update(fields)
+    findings = findings_for(validate(catalog.write()), "PTL-AST-009")
+    assert len(findings) == 1
+    assert findings[0].json_pointer == "/assets/map"
+    assert findings[0].severity is Severity.ERROR
+
+
+def test_a_mirror_schema_is_not_a_vector_table(catalog: CatalogBuilder) -> None:
+    """A mosaic collection's item index has a geometry column of footprints.
+
+    Those rows are scenes, not the features a PMTiles would draw, so the
+    collection keeps its exemption.
+    """
+    mirror = _asset(href="./items.parquet", roles=["collection-mirror"])
+    catalog.collection(
+        "naip-basemap",
+        **table_columns(_STAC_ITEM_COLUMNS),
+        assets={
+            "overview": _cog_asset("./overview.tif"),
+            "mirror": mirror,
+            "map": _raster_pmtiles(),
+        },
+    )
+    assert findings_for(validate(catalog.write()), "PTL-AST-009") == []
+
+
+def test_the_exemption_is_judged_for_each_pmtiles_asset(catalog: CatalogBuilder) -> None:
+    """Two PMTiles assets, one raster and one vector, get separate verdicts."""
+    vector = _raster_pmtiles()
+    vector["href"] = "./roads.pmtiles"
+    vector.update(table_columns([{"name": "geometry", "type": "binary"}]))
+    catalog.collection(
+        "mixed",
+        assets={
+            "overview": _cog_asset("./overview.tif"),
+            "basemap": _raster_pmtiles(),
+            "roads": vector,
+        },
+    )
+    findings = findings_for(validate(catalog.write()), "PTL-AST-009")
+    assert [f.json_pointer for f in findings] == ["/assets/roads"]
 
 
 @pytest.mark.parametrize("roles", [["visual"], ["data"], [], None])
