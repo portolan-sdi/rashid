@@ -224,10 +224,9 @@ def test_jscpd_hook_runs_in_the_ci_commit_stage() -> None:
     assert hook["language"] == "system"
     assert hook["stages"] == ["pre-commit"]
     ci = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
-    # This pinned reusable workflow runs prek against both hook stages.
-    workflow, _, ref = ci["jobs"]["ci"]["uses"].partition("@")
-    assert workflow == "portolan-sdi/portolan-ops/.github/workflows/reusable-python-ci.yml"
-    assert ref
+    # The local copy of the reusable workflow runs prek against both hook stages.
+    assert ci["jobs"]["ci"]["uses"] == "./.github/workflows/reusable-python-ci.yml"
+    assert (ROOT / ".github/workflows/reusable-python-ci.yml").is_file()
     assert "pytest -n 8" in ci["jobs"]["ci"]["with"]["test-command"]
     assert ci["jobs"]["ci"]["with"]["sync-args"] == "--all-packages --all-extras"
 
