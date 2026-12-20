@@ -157,3 +157,7 @@ The public `rashid_core.api` module also provides helpers for tools that repair 
 ## License
 
 rashid is available under the [Apache License 2.0](LICENSE).
+
+<!-- ops-sync:begin — synced from portolan-sdi/portolan-ops. Edit there. -->
+[![CI by RunsOn](https://img.shields.io/badge/CI%20by-RunsOn-blue)](https://runs-on.com/)
+<!-- ops-sync:end -->
