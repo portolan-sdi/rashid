@@ -53,10 +53,10 @@ jobs:
               - '.github/workflows/**'
 
   ci:
-    # v1 is a moving major tag: every merge to ops main that passes its
-    # checks moves it (portolan-ops#203), so changes arrive here without a
-    # pin bump. A breaking change ships as v2.
-    uses: portolan-sdi/portolan-ops/.github/workflows/reusable-python-ci.yml@v1
+    # A copy that ops sync keeps current. An ops change arrives as a sync
+    # PR, which runs this repo's CI before it merges.
+    # actionlint v1.7.12 rejects the $/ form that zizmor suggests.
+    uses: ./.github/workflows/reusable-python-ci.yml # zizmor: ignore[self-repository]
     permissions:
       contents: read
       # The reusable test job requests this for Codecov OIDC even when the
