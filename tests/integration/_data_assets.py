@@ -181,8 +181,7 @@ class _WkbGeometryType(pa.ExtensionType):
 def _wkb_geometry_type() -> _WkbGeometryType:
     # One process runs many tests; the name registers once.
     with contextlib.suppress(pa.ArrowKeyError):
-        # pyarrow-stubs 20 types the argument as the removed PyExtensionType.
-        pa.register_extension_type(_WkbGeometryType())  # type: ignore[arg-type]
+        pa.register_extension_type(_WkbGeometryType())
     return _WkbGeometryType()
 
 

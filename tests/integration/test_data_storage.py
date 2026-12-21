@@ -2176,8 +2176,8 @@ def test_an_all_null_native_chunk_is_not_missing_statistics(tmp_path: Path) -> N
     path = tmp_path / "two.parquet"
     _two_native_columns(path, "g2")
     column = pq.ParquetFile(path).metadata.row_group(0).column(2)
-    # pyarrow-stubs 20 predates ColumnChunkMetaData.geo_statistics (pyarrow 21).
-    assert column.geo_statistics.xmin is None  # type: ignore[attr-defined]
+    assert column.geo_statistics is not None
+    assert column.geo_statistics.xmin is None
     assert DAT_ROWGROUP_STATS not in [d.rule_id for d in _gpq(path)]
     found = geoparquet._native_bboxes(pq.ParquetFile(path), {"primary_column": "g2"})
     assert found is not None

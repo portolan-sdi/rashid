@@ -30,6 +30,7 @@ def test_partition_handles_and_covering_policies(tmp_path: Path, nested: bool) -
         assets.write_geoparquet(path, points=assets.scattered_points(200), row_group_size=200)
         if nested:
             table = pq.read_table(path)
+            assert table.schema.metadata is not None
             geo = json.loads(table.schema.metadata[b"geo"])
             bbox = table.column("bbox").combine_chunks()
             table = table.drop(["bbox"]).append_column(

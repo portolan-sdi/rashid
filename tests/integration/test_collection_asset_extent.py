@@ -164,6 +164,7 @@ def test_collection_extent_with_geoparquet_without_bbox(tmp_path: Path, scope: s
     east = directory / "east.parquet"
     assets.write_geoparquet(east, points=[(1, 0), (2, 1)])
     table = pq.read_table(east)
+    assert table.schema.metadata is not None
     metadata = dict(table.schema.metadata)
     geo = json.loads(metadata[b"geo"])
     del geo["columns"][geo["primary_column"]]["bbox"]
