@@ -513,8 +513,10 @@ def test_child_link_into_a_translation_is_reported(catalog: CatalogBuilder) -> N
     assert findings[0].fix_hint is not None
 
 
-def test_a_translation_may_link_items_it_did_not_translate(catalog: CatalogBuilder) -> None:
-    """The constraint runs one way: reaching back into the source tree is fine."""
+def test_a_translation_linking_source_items_is_left_to_link_resolution(
+    catalog: CatalogBuilder,
+) -> None:
+    """An item link back into the source tree fails PTL-LNK-006, not PTL-LNK-010."""
     catalog.collection("roads").item("roads-2024")
     root = write_language_trees(catalog, collection_id="rivers")
     mutate_json(
@@ -529,7 +531,11 @@ def test_a_translation_may_link_items_it_did_not_translate(catalog: CatalogBuild
             }
         ),
     )
-    assert findings_for(validate(root), "PTL-LNK-010") == []
+    report = validate(root)
+    assert findings_for(report, "PTL-LNK-010") == []
+    (finding,) = findings_for(report, "PTL-LNK-006")
+    assert finding.path == "ro/rivers/collection.json"
+    assert "must point to an item contained by this object" in finding.message
 
 
 def test_a_catalog_without_translations_reports_no_language_findings(
