@@ -119,9 +119,7 @@ def test_scene_collection_organized_by_a_catalog_still_owes_a_mirror(
 ) -> None:
     """core.md permits a catalog below a collection to group its items.
 
-    The scenes are then not the collection's containment children, but they
-    are still its items, so the mirror is still owed. Resolving ownership by
-    direct containment alone makes this rule skip without saying so.
+    The scenes are still the collection's items, so ownership cannot rest on direct containment.
     """
     root = _scene_collection(catalog, "scene-a", "scene-b")
     nest_items_under_organizing_catalog(root, root / "scenes")
@@ -207,8 +205,7 @@ def test_mirror_on_an_itemless_collection_is_left_to_the_structural_rule(
 ) -> None:
     """A mirror over nothing is a missing item tree, which PTL-COL-005 reports.
 
-    Neither PTL-MIR rule piles on: PTL-MIR-001 nudges towards a mirror that is
-    already there, and PTL-MIR-002 finds the registration correct.
+    Neither PTL-MIR rule piles on: the mirror exists and its registration is correct.
     """
     catalog.collection("scenes")
     root = catalog.write()

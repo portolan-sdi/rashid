@@ -1,8 +1,6 @@
-"""Live-hosting pass tests.
+"""Live-hosting pass tests, each with a fake ``Prober`` because the default one reaches the network.
 
-The default prober reaches the network, so every deterministic test injects a
-fake ``Prober``; the real-HTTP path is covered by the ``network``-marked
-integration test in ``tests/integration/test_live_remote.py``.
+``tests/integration/test_live_remote.py`` covers the real-HTTP path under the ``network`` marker.
 """
 
 from __future__ import annotations
@@ -335,9 +333,8 @@ def test_duplicate_url_headed_once(catalog: CatalogBuilder) -> None:
 
 
 def test_duplicate_url_still_checks_every_declared_size(catalog: CatalogBuilder) -> None:
-    # Two assets share one URL but disagree on file:size: at most one can be
-    # right. The HEAD is deduplicated, the check is not — found by dogfooding
-    # two collections pointing at the same hosted parquet.
+    # Two assets share one URL but disagree on file:size, so at most one is right.
+    # The HEAD is deduplicated; the check is not.
     catalog.collection(
         "roads",
         assets={
@@ -354,10 +351,8 @@ def test_duplicate_url_still_checks_every_declared_size(catalog: CatalogBuilder)
 
 
 def test_upstream_hosts_are_not_probed(catalog: CatalogBuilder) -> None:
-    # PORTO-CORE-073: the Data Storage MUSTs reach the servers hosting the
-    # catalog's own cloud-native assets. census.gov serves an upstream original
-    # and api.example.gov an unrelated export; neither is the publish host, so
-    # neither is probed. What the assets are roled does not enter into it.
+    # PORTO-CORE-073: the Data Storage MUSTs reach only the publish host, whatever the role,
+    # so neither the census.gov original nor the api.example.gov export is probed.
     source = _remote_asset("https://www2.census.gov/geo/tiger/counties.zip")
     source["roles"] = ["source"]
     unroled = _remote_asset("https://api.example.gov/export.geojson")
@@ -387,9 +382,8 @@ def test_absolute_href_on_the_publish_host_is_probed(catalog: CatalogBuilder) ->
 
 
 def test_source_role_alone_does_not_exempt_from_probing(catalog: CatalogBuilder) -> None:
-    # Hosting decides, not the role. Without base_url there is no publish host
-    # to compare against, so an absolute href is probed as declared whatever it
-    # carries — the documented limit of the carve-out.
+    # Without base_url there is no publish host to compare against, so an absolute href
+    # is probed whatever its role: the documented limit of the carve-out.
     source = _remote_asset()
     source["roles"] = ["source"]
     catalog.collection("roads", assets={"data": source})
@@ -480,8 +474,7 @@ def test_live_off_by_default(catalog: CatalogBuilder) -> None:
 def test_disabling_every_live_check_skips_pass(catalog: CatalogBuilder) -> None:
     """The pass is skipped only when every check it can emit is disabled.
 
-    ``PTL-ZAR-003`` probes a Zarr store's cross-origin policy from this pass,
-    so it belongs in the set; leaving it out leaves the pass with work to do.
+    ``PTL-ZAR-003`` probes a Zarr store's cross-origin policy from this pass, so it is in the set.
     """
     catalog.collection("roads", assets={"data": _remote_asset()})
     root = catalog.write()
@@ -620,11 +613,8 @@ def test_runner_threads_live_base_url(catalog: CatalogBuilder) -> None:
     assert "https://data.example.org/cat/roads/data.parquet" in prober.head_calls
 
 
-# --- base_url: every link target must exist on the publish host (#189) --------
-#
-# The defect these guard: a publisher uploads the assets but not the nested
-# catalog.json and item documents. Every asset probe passes; the tree's child
-# and item links answer 404; a STAC browser hangs on the collection.
+# --- base_url: every link target must exist on the publish host ---------------
+# Guards an upload of assets without the nested catalog.json and items, where links answer 404.
 
 _BASE = "https://data.example.org/cat"
 
@@ -712,9 +702,8 @@ def test_missing_item_document_is_an_error_on_the_item_link(catalog: CatalogBuil
 def test_url_named_by_many_links_is_probed_once_and_reported_once(
     catalog: CatalogBuilder,
 ) -> None:
-    # collection.json is the catalog's child, each item's parent, and each
-    # item's collection: five links, one URL, one HEAD, one finding — against
-    # the first link in path order, the catalog's child link.
+    # collection.json is the target of five links: one URL, one HEAD, and one finding
+    # against the first link in path order, the catalog's child link.
     graph = _nested_tree(catalog)
     url = f"{_BASE}/sector-1/roads/collection.json"
     prober = StatusProber({url: 404})
@@ -769,7 +758,7 @@ def test_absolute_link_on_the_publish_host_is_probed_as_declared(
 
 
 def test_without_base_url_no_link_is_probed(catalog: CatalogBuilder) -> None:
-    """Regression guard: no base_url means the asset-only pass of before #189."""
+    """No base_url means an asset-only pass."""
     catalog.subcatalog("sector-1").collection("roads", assets={"data": _remote_asset()})
     graph = CatalogGraph.load(catalog.write())
     prober = StatusProber()
@@ -781,9 +770,7 @@ def test_without_base_url_no_link_is_probed(catalog: CatalogBuilder) -> None:
 def test_link_findings_follow_sorted_url_order(catalog: CatalogBuilder) -> None:
     """The HEADs after a host's first one run in parallel, in any order.
 
-    Only the first request is sent alone, so it alone has a fixed place. The
-    findings must not depend on which request finished first: they follow
-    sorted URL order, and each URL is asked once.
+    Findings follow sorted URL order, not finish order, and each URL is asked once.
     """
     graph = _nested_tree(catalog)
     asset_urls = {
@@ -916,12 +903,8 @@ def test_disabling_link_target_rule_silences_it(catalog: CatalogBuilder) -> None
     assert LIV_LINK_TARGET not in {f.rule_id for f in report.findings}
 
 
-# --- the root self link as the publish base (#160) ----------------------------
-#
-# core.md, Links: a published root catalog SHOULD carry an absolute self link
-# (PORTO-CORE-081). It names the base every file is served under, so a catalog
-# that carries one needs no --live-base-url; and when the caller names a base
-# too, the two must agree.
+# --- the root self link as the publish base (PORTO-CORE-081) -----------------
+# It names the base, so no --live-base-url is needed; when the caller names one, they must agree.
 
 
 def _self_linked_tree(catalog: CatalogBuilder, self_href: str = f"{_BASE}/catalog.json") -> Path:
@@ -1130,12 +1113,8 @@ def test_runner_reports_self_base_and_it_can_be_disabled(catalog: CatalogBuilder
     assert LIV_SELF_BASE not in {f.rule_id for f in report.findings}
 
 
-# --- the default prober's outgoing request headers ---------------------------
-#
-# The fake prober above never builds a Request, so a missing or malformed
-# User-Agent is invisible to every test that uses it. These drive the real
-# _DefaultProber against a recording opener instead (#64). Its HEAD goes to
-# obstore first, so _record makes obstore fail and the HEAD falls back.
+# --- the default prober's outgoing request headers: real _DefaultProber, recording opener ---
+# Its HEAD goes to obstore first, so _record makes obstore fail and the HEAD falls back.
 
 
 class _RecordedResponse:
@@ -1333,11 +1312,8 @@ def test_the_first_head_on_a_host_goes_alone(catalog: CatalogBuilder) -> None:
     assert _ids(findings) == [LIV_UNAVAILABLE]
 
 
-# --- a redirect off https is reported, never followed (#226) ----------------
-#
-# The defect these guard: urllib's default opener follows a redirect from
-# https to plain http. The probe then sent a plain-text request to the host the
-# redirect named, and the live pass reported that answer as the asset's.
+# --- a redirect off https is reported, never followed -------------------------
+# urllib's default opener follows https to http and would report that answer as the asset's.
 
 
 class _PlainHttp:
@@ -1448,9 +1424,8 @@ def test_a_ranged_get_off_https_skips_the_range_and_cors_checks(catalog: Catalog
 
     findings = validate_live(graph, prober)
 
-    # The ranged GET and the HEAD of the one asset redirect: one finding, not
-    # two. No other asset can stand in, so a warning says the host checks did
-    # not run.
+    # The ranged GET and the HEAD both redirect: one finding, not two. No other asset
+    # can stand in, so a warning says the host checks did not run.
     assert _ids(findings) == [LIV_OFF_HTTPS, LIV_UNAVAILABLE]
     assert "a ranged GET of" in findings[0].message
     assert "did not run: every asset on it redirects off https" in findings[1].message
@@ -1833,9 +1808,7 @@ _STORE_METADATA = f"{_STORE_URL}/zarr.json"
 class _ZarrProber(FakeProber):
     """A prober that answers the store's metadata URL differently from the asset.
 
-    The store href names a key prefix, so the asset probes read whatever the
-    host says about a directory; only the ``zarr.json`` answer settles the
-    store's cross-origin policy.
+    The store href is a key prefix, so only the ``zarr.json`` answer settles cross-origin policy.
     """
 
     def __init__(self, metadata: ProbeResponse) -> None:
@@ -1873,9 +1846,7 @@ def test_a_store_whose_metadata_allows_no_origin_is_reported(catalog: CatalogBui
 def test_a_store_that_serves_no_metadata_cannot_be_judged(catalog: CatalogBuilder) -> None:
     """An unsettled incubating question is reported inside the incubating family.
 
-    Reporting it as PTL-LIV-000 would put it under a conformance check, where
-    the severity cap does not reach and a reader looking at the Zarr findings
-    would not see it.
+    PTL-LIV-000 would sit outside the severity cap and away from the Zarr findings.
     """
     missing = ProbeResponse(status=404, headers={})
     findings = validate_live(_graph_with_store(catalog), _ZarrProber(missing))
@@ -1927,8 +1898,7 @@ def test_a_relative_store_href_is_probed_under_the_base(catalog: CatalogBuilder)
 def test_a_store_on_a_scheme_that_cannot_be_probed_is_skipped(catalog: CatalogBuilder) -> None:
     """An ``s3`` store href has no https URL to probe, and ``PTL-AST-002`` owns it.
 
-    The collection also carries a probeable https asset, so the pass runs
-    rather than stopping at "nothing to probe".
+    A probeable https asset keeps the pass from stopping at "nothing to probe".
     """
     store = {
         "href": "s3://example-bucket/temps.zarr",
@@ -1948,9 +1918,7 @@ def test_a_host_that_serves_only_zarr_stores_is_not_probed_as_an_asset_host(
 ) -> None:
     """A store href names a key prefix, which no host serves as an object.
 
-    The host answers the prefix with 403 or 404, so probing it as an asset
-    would report range and CORS defects the store does not have. The pass
-    probes the store's ``zarr.json`` only, and runs without a base URL.
+    Probing the prefix (403 or 404) reports false range and CORS defects, so only ``zarr.json``.
     """
     prober = _ZarrProber(_good_range())
     prober.range_response = ProbeResponse(status=prefix_status, headers={})
@@ -1999,10 +1967,7 @@ def test_a_store_on_another_host_than_the_publish_base_is_still_probed(
 ) -> None:
     """PORTO-CORE-073's publish-host scoping does not reach the Zarr store rule.
 
-    A catalog commonly publishes its metadata on one host and its store on a
-    bucket with another name. The asset probes drop that store as somebody
-    else's bytes; the Zarr profile binds the store itself, so this probe keeps
-    it.
+    A store often sits on another bucket; the Zarr profile binds the store itself, so it is probed.
     """
     denied = _good_range()
     del denied.headers["access-control-allow-origin"]
@@ -2030,8 +1995,7 @@ def test_a_source_store_is_not_probed(catalog: CatalogBuilder) -> None:
 def test_a_dead_host_costs_one_store_probe(catalog: CatalogBuilder) -> None:
     """A host that fails in transport is dropped, as the asset probes drop one.
 
-    Without the short-circuit a catalog of a hundred stores on one dead host
-    waits for a hundred timeouts and reports a hundred times.
+    Otherwise a hundred stores on one dead host cost a hundred timeouts and findings.
     """
 
     class _Dead(_ZarrProber):

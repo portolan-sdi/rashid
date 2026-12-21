@@ -1,10 +1,6 @@
-"""Extension pass tests.
+"""Extension pass tests, with a fake ``Validator`` and the real one over the vendored closure.
 
-Deterministic tests inject a fake ``Validator``; the real validator runs
-offline against the vendored extension closure, so it is exercised directly
-too — against both a field constraint (Projection's ``proj:code`` type) and a
-structural one (Web Map Links' required map link), because an extension schema
-constrains more than enum values.
+The real one checks a field and a structural constraint, since schemas constrain more than enums.
 """
 
 from __future__ import annotations
@@ -26,9 +22,9 @@ pytestmark = pytest.mark.unit
 
 PROJECTION_URI = "https://stac-extensions.github.io/projection/v2.0.0/schema.json"
 WEB_MAP_LINKS_URI = "https://stac-extensions.github.io/web-map-links/v1.3.0/schema.json"
-# Registered, but at a version the registry no longer pins.
+# Registered, but at a version the registry does not pin.
 RASTER_UNPINNED_URI = "https://stac-extensions.github.io/raster/v1.1.0/schema.json"
-# Never registered. The reproducer extension from issue #155.
+# Never registered.
 EO_URI = "https://stac-extensions.github.io/eo/v2.0.0/schema.json"
 LANGUAGE_URI = "https://stac-extensions.github.io/language/v1.0.0/schema.json"
 
@@ -120,9 +116,7 @@ def test_a_registered_extension_at_an_unpinned_version_is_validated_against_its_
 ) -> None:
     """Never judge v1.1.0 content by the v2.0.0 schema, and never skip it either.
 
-    A skip would let a catalog turn its schema errors into a PTL-CNF-004
-    warning by declaring an older version. The declared version's schema is
-    fetched even without allow_network, because the registry approves the host.
+    A skip turns schema errors into a PTL-CNF-004 warning; the registry approves the host for fetch.
     """
     catalog.collection("roads", stac_extensions=[RASTER_UNPINNED_URI])
     fetched: list[str] = []
@@ -191,10 +185,7 @@ def test_an_unregistered_extension_is_fetched_when_network_is_allowed(
 def test_the_vendored_closure_covers_every_registered_extension() -> None:
     """Each pinned URI resolves offline, so no pinned extension silently skips.
 
-    This is the guard that keeps the profile's registry and the vendored tree
-    in step. Adding an extension to the registry without re-running
-    ``scripts/vendor_stac_schemas.py`` fails here rather than degrading every
-    catalog that declares it to a PTL-EXT-002 notice.
+    A registry addition without re-running ``scripts/vendor_stac_schemas.py`` fails here.
     """
     from importlib import resources
 
@@ -218,7 +209,7 @@ def test_the_vendored_closure_covers_every_registered_extension() -> None:
 
 
 def test_projection_type_violation_is_caught_offline(catalog: CatalogBuilder) -> None:
-    """Issue #154's reproducer: proj:code must be a string or null."""
+    """proj:code must be a string or null."""
     collection = catalog.collection("roads", stac_extensions=[PROJECTION_URI])
     collection.overrides["assets"] = {
         "data": {
@@ -248,10 +239,9 @@ def test_a_valid_projection_value_passes_offline(catalog: CatalogBuilder) -> Non
 
 
 def test_a_missing_required_map_link_is_caught_offline(catalog: CatalogBuilder) -> None:
-    """A structural constraint, not a field enum. The real moldova-geodata failure.
+    """A structural constraint, not a field enum, from the moldova-geodata catalog.
 
-    The collection declares Web Map Links and carries a ``service`` link, which
-    is not one of the relations the extension's ``contains`` constraint accepts.
+    A ``service`` link is not a relation the Web Map Links ``contains`` constraint accepts.
     """
     catalog.collection("roads", stac_extensions=[WEB_MAP_LINKS_URI])
     findings = validate_extensions(_graph(catalog))
@@ -293,8 +283,7 @@ def test_a_failed_fetch_affects_only_the_uri_that_failed(
 ) -> None:
     """A dead URI must not stop validation of the objects the pass has not reached.
 
-    The dead extension is on the root catalog, which the pass visits first.
-    The Projection errors on both collections must still be reported.
+    The dead extension is on the root, visited first; both collections' errors must still appear.
     """
     dead = "https://example.invalid/dead/v1.0.0/schema.json"
     catalog.overrides["stac_extensions"] = [dead]
@@ -421,9 +410,7 @@ def test_a_pinned_extension_missing_from_the_wheel_is_reported_not_validated(
 ) -> None:
     """A vendoring gap must degrade to PTL-EXT-002, never to a false pass.
 
-    test_the_vendored_closure_covers_every_registered_extension stops this
-    reaching a release. If one ever did, the object is unvalidated, and the
-    report has to say so.
+    test_the_vendored_closure_covers_every_registered_extension keeps this out of releases.
     """
     catalog.collection("roads", stac_extensions=[PROJECTION_URI])
     from rashid_core import extensions as extensions_module
@@ -482,13 +469,8 @@ def test_the_extension_store_is_empty_without_a_vendored_tree(
         jsonschema_mod.vendored_extension_schemas.cache_clear()
 
 
-# --- the registry drives the pass, end to end -----------------------------
-#
-# The Language extension is the worked example. The profile's registry pins
-# it, so the vendoring script fetches its schema and this pass applies it,
-# with no Language-specific code anywhere in rashid. These tests prove the
-# schema is evaluated, not merely resolved: an empty report alone cannot tell
-# a clean validation from a skipped one.
+# --- the registry drives the pass, end to end: Language, with no Language code --
+# These prove the schema is evaluated, since an empty report cannot tell clean from skipped.
 
 
 def test_the_language_extension_is_pinned_and_vendored() -> None:

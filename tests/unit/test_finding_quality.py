@@ -1,16 +1,6 @@
-"""The finding-quality gate: every ERROR is actionable without reading prose.
+"""The finding-quality gate: every ERROR carries an imperative ``fix_hint`` and a ``json_pointer``.
 
-The downstream consumer renders a finding as a requirement an agent has to
-satisfy, so an ERROR that says only what is wrong costs a round trip. This
-module builds a deliberately broken tree that trips as many ERROR-severity
-rules as one corpus can reach, then asserts that every ERROR finding it
-produces carries an imperative ``fix_hint`` and a ``json_pointer`` locating
-the defect.
-
-Two documented tables carry the exceptions, following ``_SEVERITY_EXCEPTIONS``
-in ``test_spec_coverage.py``: each entry says why the field is meaningless for
-that rule, and an entry that stops being exercised fails the gate, so neither
-table can rot.
+Each exception table entry says why the field is meaningless; an unexercised entry fails the gate.
 """
 
 from __future__ import annotations
@@ -218,9 +208,8 @@ def _add_collections(catalog: CatalogBuilder) -> None:
         },
     )
 
-    # A classified raster band that declares no classification extension, a
-    # malformed class name, a nodata class off the band's nodata, and a legacy
-    # raster:bands list with no class list on the matching STAC 1.1 band.
+    # A classified band with no classification extension, a malformed class name, a nodata
+    # class off the band's nodata, and legacy raster:bands with no class list on the STAC 1.1 band.
     catalog.collection(
         "classified",
         assets={
@@ -271,10 +260,8 @@ def _mutate_collections(root: Path) -> None:
         d["links"] = [ln for ln in d["links"] if ln["rel"] != "parent"]
 
     mutate_json(root / "bad_layer" / "collection.json", break_layer)
-    # The collection's only describedby link is absolute and not markdown. It
-    # has to replace the good link rather than sit beside it: a second
-    # describedby link is legal, and PTL-FIL-003 passes as long as one link
-    # resolves to the sibling README.md.
+    # The only describedby link is absolute and not markdown. It replaces the good link, since
+    # PTL-FIL-003 passes while any describedby link resolves to the sibling README.md.
     mutate_json(
         root / "mirror-gap" / "collection.json",
         lambda d: d.__setitem__(
@@ -409,8 +396,7 @@ def broken_tree(tmp_path: Path) -> Path:
 def error_findings(tmp_path: Path) -> list[Finding]:
     """Every ERROR finding the corpus produces.
 
-    Two trees, because a catalog cannot be both present and absent: the broken
-    tree for the rules, and an empty directory for the missing-root report.
+    A broken tree feeds the rules and an empty directory feeds the missing-root report.
     """
     findings = list(
         validate(broken_tree(tmp_path), options=ValidationOptions(structural=False)).findings

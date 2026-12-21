@@ -122,8 +122,7 @@ def test_missing_items_are_reported_outside_the_thumbnail_message(
 ) -> None:
     """A collection that owes items gets a structural error, not a hint in prose.
 
-    PTL-VIZ-001 still reports what it cannot decide, but the absent items now
-    reach the reader as PTL-COL-005, an ERROR that names them directly.
+    PTL-VIZ-001 reports what it cannot decide; the absent items arrive as PTL-COL-005, an ERROR.
     """
     catalog.collection(
         "scenes",
@@ -231,7 +230,7 @@ def test_declared_columns_without_geometry_mark_tabular(catalog: CatalogBuilder)
 
 @pytest.mark.parametrize("name", ["Shape", "wkb_geometry"])
 def test_wkb_geometry_column_names_mark_geospatial(catalog: CatalogBuilder, name: str) -> None:
-    """Esri and GDAL/OGR default geometry column names identify geometry (#334)."""
+    """Esri and GDAL/OGR default geometry column names identify geometry."""
     asset = default_asset()
     asset["table:columns"] = [{"name": "id", "type": "int64"}, {"name": name, "type": "binary"}]
     catalog.collection("rivers", assets={"data": asset})

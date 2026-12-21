@@ -1,10 +1,6 @@
-"""URL mode: reading a published catalog by following its links (#160).
+"""URL mode: reading a published catalog by following its links, served from disk by a fake.
 
-The default fetcher reaches the network, so every test here serves a
-``CatalogBuilder`` tree through a fake that answers from disk. That keeps the
-documents real — the same links, sidecars, and assets a directory walk would
-see — while letting a test remove a document from the host without removing
-it from the tree, which is the fault URL mode exists to catch.
+A test can drop a document from the host but not the tree, the fault URL mode exists to catch.
 """
 
 from __future__ import annotations
@@ -52,9 +48,7 @@ _ROOT_URL = f"{_BASE}catalog.json"
 class DirFetcher:
     """Serve a directory as if published under ``base``.
 
-    ``missing`` names paths under the base that answer 404 although the file
-    exists on disk — the publisher skipped them. ``broken`` names paths whose
-    fetch raises, as a dead host does.
+    ``missing`` paths answer 404 though on disk; ``broken`` paths raise, as a dead host does.
     """
 
     def __init__(
@@ -385,10 +379,9 @@ def test_unparseable_document_is_written_and_not_followed(
 def test_crawl_follows_a_document_with_a_byte_order_mark(
     catalog: CatalogBuilder, tmp_path: Path
 ) -> None:
-    """The crawl parses bytes as ``json.loads`` does, as rashid 0.3.0 did.
+    """The crawl parses bytes as ``json.loads`` does.
 
-    The graph load still reports the BOM; the crawl must not hide the
-    documents below it.
+    The graph load reports the BOM; the crawl must not hide the documents below it.
     """
     root = _nested(catalog)
     sector = root / "sector-1" / "catalog.json"

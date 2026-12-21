@@ -1,9 +1,6 @@
 """Unit tests for rashid_core._trace: counters, spans, the Chrome trace, and logging setup.
 
-The module is stdlib-only and names no rashid module, so the same file can
-serve another package. Each test here checks one behavior a caller relies on:
-exact counts from many threads, a free span when timings are off, parent
-spans that survive a thread pool, and log records that reach stderr only.
+The module is stdlib-only and names no rashid module, so another package can reuse it.
 """
 
 from __future__ import annotations

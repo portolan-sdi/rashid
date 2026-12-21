@@ -1,14 +1,6 @@
-"""How much of an asset the byte checks actually read.
+"""How much of an asset the byte checks read, asserted on bytes handed out, not findings.
 
-``check_bytes`` derives three findings from one pass over the object: the
-checksum needs every byte, ``file:size`` needs every byte, and the format magic
-needs the first ``_HEAD_BYTES``. When none of the three can be produced, the
-object must not be touched at all — a remote COG on someone else's host is a
-full download per asset otherwise (#86). These tests assert on bytes handed out,
-not only on findings, because the findings were already correct before.
-
-The reader is a fake serving in-memory bytes, so nothing here reaches the
-network or the geospatial stack.
+When no checksum, size, or magic finding is possible, ``check_bytes`` must not touch the object.
 """
 
 from __future__ import annotations
@@ -42,8 +34,7 @@ def _multihash(payload: bytes, code: str = "12") -> str:
 class _CountingStream:
     """An iterator over one payload that records what it handed out.
 
-    A class rather than a generator so ``closed`` records an explicit
-    ``close()`` call and not the collector reclaiming an abandoned generator.
+    A class, so ``closed`` records an explicit ``close()``, not garbage collection.
     """
 
     def __init__(self, payload: bytes, chunk: int) -> None:
@@ -87,9 +78,7 @@ class _ExplodingStream:
 class _CountingReader:
     """Serves one href's bytes and keeps the stream it handed out.
 
-    ``locate`` returns None so ``check_node`` stops after the byte checks: the
-    format-specific checks read the same fake bytes through a real path and
-    would drown the byte count this file is about.
+    ``locate`` returns None so ``check_node`` stops before the format checks inflate the count.
     """
 
     def __init__(

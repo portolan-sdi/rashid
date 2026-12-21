@@ -1,21 +1,6 @@
-"""Permission tests: rashid accepts what a ``MAY`` requirement permits.
+"""Permission tests: each builds one form a ``MAY`` permits and asserts an empty report.
 
-A ``MUST`` or ``SHOULD`` in the spec's requirements manifest earns a check that
-cites it, and ``tests/unit/test_spec_coverage.py`` gates that citation. A
-``MAY`` grants the publisher a permission instead, so there is usually nothing
-for a check to cite. The obligation it puts on a validator is the negative one:
-do not report the permitted form.
-
-Each test here builds one permitted form and asserts rashid reports nothing.
-The whole report is asserted rather than one rule id, because the risk a
-permission test guards against is an unrelated rule widening until it swallows
-the permission. The forms themselves live in ``tests/property/permitted.py``,
-which ``tests/property/test_invariance.py`` composes over generated catalogs.
-
-:data:`PERMISSION_TESTS` maps each requirement to the test that covers it.
-``test_spec_coverage.py`` reads the mapping and resolves every name against
-this module, so deleting a test fails the coverage gate rather than quietly
-dropping a requirement.
+The whole report is asserted, so no unrelated rule widens to swallow the permission.
 """
 
 from __future__ import annotations
@@ -176,16 +161,7 @@ def test_converted_source_may_be_retained_alongside_the_parquet(catalog: Catalog
 def test_a_catalog_may_publish_an_alternate_language_tree(catalog: CatalogBuilder) -> None:
     """PORTO-CORE-079: a catalog MAY carry its metadata in more than one language.
 
-    The tree the STAC Language extension prescribes looks like a stray
-    sub-catalog to a walk of the file system. Before the carve-out landed,
-    rashid asked it for a ``parent`` link, asked the root for a ``child`` link
-    to it, and called the repeated collection ID a duplicate, so a publisher
-    following the extension could not pass. The whole report is asserted,
-    because any one of those three would defeat the permission on its own.
-
-    The report stays empty now that the profile's registry pins the Language
-    extension. The extension pass validates both roots against its schema and
-    finds nothing, rather than reporting that it could not check them.
+    A file walk sees the Language tree as a stray sub-catalog, with links and a duplicate ID owed.
     """
     root = _roads(catalog)
     permitted.language_tree(root)
@@ -198,15 +174,9 @@ def test_a_catalog_may_publish_an_alternate_language_tree(catalog: CatalogBuilde
 def test_a_zarr_store_may_declare_an_s3_href_beside_the_https_one(
     catalog: CatalogBuilder,
 ) -> None:
-    """PORTO-ZARR-005: an ``s3://`` href MAY sit beside the ``https`` one.
+    """PORTO-ZARR-005: an ``s3://`` href MAY sit beside the ``https`` one, as an ``alternate``.
 
-    The STAC spelling for a second location of one object is the Alternate
-    Assets extension, so the permitted form is an ``alternate`` member on the
-    Zarr asset rather than a second asset. ``PTL-AST-002`` bans a non-https
-    asset href, and the two coexist only because that rule reads each asset's
-    own ``href`` and never the alternates beneath it. The whole report is
-    asserted, because the Zarr checks read the same asset and could reach the
-    alternate as easily.
+    ``PTL-AST-002`` bans non-https hrefs but reads only each asset's own ``href``, not alternates.
     """
     catalog.collection("temps", title="Daily Temperatures")
     root = catalog.write()

@@ -1,13 +1,6 @@
-"""Unit tests for data scope — which assets the data pass is allowed to read.
+"""Unit tests for data scope: ``--data-scope local`` reads only the catalog's own assets.
 
-A metadata-only mirror declares terabytes of assets on someone else's host and
-a handful of its own; ``--data-scope local`` checks the ones it owns and reads
-nothing else (#86). These tests use a fake validator that streams every asset
-and records what came back, so the scope wiring is covered without the
-geospatial stack, exactly as ``test_data.py`` does. The remote read is replaced
-throughout: a stub stream for the default scope, a sentinel that fails the test
-for the local one, which is how "zero remote bytes" is asserted rather than
-assumed.
+In local scope the remote read is a sentinel that fails the test, so zero remote bytes is asserted.
 """
 
 from __future__ import annotations
@@ -70,8 +63,7 @@ def _mirror_graph(catalog: CatalogBuilder) -> tuple[CatalogGraph, Node]:
 def _streaming_validator(consumed: dict[str, int | None]) -> Validator:
     """Stream every asset the reader will hand over, recording the byte count.
 
-    ``None`` records an href the reader refused, which is what distinguishes a
-    skipped asset from an empty one.
+    ``None`` records an href the reader refused, so a skipped asset differs from an empty one.
     """
 
     def check(node: Node, reader: AssetReader) -> list[DataDefect]:
@@ -205,8 +197,7 @@ def test_explicit_default_factory_matches_the_default(
 def _reader_recorder(seen: list[str]) -> Validator:
     """Record whether the reader the validator gets would read a remote asset.
 
-    The pass hands the validator its reader behind a wrapper, so the
-    reader's answer, not its class, shows which factory built it.
+    The reader arrives behind a wrapper, so its answer, not its class, shows which factory built it.
     """
 
     def check(node: Node, reader: AssetReader) -> list[DataDefect]:

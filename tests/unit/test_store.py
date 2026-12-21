@@ -274,8 +274,7 @@ def test_a_download_may_outlast_the_read_timeout(
 ) -> None:
     """The timeout bounds each wait for bytes, not the whole download.
 
-    A large asset takes longer than any single wait to hash. A limit on the
-    whole request would turn every such asset into an unread one.
+    A whole-request limit would leave every large asset unread.
     """
     monkeypatch.setitem(_store.CLIENT_OPTIONS, "read_timeout", timedelta(seconds=0.5))
     _store.reset()

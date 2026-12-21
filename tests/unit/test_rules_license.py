@@ -39,9 +39,7 @@ def test_case_insensitive_near_miss_gets_hint(catalog: CatalogBuilder) -> None:
 def test_the_hint_is_built_from_the_exported_lookup(catalog: CatalogBuilder) -> None:
     """The rule and rashid_core.api.canonical_spdx_id must agree on the spelling.
 
-    A downstream tool prints the exported lookup's answer. If the rule ever
-    grows a second, private lookup again, the two start printing different
-    spellings for the same typo and this test goes red.
+    Downstream tools print the exported lookup, so a private second lookup would diverge.
     """
     catalog.collection("roads", license="apache-2.0")
     findings = findings_for(validate(catalog.write()), "PTL-LIC-001")

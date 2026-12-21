@@ -1,4 +1,4 @@
-"""PTL-DAT-011: each overview level reduces the one before it by 2–10 (#327)."""
+"""PTL-DAT-011: each overview level reduces the one before it by 2–10."""
 
 from __future__ import annotations
 

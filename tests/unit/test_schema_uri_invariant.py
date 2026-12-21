@@ -1,13 +1,6 @@
 """rashid's schema-URI pattern must match every vendored profile schema's ``$id``.
 
-The keystone regression guard for spec drift. ``SCHEMA_URI_PATTERN`` (behind
-``PTL-CNF-001``) encodes what rashid considers a valid Portolan schema URI; the
-authority for that shape is each published schema's own ``$id``. When the spec
-renamespaced its schema host, this invariant broke silently and rashid began
-rejecting every conformant catalog. Asserting it over every vendored version
-turns the next such move into a failing test the moment the schema is
-re-vendored — and does so version-agnostically: a new ``vX.Y.Z`` is covered as
-soon as it lands in the bundled package data, no code change.
+``SCHEMA_URI_PATTERN`` (``PTL-CNF-001``) must follow a schema host move, or every catalog fails.
 """
 
 from __future__ import annotations

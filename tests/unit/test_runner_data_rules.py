@@ -28,9 +28,7 @@ def _rules_of(prefix: str) -> frozenset[str]:
 def _incubating_in(stage: str) -> frozenset[str]:
     """The incubating checks a pass runs beside its own family.
 
-    A pass's checks no longer share one id family. The Zarr profile's store
-    checks run in the data pass and its cross-origin probe in the live pass, so
-    each gate holds part of ``PTL-ZAR`` as well as all of its own family.
+    Zarr store checks run in the data pass and its CORS probe in the live pass.
     """
     return frozenset(
         info.id for info in CHECKS.values() if is_incubating(info.id) and info.stage == stage
@@ -66,8 +64,7 @@ def _spy() -> tuple[list[str], data_pass.Validator]:
 def test_mirror_rule_keeps_the_pass_alive(catalog: CatalogBuilder) -> None:
     """Disabling every rule but ``PTL-DAT-016`` must still run the pass.
 
-    The concrete regression: with the mirror rule missing from the gate, these
-    fifteen ids skipped a sixteenth the caller had left enabled.
+    A gate missing the mirror rule would skip it although the caller left it enabled.
     """
     catalog.collection("roads").item("seg1")
     root = catalog.write()

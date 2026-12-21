@@ -1,9 +1,6 @@
-"""Unit tests for rashid_core._json.
+"""Unit tests for rashid_core._json: each case parses exactly as ``json.loads`` does.
 
-Each case here must parse exactly as ``json.loads`` parses the same object,
-bytes or ``str``. A document that does not parse must fail with the stdlib's
-message, because ``CatalogGraph.load`` quotes that message in the parse-error
-finding.
+A parse failure keeps the stdlib's message, which ``CatalogGraph.load`` quotes in its finding.
 """
 
 from __future__ import annotations

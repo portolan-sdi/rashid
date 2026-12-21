@@ -1,33 +1,6 @@
-"""The spec-coverage gate: every machine-checkable requirement is enforced.
+"""The spec-coverage gate: every validator requirement in the manifest is cited and enforced.
 
-The spec's requirements manifest (``specs/portolan/requirements.yaml``,
-vendored to ``tests/fixtures/requirements.yaml`` by
-``scripts/vendor_spec_fixtures.py``) assigns every normative statement a
-stable ID, an RFC 2119 severity, and an enforcement class: ``validator``
-(rashid must cite it) or ``process`` (not machine-checkable). Each rashid check
-declares the manifest IDs it enforces — ``Rule.spec_ids`` for metadata rules,
-``rashid_core.registry`` for other passes — and ``rashid_core.registry.CHECKS`` registers
-both in one id-space,
-carrying the strongest severity each check can emit.
-
-This module gates the join in both directions:
-
-- every ``enforcement: validator`` requirement at MUST or SHOULD is cited by
-  at least one check;
-- every ``enforcement: validator`` requirement at MAY is either cited by a
-  check or covered by a permission test in ``test_may_permissions.py``, which
-  asserts rashid reports nothing for the form the requirement permits;
-- every cited ID exists in the manifest;
-- severities map: a MUST is cited by at least one ERROR-severity check, a
-  SHOULD by at least one WARNING-or-stronger check, except where the spec
-  itself pins a softer severity (the documented exception table);
-- every check that cites spec IDs is exercised by at least one test.
-
-A requirement with ``status: incubating`` comes from a document under
-``specs/incubating/``. The spec says the validator checks it and reports a
-failure as a warning at most, so its floor and its ceiling are WARNING.
-``rashid_core.registry`` refuses an ERROR declaration for the check families that
-enforce such text, and ``rashid_core.runner.cap_incubating`` caps the findings.
+docs/development.md describes the gate; the manifest is tests/fixtures/requirements.yaml.
 """
 
 from __future__ import annotations
@@ -47,9 +20,7 @@ pytestmark = pytest.mark.unit
 _TESTS_DIR = Path(__file__).resolve().parent.parent
 _MANIFEST = _TESTS_DIR / "fixtures" / "requirements.yaml"
 
-# Manifest entries keep a fixed field order (id, severity, enforcement,
-# optional status, file, quote), possibly with comment lines between fields; the spec repo's
-# check_requirements.py validates the file upstream, so a plain scan is
+# The spec repo validates the manifest's fixed field order, so a regex scan is
 # reliable and keeps rashid free of a YAML dependency.
 _COMMENTS = r"(?:\s*#[^\n]*\n)*"
 _ENTRY = re.compile(
@@ -65,19 +36,13 @@ _ENTRY = re.compile(
 _ID_LINE = re.compile(r"^\s*- id:", re.MULTILINE)
 INCUBATING = "incubating"
 
-# MUST requirements deliberately not enforced by any ERROR-severity check.
-# Every entry quotes the spec text that mandates the softer severity; an
-# entry that stops being needed fails the gate so the table cannot rot.
+# MUSTs the spec itself pins below ERROR. An entry that stops being needed
+# fails the gate, so the table cannot rot.
 _SEVERITY_EXCEPTIONS: dict[str, str] = {
-    # core.md, Conformance and Versioning: "A validator MUST flag any catalog
-    # or collection whose declared URI differs from the root catalog's; such
-    # a mismatch is a warning, not an error, and a mixed-version catalog
-    # remains valid." The MUST is to flag; the spec pins the finding to
-    # warning (PTL-CNF-002).
+    # core.md, Conformance and Versioning: a schema-URI mismatch "is a warning,
+    # not an error" (PTL-CNF-002).
     "PORTO-CORE-010": "spec pins the schema-URI mismatch to a warning",
-    # core.md, Human-Readable Titles: "titles MUST be human-readable" paired
-    # with "A validator checks readability heuristically; it MUST flag a
-    # title that fails the check, and because heuristics misfire, the finding
+    # core.md, Human-Readable Titles: "because heuristics misfire, the finding
     # is a warning, not an error." (PTL-TTL-002)
     "PORTO-CORE-038": "spec pins the heuristic readability finding to a warning",
     # Same clause: PORTO-CORE-040's own MUST ("it MUST flag") is discharged by
@@ -158,10 +123,7 @@ def _validator_mays() -> list[str]:
 def test_every_validator_may_is_cited_or_has_a_permission_test() -> None:
     """A MAY is a permission, so the proof is that rashid does not report it.
 
-    Two discharges count. A check may cite the requirement, which is how a MAY
-    that permits a validator to *say* something is covered (``PORTO-CORE-055``,
-    ``PORTO-CORE-066``). Otherwise a permission test must supply the permitted
-    form and assert an empty report.
+    A check citing it also counts, as for a MAY that lets a validator say something.
     """
     cited = _citations()
     covered = set(cited) | set(may_permissions.PERMISSION_TESTS)
@@ -175,9 +137,7 @@ def test_every_validator_may_is_cited_or_has_a_permission_test() -> None:
 def test_every_permission_test_named_in_the_registry_exists() -> None:
     """The registry cannot outlive the tests it names.
 
-    Deleting a permission test leaves its entry pointing at nothing, which
-    fails here; deleting the entry too fails the coverage gate above. Either
-    way the requirement cannot lose its cover silently.
+    Deleting a test fails here; deleting its entry too fails the coverage gate above.
     """
     for req_id, name in may_permissions.PERMISSION_TESTS.items():
         test = getattr(may_permissions, name, None)
@@ -186,7 +146,7 @@ def test_every_permission_test_named_in_the_registry_exists() -> None:
 
 
 def test_permission_tests_claim_only_validator_mays() -> None:
-    """An entry for a requirement that is no longer a validator MAY is stale."""
+    """An entry for a requirement that is not a validator MAY is stale."""
     mays = set(_validator_mays())
     stale = [req_id for req_id in may_permissions.PERMISSION_TESTS if req_id not in mays]
     assert not stale, f"permission tests claim requirements that are not validator MAYs: {stale}"
@@ -222,7 +182,7 @@ def test_severity_mapping() -> None:
         if severity not in floors:
             continue
         if req_id in _SEVERITY_EXCEPTIONS:
-            # An exception that is no longer needed must be removed.
+            # An exception whose check now errors is stale and must be removed.
             assert severity == "MUST", f"{req_id}: exceptions are for MUST entries"
             assert strongest < _RANK[Severity.ERROR], f"stale severity exception: {req_id}"
             assert strongest >= _RANK[Severity.WARNING], f"{req_id} not even warned about"
@@ -235,11 +195,7 @@ def test_severity_mapping() -> None:
 def test_incubating_requirements_are_enforced_by_incubating_checks() -> None:
     """A check citing incubating text must be in a family that cannot error.
 
-    The two halves of the cap meet here: the manifest says the requirement is
-    outside the conformance surface, and ``rashid_core.registry.is_incubating``
-    says the check enforcing it caps at a warning. A check that cited one
-    without being in such a family would pass the severity floors above while
-    still being able to fail a catalog.
+    Otherwise it would pass the severity floors above yet still fail a catalog.
     """
     statuses = {req_id: status for req_id, _sev, _enf, status in _manifest_entries()}
     stray = [

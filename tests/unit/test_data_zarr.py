@@ -1,14 +1,6 @@
-"""The incubating Zarr profile checks, over hand-written Zarr v3 metadata.
+"""The incubating Zarr profile checks, run through the real data pass over metadata-only stores.
 
-Each fixture under ``tests/fixtures/zarr-stores`` is a store's metadata and
-nothing else: a tree of ``zarr.json`` documents, with no chunk data, because
-every validator-enforced requirement of the profile is decidable from metadata.
-``pyramid`` and ``flat`` are the conforming pair — one with consolidated
-metadata and a sharded two-level pyramid, one without either — and every other
-store breaks exactly what its name says.
-
-The checks run through the real data pass, so what these assert is what
-``rashid check`` reports for a catalog on disk.
+``pyramid`` and ``flat`` in ``tests/fixtures/zarr-stores`` conform; others break what they name.
 """
 
 from __future__ import annotations
@@ -122,8 +114,7 @@ def test_a_conforming_store_reports_nothing(catalog: CatalogBuilder, store: str)
 def test_a_conforming_catalog_passes_every_pass(catalog: CatalogBuilder) -> None:
     """The whole validator accepts the store, not just the Zarr checks.
 
-    ``file:size`` and ``file:checksum`` are absent because a store is a key
-    prefix rather than one object, so ``PTL-AST-003`` warns; nothing else does.
+    A store is a key prefix with no ``file:size`` or checksum, so only ``PTL-AST-003`` warns.
     """
     report = validate(write_store(catalog, "pyramid"))
     assert {f.rule_id for f in report.findings} == {"PTL-AST-003"}
@@ -402,9 +393,7 @@ def test_a_broken_store_never_fails_the_catalog(catalog: CatalogBuilder) -> None
 def test_a_remote_store_is_left_unread_in_local_scope(catalog: CatalogBuilder) -> None:
     """``--data-scope local`` reads the catalog's own files and nothing else.
 
-    The store reads go through the pass's asset reader, so narrowing the
-    reader narrows them too: no request leaves, and the profile's verdict is
-    that it could not be reached.
+    Store reads use the pass's asset reader, so no request leaves and the store is unreachable.
     """
     asset = zarr_asset(href="https://data.example.org/temps.zarr")
     catalog.collection(
@@ -434,11 +423,7 @@ def test_a_non_finite_layout_shape_does_not_abort_the_data_pass(
 ) -> None:
     """A shape that overflows to infinity must not raise out of the pass.
 
-    ``1e999`` is a valid JSON number literal that every parser reads as
-    infinity, and ``int(inf)`` raises. The exception used to escape the check,
-    which made ``validate_data`` report one ``PTL-DAT-000`` warning and abandon
-    every object after it, so a catalog with real errors later in the tree
-    passed.
+    ``1e999`` parses as infinity and ``int(inf)`` raises; an escape abandons every later object.
     """
     report = zarr_report(write_store(catalog, "non-finite-shape"))
     assert [f.rule_id for f in report.findings if f.rule_id == "PTL-DAT-000"] == []
@@ -447,8 +432,7 @@ def test_a_non_finite_layout_shape_does_not_abort_the_data_pass(
 def test_a_broken_store_does_not_hide_a_later_object(catalog: CatalogBuilder) -> None:
     """An error after the broken store is still reported.
 
-    This is what the abandoned pass cost: the collections are checked in path
-    order, so a store that raised in ``a-temps`` silenced ``z-temps``.
+    Collections run in path order, so a store raising in ``a-temps`` must not silence ``z-temps``.
     """
     bad = zarr_asset(**{"file:size": 1})
     catalog.collection(
@@ -473,8 +457,7 @@ def test_an_array_without_dimension_names_is_still_renderable(
 ) -> None:
     """``dimension_names`` is optional in Zarr v3, so its absence hides nothing.
 
-    The store below breaks the chunk-size and transform rules. Before the fix
-    it reported neither, because no axis could be named.
+    The store breaks the chunk-size and transform rules, which must fire with no named axis.
     """
     findings = zarr_findings(write_store(catalog, "unnamed-dimensions"))
     assert ZAR_CHUNK_SIZE in findings
@@ -486,9 +469,7 @@ def test_two_dimensional_coordinate_arrays_are_not_data_variables(
 ) -> None:
     """A curvilinear store names its coordinates as 2-D arrays over the same axes.
 
-    ``lat`` and ``lon`` carry both spatial dimensions, so an axis test alone
-    reads them as renderable arrays and reports three data variables where the
-    store publishes one.
+    An axis test alone reads ``lat`` and ``lon`` as data variables, giving three where there is one.
     """
     asset = zarr_asset(
         bands=[{"name": "z", "nodata": -9999, "statistics": {"minimum": 0, "maximum": 1}}]
@@ -577,8 +558,7 @@ def test_levels_that_halve_by_a_ceiling_division_are_accepted(
 def test_a_store_larger_than_the_document_budget_says_so(catalog: CatalogBuilder) -> None:
     """A store rashid read only part of cannot be judged in full, and says so.
 
-    The asset names more variables than the budget allows reads for, and the
-    store carries no consolidated metadata, so each one costs a request.
+    With no consolidated metadata each variable costs a request, and there are more than the budget.
     """
     bands = [{"name": f"v{index:03d}"} for index in range(80)]
     asset = zarr_asset(bands=bands)

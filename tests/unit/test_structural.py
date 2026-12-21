@@ -1,8 +1,6 @@
-"""Structural pass tests.
+"""Structural pass tests, with a fake ``Validator`` and the real one over vendored STAC 1.1.0.
 
-Deterministic tests inject a fake ``Validator``; the real validator runs
-offline against the vendored STAC 1.1.0 closure, so it is exercised directly
-too — including the builder's whole tree, which must be structurally valid.
+The real one also checks that the builder's whole tree is structurally valid.
 """
 
 from __future__ import annotations

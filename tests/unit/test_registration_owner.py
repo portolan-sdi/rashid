@@ -150,11 +150,9 @@ def test_networked_pass_gates_include_every_check_except_availability(
 
 
 def test_an_incubating_check_may_not_declare_an_error() -> None:
-    """An incubating requirement is outside the conformance surface.
+    """An incubating requirement is outside the conformance surface, so the registry refuses ERROR.
 
-    The declaration is refused at the registry so a new Zarr check cannot make
-    a store with broken metadata fail a run; ``rashid_core.runner.cap_incubating``
-    caps the findings as the second guard.
+    ``rashid_core.runner.cap_incubating`` caps the findings as the second guard.
     """
     check = registry.CHECKS[ids.ZAR_STORE_VERSION]
     assert registry.is_incubating(check.id)
