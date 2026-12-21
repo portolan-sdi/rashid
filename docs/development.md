@@ -18,8 +18,8 @@ Commit messages must follow [Conventional Commits](https://www.conventionalcommi
 Hooks run checks at commit and push time. CI runs both sets.
 
 ```bash
-# On commit: ruff, ruff-format, codespell,
-# actionlint, zizmor, jscpd, and file hygiene checks
+# On commit: ruff, ruff-format, codespell, actionlint,
+# zizmor, jscpd, check-comments, and file hygiene
 uv run prek run --all-files
 
 # On push: deptry, vulture, import-linter, and strict mypy
@@ -28,6 +28,22 @@ uv run prek run --all-files --stage pre-push
 ```
 
 [prek](https://github.com/j178/prek) reads `.pre-commit-config.yaml`. CI runs the same commands, so these checks apply even if you haven't installed the local hooks.
+
+### Docstrings and comments
+
+A docstring has at most 2 non-blank lines. A run of comment-only lines has at most 2 lines. Docstrings and comments hold no history: no issue numbers, dates, "used to", "no longer", "previously", or "formerly". Write the rationale and the history of a change in its commit and pull request bodies instead.
+
+`scripts/check_comments.py` enforces these rules on Python files, `pyproject.toml`, `.pre-commit-config.yaml`, and the workflows. These exceptions apply:
+
+- A line with a URL can name an issue. Record an upstream bug as a one-line comment with its URL.
+- Click command and group docstrings are the `--help` text. They have no length cap and can show example dates.
+- The `rashid_core.api` module docstring documents the public API and has no length cap.
+- Pragma comments such as `# noqa` and `# nosec` do not count toward a comment block.
+- The check skips the files that portolan-ops syncs.
+
+```bash
+uv run python scripts/check_comments.py src/rashid_core/api.py
+```
 
 ## Tests
 

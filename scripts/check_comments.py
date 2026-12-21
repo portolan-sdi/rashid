@@ -1,0 +1,117 @@
+"""Cap docstrings and comment blocks at 2 lines and ban history in them.
+
+Usage: ``python scripts/check_comments.py FILE...``. The exit status is 1 on any finding.
+"""
+
+from __future__ import annotations
+
+import ast
+import os
+import re
+import sys
+import tokenize
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+CAP = 2
+MONTHS = "january|february|march|april|may|june|july|august|september|october|november|december"
+HISTORY = re.compile(
+    rf"(?<![\w&/])#\d+\b|(?i:\b(used to|no longer|previously|formerly)\b)"
+    rf"|(?i:\b(agent|lane|track))\s+([A-Z]\d*|\d+)\b|\b20\d\d-\d\d-\d\d\b|(?i:\b({MONTHS})\s+20\d\d\b)"
+)
+ISO_DATE = re.compile(r"\b20\d\d-\d\d-\d\d\b")
+PRAGMA = re.compile(r"#!|#:|#\s*(noqa|type:|pragma|fmt:|pyright:|mypy:|nosec)")
+COVERED = re.compile(
+    r"(^|/)(pyproject\.toml|\.pre-commit-config\.yaml|\.github/workflows/[^/]+\.yml|[^/]+\.py)$"
+)
+DEFS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+# Files that portolan-ops syncs are edited there, so this repo cannot fix them.
+SYNCED = "synced from portolan-sdi/portolan-ops"
+SYNCED_COPIES = {".github/workflows/reusable-python-ci.yml", ".github/workflows/reusable-links.yml"}
+API_MODULE = "src/rashid_core/api.py"
+
+Node = ast.Module | ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef
+
+
+def _hist(text: str, click: bool = False) -> bool:
+    # A Click docstring is --help text, so a date in it is an example value.
+    text = ISO_DATE.sub("", text) if click else text
+    return "://" not in text and bool(HISTORY.search(text))
+
+
+def _comments(lines: list[tuple[int, str, bool]]) -> list[tuple[int, str]]:
+    """Check ``(row, text, alone)`` comments for block length and history."""
+    found: list[tuple[int, str]] = []
+    run, last = 0, -1
+    for row, text, alone in lines:
+        if _hist(text):
+            found.append((row, "COM-HIST history in a comment"))
+        if alone and not PRAGMA.match(text):
+            run, last = (run + 1 if row == last + 1 else 1), row
+            if run == CAP + 1:
+                found.append((row, f"COM-LEN comment block over {CAP} lines"))
+    return found
+
+
+def _is_click(node: Node) -> bool:
+    decorators = getattr(node, "decorator_list", [])
+    funcs = [d.func if isinstance(d, ast.Call) else d for d in decorators]
+    return any(isinstance(f, ast.Attribute) and f.attr in {"command", "group"} for f in funcs)
+
+
+def _docstrings(tree: ast.Module, rel: str) -> list[tuple[int, str]]:
+    found: list[tuple[int, str]] = []
+    stack: list[Node] = [tree]
+    while stack:
+        node = stack.pop()
+        doc = ast.get_docstring(node, clean=False)
+        if doc is not None:
+            start = node.body[0].lineno
+            click = _is_click(node)
+            found += [
+                (start + n, "DOC-HIST history in a docstring")
+                for n, line in enumerate(doc.splitlines())
+                if _hist(line, click)
+            ]
+            exempt = click or (rel == API_MODULE and isinstance(node, ast.Module))
+            if not exempt and sum(1 for line in doc.splitlines() if line.strip()) > CAP:
+                found.append((start, f"DOC-LEN docstring over {CAP} lines"))
+        stack += [child for child in node.body if isinstance(child, DEFS)]
+    return found
+
+
+def check(path: Path, root: Path) -> list[str]:
+    """Return the findings for one file as ``path:line: CODE message`` lines."""
+    try:
+        rel = Path(os.path.relpath(path.resolve(), root.resolve())).as_posix()
+    except ValueError:  # Windows: the file is on another drive than the repo.
+        rel = path.as_posix()
+    rows = path.read_text(encoding="utf-8").splitlines()
+    if rel in SYNCED_COPIES or any(SYNCED in row for row in rows[:5]):
+        return []
+    if path.suffix != ".py":
+        found = _comments(
+            [(n, s.strip(), True) for n, s in enumerate(rows, 1) if s.lstrip()[:1] == "#"]
+        )
+    else:
+        with path.open("rb") as handle:
+            toks = [t for t in tokenize.tokenize(handle.readline) if t.type == tokenize.COMMENT]
+        found = _comments(
+            [(t.start[0], t.string, rows[t.start[0] - 1].lstrip()[:1] == "#") for t in toks]
+        )
+        found += _docstrings(ast.parse("\n".join(rows)), rel)
+    return [f"{path}:{row}: {msg}" for row, msg in sorted(found)]
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Check the given files and print one line per finding."""
+    args = sys.argv[1:] if argv is None else argv
+    files = [Path(a) for a in args if COVERED.search(Path(a).as_posix())]
+    findings = [line for f in files for line in check(f, ROOT)]
+    if findings:
+        print("\n".join(findings))
+    return 1 if findings else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
