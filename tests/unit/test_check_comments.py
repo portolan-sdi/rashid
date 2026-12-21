@@ -168,6 +168,8 @@ def test_hashes_in_quoted_config_values_are_not_comments(tmp_path: Path) -> None
         '# write """ docstrings\nb = 1  # see #12\n',
         "a = \"'''\"\nb = 1  # see #12\n",
         'd = """\nx\n"""  # see #12\n',
+        's = """x""""  # see #12\n',
+        "s = '''x''''  # see #12\n",
     ],
 )
 def test_triple_quotes_outside_toml_strings_keep_checking(tmp_path: Path, toml: str) -> None:

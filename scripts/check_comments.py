@@ -62,7 +62,9 @@ def _toml_comment(row: str, state: str) -> tuple[int, str]:
     while i < len(row):
         if state:
             if row.startswith(state, i):
-                i, state = i + len(state), ""
+                # A multiline string may end in up to two extra quotes before its delimiter.
+                run = len(row[i : i + 5]) - len(row[i : i + 5].lstrip(state[0]))
+                i, state = i + (run if len(state) == 3 else 1), ""
             else:
                 i += 2 if state[0] == '"' and row[i] == "\\" else 1
             continue
