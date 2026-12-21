@@ -37,6 +37,13 @@ def test_nested_docstrings_are_checked(tmp_path: Path) -> None:
     assert _codes(tmp_path, "a.py", src) == ["DOC-LEN"]
 
 
+@pytest.mark.parametrize("block", ["if TYPE_CHECKING:", "try:", "with x:", "for _ in x:"])
+def test_defs_inside_compound_statements_are_checked(tmp_path: Path, block: str) -> None:
+    tail = "\nexcept ImportError:\n    pass\n" if block == "try:" else "\n"
+    src = f'{block}\n    def f() -> None:\n        """One.\n        Two.\n        Three.\n        """{tail}'
+    assert _codes(tmp_path, "a.py", src) == ["DOC-LEN"]
+
+
 def test_two_line_comment_block_passes(tmp_path: Path) -> None:
     assert _codes(tmp_path, "a.py", "# one\n# two\nx = 1\n# three\n") == []
 

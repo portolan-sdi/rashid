@@ -61,9 +61,9 @@ def _is_click(node: Node) -> bool:
 
 def _docstrings(tree: ast.Module, rel: str) -> list[tuple[int, str]]:
     found: list[tuple[int, str]] = []
-    stack: list[Node] = [tree]
-    while stack:
-        node = stack.pop()
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.Module, *DEFS)):
+            continue
         doc = ast.get_docstring(node, clean=False)
         if doc is not None:
             start = node.body[0].lineno
@@ -76,7 +76,6 @@ def _docstrings(tree: ast.Module, rel: str) -> list[tuple[int, str]]:
             exempt = click or (rel == API_MODULE and isinstance(node, ast.Module))
             if not exempt and sum(1 for line in doc.splitlines() if line.strip()) > CAP:
                 found.append((start, f"DOC-LEN docstring over {CAP} lines"))
-        stack += [child for child in node.body if isinstance(child, DEFS)]
     return found
 
 
