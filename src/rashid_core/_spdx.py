@@ -1,13 +1,6 @@
-"""Vendored SPDX license identifier list.
+"""Vendored SPDX license list 3.28.0 from https://spdx.org/licenses/licenses.json.
 
-Generated from https://spdx.org/licenses/licenses.json
-(license list version 3.28.0, fetched 2026-07-20).
 Includes deprecated identifiers, which remain valid SPDX ids.
-
-``SPDX_LICENSE_IDS`` and ``canonical_spdx_id`` are re-exported from
-``rashid_core.api`` and are part of the public 0.x surface. PTL-LIC-001 validates
-against this same object, so a downstream tool that gates on the export cannot
-disagree with the rule. Keep both names re-exported when this module changes.
 """
 
 from __future__ import annotations
@@ -751,14 +744,9 @@ SPDX_BY_CASEFOLD: dict[str, str] = {
 
 
 def canonical_spdx_id(value: object) -> str | None:
-    """The official spelling of ``value``, or None if it is not an identifier.
+    """The official spelling of ``value`` (case-insensitive match), or None if not an identifier.
 
-    Matching is case-insensitive, so ``"apache-2.0"`` resolves to
-    ``"Apache-2.0"``. A caller can therefore tell a typo apart from a value
-    that is not an SPDX identifier at all, and name the correct spelling.
-
-    Note that ``"other"`` is a STAC value rather than an SPDX identifier, so it
-    returns None. A caller that accepts it must allow it separately.
+    ``"other"`` is a STAC value, not an SPDX identifier, so it returns None.
     """
     if not isinstance(value, str):
         return None

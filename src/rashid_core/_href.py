@@ -47,15 +47,9 @@ def off_https_reference(href: str) -> bool:
 
 
 def self_link_base(root: Node | None) -> str | None:
-    """The URL prefix a root catalog is published under, from its ``self`` link.
+    """The URL prefix a root catalog is published under, from its ``self`` link (PORTO-CORE-081).
 
-    core.md, Links: a catalog served over the internet from a single fixed
-    URL SHOULD carry an absolute ``self`` link on its root catalog
-    (PORTO-CORE-081). That link names the published location of the root
-    file, so the URL minus the root file name is the base every file in the
-    tree is served under. None when ``root`` is None, carries no absolute
-    ``self`` link, or its ``self`` link does not end in the root's own file
-    name — a ``self`` naming some other file says nothing about this tree.
+    None unless ``root`` has an absolute ``self`` link that ends in the root's own file name.
     """
     if root is None:
         return None
@@ -78,12 +72,9 @@ def is_catalog_url(location: str) -> bool:
 
 
 def split_catalog_url(url: str) -> tuple[str, str]:
-    """``(base, root_url)`` for a catalog URL given either way.
+    """``(base, root_url)`` for a URL naming the root ``catalog.json`` or its directory.
 
-    The URL may name the root ``catalog.json`` or the directory it sits in,
-    with or without a trailing slash; both name the same catalog, as the
-    directory and its ``catalog.json`` do on disk. The base always ends in one
-    slash and the root URL is the base plus ``catalog.json``.
+    The base always ends in one slash, and the root URL is the base plus ``catalog.json``.
     """
     parsed = split_href(url)
     if parsed is None or not is_https_href(url) or not parsed.netloc:
@@ -115,18 +106,9 @@ def href_suffix(href: str) -> str:
 
 
 def store_member_href(href: str, member: str) -> str:
-    """The href of ``member`` inside the store that ``href`` names.
+    """The href of ``member`` inside the Zarr store that ``href`` names, keeping the href's class.
 
-    A Zarr store is a key prefix rather than one object, so its documents are
-    addressed by appending path segments. Publishers write the store href
-    both with and without a trailing slash, and ``member`` is a Zarr node
-    path such as ``"0/rgba"``, so both sides are trimmed before they join.
-    The result keeps the href's class: a relative store href yields a
-    relative member href, which the asset reader resolves against the tree.
-
-    The query and fragment move to the end of the result rather than being
-    dropped. A store served from a signed URL carries its signature there, and
-    a member href without it is refused by the host.
+    The query and fragment move to the end: a signed URL's signature must reach every member.
     """
     base = containment_href(href).rstrip("/")
     trimmed = member.strip("/")
@@ -166,9 +148,7 @@ _HOST_PATH: type[PurePath] = type(PurePath())
 def has_host_drive(path: str) -> bool:
     """True when the host reads a path as drive-qualified, such as ``C:/x`` or ``C:x``.
 
-    On Windows a drive makes a relative path leave the root when it joins the
-    root path. On POSIX a colon is an ordinary character, so ``a:b`` is a
-    directory name and has no drive.
+    Only Windows has drives, and there a drive makes a relative path leave the root on join.
     """
     return bool(host_path(path).drive)
 
@@ -181,12 +161,7 @@ def host_path(path: str) -> PurePath:
 def resolve_local_href(document: str | PurePosixPath, href: str) -> PurePosixPath | None:
     """Resolve an href against the document that holds it, as the graph does on disk.
 
-    ``document`` is the root-relative POSIX path of the linking file, with
-    decoded filenames. The result is the target's root-relative path with
-    percent escapes decoded and the query and fragment removed. The result is
-    None for an empty or absolute href, for an href that leaves the tree, for
-    one that decodes to a backslash or NUL, and on Windows for a result with a
-    drive, such as ``C%3A/x``.
+    Returns the decoded root-relative path, or None for an absolute, escaping, or unsafe href.
     """
     resolved = local_path(quote(str(PurePosixPath(document).parent), safe="/"), href)
     return PurePosixPath(resolved) if resolved is not None else None
@@ -201,8 +176,7 @@ def request_target(directory: str, href: str) -> str | None:
 def structural_prefix(href: str, base: str | None) -> str | None:
     """Structural policy: absolute hrefs must start with the language self base.
 
-    Relative hrefs resolve from their document; absolute hrefs resolve from
-    the language root after removing this prefix. No HTTPS restriction applies.
+    Relative hrefs resolve from their document; absolute ones need no https.
     """
     href = containment_href(href)
     if not is_absolute_href(href):
@@ -213,14 +187,9 @@ def structural_prefix(href: str, base: str | None) -> str | None:
 
 
 def crawl_prefix(base: str, directory: str, href: str) -> str | None:
-    """The root-relative href under ``base``, retaining its request suffix.
+    """The root-relative href under ``base``, retaining its request suffix; off-base hrefs (PORTO-CORE-073) are None.
 
-    A relative href joins onto the document's directory. An absolute https
-    href is followed only when it starts with the base — a link to another
-    host is another catalog's business, and the live pass's PORTO-CORE-073
-    scoping says the same. Either way the result is normalized and must stay
-    below the root: a catalog is a hostile input here, and a path that climbs
-    out of the tree would otherwise name where its bytes get written.
+    Security: the result must stay below the root, because it names where crawled bytes are written.
     """
     parsed = split_href(href)
     if parsed is None:
@@ -238,10 +207,7 @@ def crawl_prefix(base: str, directory: str, href: str) -> str | None:
 def safe_crawl_path(candidate: str) -> str | None:
     """``candidate`` normalized as a path strictly below the root, or None.
 
-    Rejects the root itself, anything that climbs above it, an absolute path,
-    a backslash (a separator on the filesystem the tree is written to, and
-    never legitimate in an href), and any segment that is empty or dots-only
-    after normalization.
+    Rejects the root, climbs, absolute paths, backslashes, and empty or dots-only segments.
     """
     if not candidate or "\\" in candidate or "\x00" in candidate:
         return None
@@ -262,9 +228,7 @@ def crawl_mirror_path(href: str) -> str | None:
 def normalize_live_base(base_url: str) -> str:
     """Validate and normalize a publish base URL to https with one trailing slash.
 
-    https-only for the same reason the data reader is: the base joins with
-    catalog-controlled hrefs into request URLs, so any weaker scheme would let
-    a hostile tree downgrade or redirect the probes.
+    Security: https only, because a hostile tree's hrefs join onto the base to form probe URLs.
     """
     parsed = split_href(base_url)
     if parsed is None or not is_https_href(base_url) or not parsed.netloc:
@@ -296,8 +260,7 @@ def resolve_live_base(
 ) -> tuple[str | None, bool]:
     """Explicit base wins over crawl base, then a fetchable root self base.
 
-    The boolean distinguishes caller-provided locations from self claims.
-    The caller supplies its crawl base and root self claim.
+    The boolean tells caller-provided locations from self claims.
     """
     named = explicit if explicit is not None else crawled
     if named is not None:
@@ -323,9 +286,8 @@ def location_key(url: str) -> tuple[str, str, str] | None:
 
 # RFC 3986 sections 2 and 3: unreserved, sub-delims, and pct-encoded.
 _URI_ATOM = r"(?:[A-Za-z0-9._~!$&'()*+,;=-]|%[A-Fa-f0-9]{2})"
-# RFC 3987 section 2.2: ucschar extends unreserved everywhere, and iprivate is
-# allowed only in the query. Section 4.1 forbids the bidi formatting
-# characters U+200E, U+200F, and U+202A to U+202E, so the first range skips them.
+# RFC 3987 section 2.2: ucschar extends unreserved everywhere; iprivate only in the query.
+# Section 4.1 forbids bidi formatting characters U+200E, U+200F, U+202A-U+202E: ranges skip them.
 _UCSCHAR = (
     r"\u00a0-\u200d\u2010-\u2029\u202f-\ud7ff\uf900-\ufdcf\ufdf0-\uffef"
     + "".join(rf"\U{plane:04x}0000-\U{plane:04x}fffd" for plane in range(1, 14))
@@ -374,9 +336,7 @@ def is_uri_reference(href: str) -> bool:
 def is_iri_reference(href: str) -> bool:
     """RFC 3987 IRI-reference syntax, without resolving or decoding the href.
 
-    STAC 1.1 declares every link and asset ``href`` as an ``iri-reference``,
-    so a raw ``./東京.parquet`` is valid there. A space, a control character,
-    or a character outside ``ucschar`` (and ``iprivate`` in the query) is not.
+    STAC 1.1 types every ``href`` as ``iri-reference``, so a raw ``./東京.parquet`` is valid.
     """
     return _is_iri_reference(href)
 
@@ -387,12 +347,9 @@ _ORIGIN = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.-]*:)?(?://[^/?#]*)?")
 
 
 def iri_to_uri(iri: str) -> str:
-    """RFC 3987 section 3.1: percent-encode each non-ASCII character as UTF-8.
+    """RFC 3987 section 3.1: percent-encode each non-ASCII character as UTF-8, keeping escapes.
 
-    Everything after the authority is mapped, so the path, query, and fragment
-    of ``./東京.parquet?v=東`` go out as the URI a server stores them under.
-    Existing escapes stay as they are. The authority is left to the transport,
-    which converts an internationalized host name itself.
+    Only the part after the authority is mapped; the transport converts an IDN host itself.
     """
     origin = _ORIGIN.match(iri)
     head = origin[0] if origin is not None else ""
@@ -427,8 +384,7 @@ def store_path(parsed: SplitResult) -> str | None:
 def object_location(url: str, *, base: str | None = None) -> tuple[str, str, str, str] | None:
     """Identify objects by the path transport requests.
 
-    obstore uses the decoded store path; urllib preserves the URL path.
-    Only file URLs use filesystem path normalization.
+    obstore uses the decoded store path and urllib the URL path; only file URLs normalize paths.
     """
     try:
         resolved = urljoin(base, url) if base is not None else url
@@ -446,14 +402,9 @@ def object_location(url: str, *, base: str | None = None) -> tuple[str, str, str
 
 
 def wire_url(base: str, rel: str) -> str:
-    """The URL for a path under the base: percent-encoded, existing escapes kept.
+    """The URL for a path under the base: percent-encoded, existing escapes kept, IRIs mapped.
 
-    A non-ASCII href is an IRI, and its path, query, and fragment are mapped
-    to UTF-8 escapes (RFC 3987 section 3.1), as a server stores the object.
-
-    The one place an href becomes a request URL, shared with the live pass
-    and the data reader so the three agree on the URL for one href, and so a
-    status the crawl recorded is found under the URL the live pass asks for.
+    The one place an href becomes a request URL, so the crawl, live pass, and data reader agree.
     """
     path = containment_href(str(rel))
     parsed = split_href(path)
@@ -465,19 +416,15 @@ def wire_url(base: str, rel: str) -> str:
     return f"{base}{origin}{encoded}{iri_to_uri(href_suffix(str(rel)))}"
 
 
-# Schemes whose globs a client can list anonymously (formats.md, Partitioned
-# Collections): Amazon S3 or an S3-compatible service, Google Cloud Storage,
-# and Azure Blob Storage.
+# Schemes whose globs a client can list anonymously (formats.md, Partitioned Collections):
+# S3 or S3-compatible, Google Cloud Storage, and Azure Blob Storage.
 BUCKET_SCHEMES = ("s3", "gs", "az")
 
 
 def bucket_glob(glob: str) -> tuple[str, str, str] | None:
-    """``(scheme, bucket, key pattern)`` for a listable bucket glob, else None.
+    """``(scheme, bucket, key pattern)`` for a listable ``s3``, ``gs``, or ``az`` glob, else None.
 
-    The single owner of "a glob a client can list": an ``s3://``, ``gs://``,
-    or ``az://`` URL with a bucket (or container) and a key pattern. The
-    glob is split by hand, not as a URL: ``?`` is a wildcard and ``#`` a key
-    character, so neither starts a query or a fragment.
+    Split by hand, not as a URL: ``?`` is a wildcard and ``#`` a key character.
     """
     match = _BUCKET_GLOB.fullmatch(glob.strip())
     if match is None or match["scheme"].lower() not in BUCKET_SCHEMES:

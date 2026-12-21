@@ -1,24 +1,6 @@
-"""Shared JSON Schema support for the structural and schema passes.
+"""Shared JSON Schema registries and error formatting for the structural and schema passes.
 
-Both passes compile a draft-07 schema with ``jsonschema`` and need the same two
-services: a registry that resolves the vendored STAC/GeoJSON closure offline,
-and an error formatter that turns a raw ``ValidationError`` into one precise
-:class:`SchemaError` instead of a wall of ``oneOf`` noise.
-
-The vendored files on disk stay byte-identical to upstream so the vendoring
-script's ``--check`` stays an honest diff; the ``$id`` normalization that
-resolution needs (upstream ``common.json`` ships a malformed ``$id``) happens
-here at load time. ``jsonschema`` is imported lazily by the callers, never at
-module import — the metadata pass must stay stdlib-only.
-
-Python ``jsonschema`` takes about a millisecond per STAC object, so a catalog
-of 100,000 items spends minutes in it. :func:`screened` puts ``jsonschema-rs``
-in front: the Rust validator answers "is this object valid?", and only an
-object it rejects goes through ``jsonschema`` and :func:`describe`. Most objects
-are valid, so most skip Python, and every message still comes from the same
-``jsonschema`` error tree, so the findings do not change.
-``tests/unit/test_jsonschema_rust_parity.py`` holds the two engines to the
-same verdict on every fixture.
+Vendored files stay byte-identical to upstream: the ``$id`` fixes resolution needs happen at load.
 """
 
 from __future__ import annotations
@@ -58,14 +40,9 @@ class SchemaError:
 
 
 def fetch_schema(schema_uri: str) -> dict[str, Any]:
-    """Fetch one schema over https.
+    """Fetch one schema over https, sending the named agent (a CDN may 403 an anonymous one).
 
-    Shared by the profile and extension passes, which both accept a schema URI
-    that originated in a catalog's ``stac_extensions``. Only https is allowed:
-    a ``file://`` or custom scheme would let a hostile catalog read local files
-    or reach internal hosts (CWE-22 / SSRF). The named agent is sent for the
-    same reason the live pass sends one — a schema behind a CDN may answer an
-    anonymous agent with a 403.
+    Security: https only, since the URI comes from a catalog; ``file://`` allows CWE-22 or SSRF.
     """
     from rashid_core import _store
 
@@ -113,11 +90,9 @@ class SchemaPassResult:
 
 @dataclass(frozen=True)
 class SchemaPass:
-    """Schema-pass shell, with explicit initialization and recovery policies.
+    """Schema-pass shell. A missing package reports once; only the profile pass catches init errors.
 
-    All passes report a missing package once. Only the profile pass catches
-    other initialization errors. A recoverable failure belongs to one extension
-    URI; every other validator failure stops the pass, retaining prior findings.
+    A recoverable failure is one extension URI's; any other stops the pass, keeping prior findings.
     """
 
     name: str
@@ -144,7 +119,6 @@ class SchemaPass:
         """Initialize once, validate in target order, and stop on systemic failure.
 
         ``recover`` records a URI-specific failure and returns True to continue.
-        Two-argument extension validators receive the declared URI unchanged.
         """
         if validator is None:
             try:
@@ -196,12 +170,9 @@ def _iter_vendored(node: Traversable, prefix: str = "") -> list[tuple[str, str]]
 
 
 def _registry_over(trees: tuple[tuple[Traversable, str], ...]) -> Registry:
-    """Build a ``referencing.Registry`` over vendored trees.
+    """Build a ``referencing.Registry`` over vendored trees, keyed by canonical retrieval URL.
 
-    Each resource is keyed by its canonical retrieval URL — what the schemas'
-    own absolute ``$ref``s point at — and its ``$id`` is normalized to that URL
-    so relative ``$ref``s resolve against it rather than a possibly-malformed
-    upstream ``$id``.
+    Each ``$id`` becomes that URL, so relative ``$ref``s ignore a malformed upstream ``$id``.
     """
     from referencing import Registry, Resource
 
@@ -228,9 +199,7 @@ def _vendored_resources(
 def _rust_registry_over(trees: tuple[tuple[Traversable, str], ...]) -> Any:
     """The ``jsonschema_rs.Registry`` twin of :func:`_registry_over`.
 
-    ``referencing`` resolves the JSON Schema meta-schemas from
-    ``jsonschema_specifications`` without being told; the Rust registry needs
-    them listed. The STAC Collection schema ``$ref``s the draft-07 one.
+    It needs the JSON Schema meta-schemas listed, which ``referencing`` finds on its own.
     """
     import jsonschema_rs
     from jsonschema_specifications import REGISTRY as SPECIFICATIONS
@@ -285,24 +254,16 @@ def specifications_rust_registry() -> Any:
 
 
 def compile_rust(schema: dict[str, Any], registry: Any, *, draft7: bool = False) -> Any | None:
-    """Compile ``schema`` with ``jsonschema-rs``, or None when it cannot.
+    """Compile ``schema`` with ``jsonschema-rs`` to judge as ``jsonschema`` does, or None.
 
-    The options make it judge what the ``jsonschema`` validator beside it
-    judges. ``validate_formats=False`` because rashid never passes
-    ``jsonschema`` a format checker. ``offline=True`` because the
-    ``referencing`` registries have no retriever. ``draft7`` pins the dialect
-    where the Python side pins ``Draft7Validator``; otherwise the dialect comes
-    from ``$schema``, as ``jsonschema.validators.validator_for`` picks it.
-
-    Rust resolves every ``$ref`` up front, where ``jsonschema`` resolves them
-    lazily. A schema Rust cannot compile therefore returns None, and the
-    caller runs ``jsonschema`` alone, which fails the way it always has.
+    None when jsonschema-rs cannot compile it (an up-front ``$ref``, say), so ``jsonschema`` runs alone.
     """
     import jsonschema_rs
 
     build = jsonschema_rs.Draft7Validator if draft7 else jsonschema_rs.validator_for
     _trace.count("schema.rust_compiles")
     try:
+        # Match jsonschema: it has no format checker here, and the registries have no retriever.
         return build(schema, registry=registry, validate_formats=False, offline=True)
     except Exception as exc:  # any compile failure falls back to jsonschema
         log.debug("jsonschema-rs cannot compile %s: %s", schema.get("$id", "<no $id>"), exc)
@@ -312,9 +273,7 @@ def compile_rust(schema: dict[str, Any], registry: Any, *, draft7: bool = False)
 def screened(python_validator: Any, rust_validator: Any | None) -> Validator:
     """A validator that asks Rust first and ``jsonschema`` only on a rejection.
 
-    ``rust_validator`` may be None, and then every object goes to
-    ``jsonschema``. Errors from ``jsonschema`` are raised as before, so a
-    ``$ref`` that only resolves lazily still surfaces from ``iter_errors``.
+    With ``rust_validator`` None, every object goes to ``jsonschema``, and its errors surface.
     """
 
     def _validate(data: dict[str, Any]) -> list[SchemaError]:
@@ -329,11 +288,7 @@ def screened(python_validator: Any, rust_validator: Any | None) -> Validator:
 
 @lru_cache(maxsize=1)
 def stac_registry() -> Registry:
-    """A registry over the vendored STAC 1.1.0 + GeoJSON closure.
-
-    Scoped to what the structural pass resolves. Cached: the vendored closure
-    never changes at runtime.
-    """
+    """A cached registry over the vendored STAC 1.1.0 + GeoJSON closure, for the structural pass."""
     return _registry_over(_stac_trees())
 
 
@@ -341,25 +296,16 @@ def stac_registry() -> Registry:
 def extension_registry() -> Registry:
     """A registry over every vendored tree, for the extension pass.
 
-    Extension schemas reach wider than the core closure: PROJJSON on proj.org,
-    STAC 1.0.0 ``basics.json``, and the GeoJSON geometry model. Rather than
-    enumerate those, walk what the vendoring script wrote — every STAC version
-    present, GeoJSON, and each ``extensions/<host>/`` tree — and rebuild each
-    file's URL from its path. A schema vendored by a future spec sync resolves
-    with no change here.
+    It walks the vendoring script's output, so a newly vendored schema resolves with no edit.
     """
     return _registry_over(_extension_trees())
 
 
 @lru_cache(maxsize=1)
 def vendored_extension_schemas() -> dict[str, dict[str, Any]]:
-    """The vendored ``extensions/`` tree as a URI -> schema store.
+    """The vendored ``extensions/`` tree as a URI -> schema store, holding ``$ref`` targets too.
 
-    A plain store, not a policy: it answers "do we carry this URI offline?".
-    Which URIs an object may legitimately declare is the profile registry's
-    call, and :func:`rashid_core._profile.registered_extension` makes it.
-    The store therefore also holds schemas that are only ``$ref`` targets,
-    such as PROJJSON, which no object ever declares.
+    It answers "is this URI offline?"; ``_profile.registered_extension`` decides what is allowed.
     """
     schemas = _package.schemas().joinpath("extensions")
     if not schemas.is_dir():
@@ -381,11 +327,7 @@ def _is_discriminator(error: Any) -> bool:
 def _matched_branch(context: list[Any]) -> list[Any]:
     """Restrict a oneOf's sub-errors to the branch the object's ``type`` selected.
 
-    Each sub-error's ``schema_path`` begins with its branch index. A branch that
-    failed only on the ``type`` discriminator is the wrong shape (e.g. the
-    Catalog branch for a Collection object); the matched branch is the one that
-    produced no discriminator error. Returns that branch's errors, or the whole
-    context if the discriminator matched no branch (an unknown ``type``).
+    That is the branch with no discriminator error; with no such branch, the whole context returns.
     """
     by_branch: dict[Any, list[Any]] = {}
     for error in context:
@@ -401,10 +343,7 @@ _MAX_MESSAGE = 300
 def _contains_requirement(subschema: Any) -> str | None:
     """A short phrase for what a ``contains`` subschema demands, if expressible.
 
-    ``jsonschema`` renders a failed ``contains`` as "None of [<the whole
-    array>] are valid under the given schema" — it prints the haystack and
-    never the needle. For the shapes STAC extensions actually use, the needle
-    is a ``const`` or ``enum``, so say that instead.
+    ``jsonschema`` prints the haystack, never the needle, which here is a ``const`` or ``enum``.
     """
     if not isinstance(subschema, dict):
         return None
@@ -430,14 +369,9 @@ def _contains_requirement(subschema: Any) -> str | None:
 
 
 def describe(error: Any) -> SchemaError:
-    """Collapse a ``jsonschema.ValidationError`` into one precise SchemaError.
+    """Collapse a ``jsonschema.ValidationError`` into one precise, truncated SchemaError.
 
-    Type-discriminated ``oneOf``/``anyOf`` failures report the whole instance,
-    and ``best_match`` may drill into the wrong branch — telling a Collection it
-    "was expected" to be a Catalog. Restrict to the branch whose ``type`` the
-    object matched (the one with no discriminator error), then surface its most
-    relevant cause. Messages are truncated: a schema error over a large object
-    can embed the whole instance.
+    ``best_match`` can pick the wrong ``oneOf`` branch, so this narrows to the ``type``-matched one.
     """
     from jsonschema.exceptions import best_match
 

@@ -1,31 +1,6 @@
-"""Extension pass: validate each object against the schemas it declares.
+"""Extension pass: validate each object against the schemas of the STAC extensions it declares.
 
-The structural pass proves an object is valid STAC; the schema pass proves it
-satisfies the Portolan profile. Neither opens the schemas of the *other* STAC
-extensions the object declares, so an object can declare Projection, set
-``proj:code`` to an integer, and pass both. Declaring an extension is a claim
-about the object's shape, and this pass checks the claim.
-
-Which extensions Portolan approves, and which version of each it pins, is the
-profile's extension registry — vendored to ``_schemas/extension-registry.json``
-and read here through :func:`rashid_core._profile.registered_extension`.
-The same file drives ``scripts/vendor_stac_schemas.py``, so a version pinned in
-the spec arrives with its schema on the next spec sync and this module needs no
-edit to validate against it.
-
-A registered extension declared at a version the registry does not pin is
-validated against the schema of the version it declares. That schema is not in
-the wheel, so the pass fetches it over https. Validating it against the pinned
-schema would invent errors, and skipping it would let a catalog turn its
-schema errors into a PTL-CNF-004 warning by declaring an older version.
-
-An extension the registry does not list is *not* an error. It is reported once
-as ``PTL-EXT-002`` so the gap is visible rather than silent, and validated only
-when the caller passes ``allow_network=True``.
-
-A schema that cannot be fetched or resolved affects only the objects that
-declare it. It is reported once as a ``PTL-EXT-000`` warning, and the pass
-goes on to validate every other declared extension.
+Unpinned versions of registered extensions are fetched; unlisted ones are PTL-EXT-002 info.
 """
 
 from __future__ import annotations
@@ -61,22 +36,14 @@ _PASS = SchemaPass("extension", EXT_INVALID, EXT_UNAVAILABLE)
 class SchemaUnavailable(Exception):
     """One declared schema could not be fetched or resolved.
 
-    It affects only the objects that declare that URI. Every other exception a
-    validator raises is systemic and stops the pass.
+    It affects only objects that declare that URI; any other validator error stops the pass.
     """
 
 
 def _compile(schema: dict[str, Any]) -> Any:
-    """Compile one extension schema against the vendored closure.
+    """Compile one extension schema as :func:`screened`, with the dialect its ``$schema`` names.
 
-    The dialect comes from the schema's own ``$schema`` rather than a
-    hardcoded draft. Every registered extension is draft-07 today, but the
-    roots are spec-driven and a future one need not be. Hardcoding the dialect
-    is the bug stac-check #159 reports upstream; there is no reason to repeat
-    it here.
-
-    The result is :func:`rashid_core._jsonschema.screened`: ``jsonschema-rs``
-    passes a valid object, and ``jsonschema`` explains a rejected one.
+    A hardcoded draft is the bug in https://github.com/stac-utils/stac-check/issues/159.
     """
     from jsonschema.validators import validator_for
 
@@ -87,18 +54,9 @@ def _compile(schema: dict[str, Any]) -> Any:
 
 
 def default_validator(*, allow_network: bool = False) -> ExtensionValidator:
-    """Build a validator over the vendored extension schemas.
+    """Build a validator over the vendored extension schemas, compiling each URI once.
 
-    A URI missing from the wheel is fetched when ``allow_network`` is set, or
-    when it is a registered extension at a version the registry does not pin.
-    Anything else raises ``LookupError``. A failed fetch or an unresolvable
-    ``$ref`` raises :class:`SchemaUnavailable`, and is remembered so the pass
-    does not wait on the same dead URI once per object.
-
-    ``jsonschema`` is imported lazily by :func:`_compile`: the metadata pass
-    never needs it. Compiled validators are memoized per URI — a catalog
-    declares the same handful of extensions on every object, and compiling
-    each once per object dominates the pass otherwise.
+    An unvendored URI is fetched if allowed or registered, else LookupError; failures are cached.
     """
     from referencing.exceptions import Unresolvable
 
@@ -134,8 +92,7 @@ def default_validator(*, allow_network: bool = False) -> ExtensionValidator:
 def _declared(node: Node) -> list[str]:
     """The extension URIs an object declares, minus the Portolan profile URI.
 
-    The profile URI is owned by PTL-CNF-001, PTL-CNF-002 and the --schema
-    pass. Reporting it here too would double every profile finding.
+    PTL-CNF-001, PTL-CNF-002, and --schema own the profile URI, so reporting it here doubles them.
     """
     declared = node.data.get("stac_extensions")
     if not isinstance(declared, list):
@@ -162,17 +119,9 @@ def validate_extensions(
     *,
     allow_network: bool = False,
 ) -> list[Finding]:
-    """Validate every object against the extension schemas it declares.
+    """Validate every object against the extension schemas it declares (``PTL-EXT-001``).
 
-    Returns ``PTL-EXT-001`` errors per violation, each carrying the JSON
-    pointer of the offending value. An extension the registry does not list
-    yields one ``PTL-EXT-002`` info for the whole catalog, not one per object:
-    a catalog that declares an unregistered extension declares it everywhere,
-    and hundreds of identical notices would bury the errors. A schema that
-    cannot be fetched or resolved yields one ``PTL-EXT-000`` warning per URI,
-    and the pass goes on. If the validator cannot be built at all, or fails in
-    a way that is not specific to one URI, returns a single ``PTL-EXT-000``
-    warning so the offline metadata findings still surface.
+    PTL-EXT-002 comes once per catalog and PTL-EXT-000 once per URI, so notices never bury errors.
     """
     unvalidated: dict[str, int] = {}
     unavailable: dict[str, tuple[str, str, int]] = {}

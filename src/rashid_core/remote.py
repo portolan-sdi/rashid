@@ -1,29 +1,6 @@
-"""Read a published catalog over https into a local tree.
+"""Crawl a published catalog over https into a local tree that every pass reads unchanged.
 
-``rashid check`` reads a directory. A published catalog is a set of documents
-behind one base URL, and the only view a validator has of it is the one a
-client has: the root ``catalog.json``, and whatever its links reach. This
-module follows those links — ``child``, ``item``, and the ``alternate`` links
-that join alternate-language trees — and writes each document under a local
-directory at the path its URL has under the base. The result is a tree
-:class:`~rashid_core.catalog.CatalogGraph` loads like any other, so every pass runs
-over it unchanged.
-
-Two things separate the tree from a directory walk. The crawl sees only what a
-link names, so an object no link reaches — the orphan ``PTL-LNK-002`` exists
-to catch — is invisible, and so are the scene files ``PTL-COL-005`` looks for
-beside a collection; the runner reports that limit once. And a catalog or
-collection directory's ``AGENTS.md`` and ``README.md`` are fetched by
-convention rather than through their links, because the ``PTL-FIL`` rules ask
-whether the files exist beside the object and then whether the links name
-them; fetching through the links would make a wrong link hide a present file.
-
-The crawl records the status of every URL it asked. The live pass takes that
-record as ``known_statuses`` so it does not HEAD the same documents again
-(``PTL-LIV-006`` reads a 404 off the crawl instead), and the runner reads the
-root's status to report a catalog that is not there. Fetches are https-only,
-like every other read this package makes, and each level of the tree is
-fetched concurrently since the documents are small and many.
+The crawl sees only linked objects; sidecars come by convention so a wrong link cannot hide a file.
 """
 
 from __future__ import annotations
@@ -103,15 +80,7 @@ class _StoreFetcher:
 class Crawl:
     """What a crawl found: every URL asked, and how the tree was assembled.
 
-    Attributes:
-        base: The publish base every document was fetched under.
-        statuses: URL to the HTTP status it answered, for every URL asked,
-            sidecars included. A URL whose fetch raised is absent here and
-            present in ``errors``.
-        errors: URL to the transport failure that produced no status.
-        documents: STAC JSON documents the crawl wrote.
-        capped: True when the document limit stopped the crawl before the
-            tree ran out of links.
+    A fetch that raised is in ``errors``, not ``statuses``; ``capped`` means the limit stopped it.
     """
 
     base: str
@@ -130,16 +99,7 @@ def crawl(
 ) -> Crawl:
     """Fetch the tree under ``base`` into ``dest``, following links from the root.
 
-    ``base`` is the directory URL the root ``catalog.json`` sits under, with a
-    trailing slash (see :func:`rashid_core._href.split_catalog_url`). Every document is written
-    at ``dest / <path under base>``, the path spelled as the hrefs spell it, so
-    the graph resolves the same hrefs to the same files. The URL requested,
-    and recorded in ``statuses``, is that path percent-encoded, which is the
-    URL the live pass and the data reader build for the same href. A document
-    that answers non-2xx is not written, so the graph then lacks it exactly as
-    the published tree does. The root's own failure to fetch raises
-    :class:`FetchError` when no status came back; a status is recorded and
-    left to the caller to judge.
+    Files land at their href spelling, requested percent-encoded; a non-2xx document is not written.
     """
     if fetcher is None:
         fetcher = _StoreFetcher()
@@ -215,13 +175,7 @@ def _fetch_one(fetcher: Fetcher, url: str) -> Fetched | str:
 def _write(dest: Path, rel: str, body: bytes) -> str | None:
     """Write ``body`` at ``dest / rel``; the reason when it could not be written.
 
-    ``rel`` was normalized under the base by :func:`rashid_core._href.safe_crawl_path`, so the
-    containment check should never fail; it exists because the alternative to
-    a redundant check is a fetched document written outside the temporary
-    tree. The filesystem can still refuse: a directory URL that answered 200
-    leaves a file where a later document needs a directory, and an object
-    store allows a name longer than a filesystem does. Either is reported,
-    not raised.
+    Security: the containment check is a deliberate second guard; OS refusals return, not raise.
     """
     path = crawl_mirror_path(rel)
     if path is None:
@@ -245,10 +199,7 @@ def _write(dest: Path, rel: str, body: bytes) -> str | None:
 def _follow_paths(base: str, rel: str, body: bytes) -> list[str]:
     """The paths a fetched document leads to: sidecars, then the links to descend.
 
-    Only a STAC catalog, collection, or item is followed; any other JSON — a
-    style file named by an ``item`` link by mistake, say — leads nowhere. A
-    catalog or collection also brings its directory's ``AGENTS.md`` and
-    ``README.md``, so the ``PTL-FIL`` rules see what a directory walk would.
+    Only STAC objects lead anywhere; catalogs and collections add ``AGENTS.md`` and ``README.md``.
     """
     try:
         data = _json.loads(body)

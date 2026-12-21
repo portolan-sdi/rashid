@@ -47,10 +47,7 @@ _Validator = Callable[[dict[str, Any]], list[SchemaError]]
 class ValidationOptions:
     """Validation settings and optional adapters shared by local and HTTPS inputs.
 
-    Pass one instance as ``validate(path, options=ValidationOptions(...))``.
-    ``rules=None`` selects the default metadata rules; an empty sequence skips them.
-    ``live=None`` enables hosting checks for URLs and disables them on disk.
-    Validator, reader, prober, and fetcher adapters chiefly support offline tests.
+    ``rules=None`` selects default rules (empty skips them); ``live=None`` means on for URLs only.
     """
 
     config: RulesConfig | None = None
@@ -163,89 +160,9 @@ def validate(
     *,
     options: ValidationOptions | None = None,
 ) -> Report:
-    """Validate a Portolan catalog tree, on disk or published over https.
+    """Validate a Portolan catalog tree on disk, or the https URL it is published under.
 
-    All settings below are fields of :class:`ValidationOptions`.
-
-    ``catalog_path`` is the catalog directory, or the root ``catalog.json``
-    inside it; both name the same catalog. It may instead be the https URL
-    the catalog is published under — the root ``catalog.json`` or the
-    directory holding it. rashid then fetches the root and follows its
-    ``child``, ``item``, and JSON ``alternate`` links into a temporary tree
-    (see :mod:`rashid_core.remote`), and runs the same passes over that. A tree
-    assembled from links holds only what a link names, so the checks that
-    look for unlinked files cannot see them; the report says so once, as a
-    ``PTL-GEN-002`` warning. ``options.fetcher`` injects an alternate
-    document fetcher, chiefly for testing. ``options.max_documents`` caps the crawl.
-
-    The metadata pass always runs. The STAC 1.1.0 structural pass runs by
-    default too, against the core schemas shipped in the wheel (see
-    :mod:`rashid_core.structural`) — fully offline. ``options.structural=False`` skips it,
-    as does disabling ``PTL-STR-001`` via ``options.config``.
-    ``options.structural_validator`` injects an alternate validator, chiefly for
-    testing.
-
-    The extension pass runs by default too, validating every object against
-    the schemas of the STAC extensions it declares (see
-    :mod:`rashid_core.extensions`), from the schemas the profile's extension
-    registry pins, shipped in the wheel. A registered extension declared at
-    another version is validated against that version's schema, fetched over
-    https. An extension the registry does not list is reported once as
-    ``PTL-EXT-002`` rather than validated, unless ``options.schema_allow_network`` is
-    set, which fetches it.
-    ``options.extensions=False`` skips the pass, as does disabling ``PTL-EXT-001``
-    via ``options.config``.
-
-    When ``options.schema`` is true the Portolan profile schema pass runs too, applying
-    the published JSON Schema to every object (see :mod:`rashid_core.schema`). The
-    schema comes from the copies bundled in the wheel, so the pass is offline;
-    it is off by default only because it overlaps the metadata pass by design.
-    A schema version this build does not carry is fetched over the network when
-    ``options.schema_allow_network`` is set, and degrades to a ``PTL-SCH-000`` warning
-    otherwise. Disabling ``PTL-SCH-001`` via ``options.config`` skips the pass.
-    ``options.schema_map`` maps profile URIs to parsed local schema objects, which
-    take precedence over bundled and fetched copies.
-    ``options.schema_validator`` injects an alternate validator, chiefly for testing.
-
-    The data pass runs by default too, reading each asset's bytes (local
-    files and remote ``https`` URLs) to verify checksum, size, format, and
-    spatial metadata (see :mod:`rashid_core.data`) — byte verification is the core
-    of what a catalog validator is for. ``options.data=False`` skips it, worth doing
-    when the assets are huge or remote and only the metadata verdict is
-    needed. Disabling every ``PTL-DAT-00x`` rule via ``options.config`` also skips the
-    pass; disabling a subset just silences those findings. ``options.data_validator``
-    injects an alternate validator, chiefly for offline testing. If the
-    geospatial stack cannot import (broken GDAL, wheel-less platform), the
-    pass runs storage and Zarr checks and adds one ``PTL-DAT-000`` warning.
-
-    ``options.data_reader_factory`` narrows what the pass may read without turning it
-    off: passing :class:`~rashid_core.data.reader.LocalOnlyReader` checks the assets
-    that live in the tree and treats the rest as unfetchable, which is the
-    difference between validating a metadata-only mirror and downloading the
-    catalog it mirrors. It defaults to
-    :class:`~rashid_core.data.reader.FilesystemHttpReader`, which reads both, and
-    for a catalog read over https resolves the tree's relative hrefs under
-    the catalog URL.
-
-    When ``options.live`` is true the live-hosting pass runs too, probing the servers
-    behind the catalog's assets for HTTP range support and CORS (see
-    :mod:`rashid_core.live`) — absolute ``https`` hrefs as declared, relative hrefs
-    when the publish base is known. That base is ``options.live_base_url`` (the https
-    URL the catalog root is published under), else the catalog URL when
-    ``catalog_path`` is one, else the root catalog's absolute ``self`` link.
-    Given a base the pass also HEADs every link target under it, so a
-    published tree missing the documents its ``child`` and ``item`` links name
-    is reported (``PTL-LIV-006``), and compares the root ``self`` link against
-    the base (``PTL-LIV-007``). With a catalog URL, ``options.live_base_url`` takes
-    precedence over the URL if both are given; the CLI refuses that pair,
-    since the URL is the base. ``options.live`` is off by default for a tree on disk
-    because it reaches the network, and on by default for a catalog URL: the
-    hosting MUSTs are what a published catalog is checked for, and the
-    network is already in use. ``options.live=False`` turns it off either way.
-    Disabling every ``PTL-LIV-00x`` rule via ``options.config`` skips the pass;
-    disabling a subset just silences those findings. ``options.live_prober`` injects an
-    alternate prober, chiefly for offline testing. Its ``head`` runs on several
-    threads at once (see :class:`rashid_core.live.Prober`).
+    Settings are :class:`ValidationOptions` fields. A URL is crawled into a temporary tree first.
     """
     options = options or ValidationOptions()
     config = options.config or RulesConfig()
@@ -259,10 +176,8 @@ def validate(
 
     root = Path(catalog_path)
 
-    # Shell completion lands on the file, and the root catalog.json names the
-    # same catalog as the directory holding it. Any other file is refused:
-    # a subcatalog's collection.json would otherwise validate its own
-    # directory as a catalog root without saying so.
+    # Accept the root catalog.json, which names its directory; refuse other files, or a
+    # subcatalog's collection.json would silently validate as a catalog root.
     if root.is_file() and root.name == ROOT_CATALOG.name:
         root = root.parent
 
@@ -341,11 +256,7 @@ def _missing_root(detail: str) -> Report:
 def _partial_tree_findings(crawled: Crawl, root_url: str) -> list[Finding]:
     """What a tree assembled from links cannot show, said once at the root.
 
-    A directory walk sees every file; a crawl sees what a link names. An
-    object no link reaches is the fault ``PTL-LNK-002`` exists to report, and
-    the scene files ``PTL-COL-005`` looks for beside a collection are never
-    linked, so neither check can fire here. Reporting that once follows
-    ``PTL-LIV-000``: a check that could not run is a warning, not a pass.
+    A crawl misses unlinked objects (``PTL-LNK-002``) and scene files (``PTL-COL-005``).
     """
     findings = [
         Finding(
@@ -389,15 +300,7 @@ def _partial_tree_findings(crawled: Crawl, root_url: str) -> list[Finding]:
 def cap_incubating(findings: Sequence[Finding]) -> list[Finding]:
     """Soften every finding from an incubating check to WARNING at most.
 
-    The spec marks an incubating requirement ``status: incubating`` and puts it
-    outside the conformance surface of the current Portolan version, so
-    breaking one must not make ``Report.passed`` false. The cap sits here, at
-    the one place every pass's findings meet, rather than in each check: a new
-    incubating check cannot forget it, and it runs after
-    ``config.severity_overrides``, so a caller cannot promote one either.
-    :func:`rashid_core.registry.is_incubating` names the families, and
-    ``registry._build`` already refuses an ERROR declaration, so this is the
-    second of two guards rather than the only one.
+    Incubating rules sit outside conformance; capping here, after overrides, covers every pass.
     """
     return [
         dataclasses.replace(f, severity=Severity.WARNING)
@@ -410,8 +313,7 @@ def cap_incubating(findings: Sequence[Finding]) -> list[Finding]:
 def _run_rules(graph: CatalogGraph, rules: Sequence[Rule], config: RulesConfig) -> list[Finding]:
     """Every enabled rule over every object of the kinds it reads.
 
-    The node-check counter is added once at the end, not once per check, so
-    the count costs nothing inside the loop.
+    The node-check counter is added once at the end, so counting costs nothing in the loop.
     """
     findings: list[Finding] = []
     checks = 0

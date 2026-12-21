@@ -1,12 +1,6 @@
 """rashid — validator and linter for Portolan catalogs.
 
-Usage:
-
-    from rashid_core import validate
-    report = validate("path/to/catalog")
-    if not report.passed:
-        for finding in report.errors:
-            print(finding.message)
+Usage: ``report = validate("path/to/catalog")``, then read ``report.passed`` and ``report.errors``.
 """
 
 from __future__ import annotations

@@ -11,12 +11,9 @@ from rashid_core.model import Finding, Severity
 
 
 class Rule(ABC):
-    """A single validation rule.
+    """A single validation rule over nodes of the kinds in ``kinds``; no findings means a pass.
 
-    A rule visits nodes of the kinds in ``kinds`` and yields zero or more
-    findings per node; no findings means the node passes. The shared
-    ``check(node, graph)`` contract supplies graph context that a rule may
-    ignore. A rule with ``kinds = ()`` runs once via ``check_graph``.
+    A rule with ``kinds = ()`` runs once via ``check_graph``.
     """
 
     id: ClassVar[str]
@@ -51,12 +48,7 @@ class Rule(ABC):
     ) -> Finding:
         """Build a finding for ``node`` with this rule's id and severity.
 
-        ``severity`` softens one finding without changing what the rule is.
-        A rule that cannot decide whether its requirement applies reports the
-        uncertainty below its own severity, the way ``PTL-VIZ-001`` warns when
-        a collection's geospatial nature is undecidable. ``registry.CheckInfo``
-        records the strongest severity a check emits, so an override may only
-        soften: never pass one stronger than ``default_severity``.
+        An override may only soften: ``registry.CheckInfo`` records the strongest severity.
         """
         return Finding(
             rule_id=self.id,
