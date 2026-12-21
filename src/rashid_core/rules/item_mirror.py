@@ -1,29 +1,6 @@
-"""Item-mirror rules (spec: formats.md, Raster § Item mirror).
+"""Item-mirror rules (spec: formats.md, Raster § Item mirror; PORTO-FMT-040, PORTO-FMT-041).
 
-A raster collection that models scenes as items SHOULD publish a
-stac-geoparquet mirror of those items at ``items.parquet``
-(``PORTO-FMT-040``), and a published mirror MUST be registered as a
-collection-level asset typed ``application/vnd.apache.parquet`` with the role
-``collection-mirror`` (``PORTO-FMT-041``). That single registration is the
-whole requirement: the stac-geoparquet spec asks for no companion link, and
-neither does Portolan.
-
-``PTL-MIR-003`` covers the mirror that ``PTL-MIR-002`` cannot see. That rule
-finds a mirror by the ``collection-mirror`` role or the ``items.parquet``
-filename. A publisher who gets the role wrong and names the file something
-else escapes both signals, so the asset reads as ordinary collection data.
-``PTL-MIR-003`` reads the other evidence the metadata carries.
-
-That evidence comes in two strengths. Strong evidence is the stac-geoparquet
-item schema in ``table:columns``, or a role that spells the mirror another
-way. Weak evidence is an items-like name beside an ``assets`` or
-``stac_version`` column. A name alone proves nothing: ``sale_items.parquet``
-is an ordinary table. Only strong evidence answers ``PTL-MIR-001``, so an
-unrelated Parquet file never hides a missing mirror.
-
-All three checks read metadata only. Whether the mirror's rows match the
-collection's items is a bytes question, so it lives in the data pass
-(``PTL-DAT-016``).
+Metadata only: the data pass (PTL-DAT-016) checks that the mirror's rows match the items.
 """
 
 from __future__ import annotations
@@ -81,9 +58,7 @@ def _words(text: str) -> set[str]:
 def _names_items(key: str, asset: dict[str, Any]) -> bool:
     """Whether ``items`` is a whole word of the asset key, or of its path.
 
-    A word, not a substring: ``line_items`` matches and ``lineitems`` does
-    not. A directory named ``items`` counts as well, because a publisher who
-    shards the mirror writes ``stac/items/part-0.parquet``.
+    ``line_items`` matches and ``lineitems`` does not; a sharded ``stac/items/`` directory counts.
     """
     if _ITEMS_WORD in _words(key):
         return True
@@ -114,10 +89,7 @@ def _mirror_evidence(node: Node, key: str, asset: dict[str, Any]) -> tuple[str, 
 def _unmarked_mirrors(node: Node) -> Iterator[_Unmarked]:
     """Each mirror of ``node`` that carries no ``collection-mirror`` role.
 
-    Lazy, so ``PTL-MIR-001`` stops at the first strong entry instead of
-    building the whole list that ``PTL-MIR-003`` reports. An
-    ``is_mirror_asset`` asset is left out. ``PTL-MIR-002`` owns every mirror
-    it recognizes, and two findings for one asset help nobody.
+    Lazy, so PTL-MIR-001 stops at the first strong entry; PTL-MIR-002 owns ``is_mirror_asset``.
     """
     for pointer, key, asset in assets_of(node):
         if asset.get("type") != PARQUET_MEDIA_TYPE or is_source_asset(asset):
@@ -130,21 +102,9 @@ def _unmarked_mirrors(node: Node) -> Iterator[_Unmarked]:
 
 
 class ItemMirrorPresentRule(Rule):
-    """A raster collection with scene items publishes an items.parquet mirror.
+    """A raster collection with scene items publishes an items.parquet mirror (SHOULD: WARNING).
 
-    Scoped to the shape the spec names: items that carry raster data, which
-    Portolan requires to be COGs. Raster intent is detected independently of
-    a correct COG media type so ``PTL-AST-006`` and this rule can both report
-    in one run. A collection
-    whose single COG sits at collection level has no items and owes no
-    mirror, and a vector or point-cloud collection is outside the ratified
-    SHOULD (mirroring those is still incubating). SHOULD-level, so WARNING.
-
-    A mirror with the wrong role is still a mirror. This rule accepts the
-    strong evidence of ``PTL-MIR-003``, which keeps the two rules from
-    contradicting each other on one collection. Weak evidence does not count
-    here. An unrelated ``sold_items.parquet`` must never hide a missing
-    mirror.
+    PTL-MIR-003's strong evidence counts as a mirror; weak evidence, such as a name, does not.
     """
 
     id = "PTL-MIR-001"
@@ -173,9 +133,7 @@ class ItemMirrorPresentRule(Rule):
 class ItemMirrorRegistrationRule(Rule):
     """A published mirror carries the role and media type the spec names.
 
-    Fires only once a mirror exists in some form. A client finds the file by
-    its role and reads it by its type, so getting either wrong hides the
-    mirror from the readers it was written for.
+    A client finds the file by its role and reads it by its type, so either error hides it.
     """
 
     id = "PTL-MIR-002"
@@ -209,24 +167,9 @@ class ItemMirrorRegistrationRule(Rule):
 
 
 class UnmarkedItemMirrorRule(Rule):
-    """A Parquet asset that holds STAC items carries the mirror role.
+    """A Parquet asset that holds STAC items carries the mirror role (PORTO-FMT-041).
 
-    PORTO-FMT-041 binds a published mirror. PTL-MIR-002 enforces it on every
-    asset that ``is_mirror_asset`` recognizes, which means the
-    ``collection-mirror`` role or the ``items.parquet`` filename. A publisher
-    who writes neither leaves the mirror invisible to its readers. A client
-    keys on the role to find the item index. tiles.portolan-sdi.org keys on it
-    to build a mosaic of the collection's scenes. A survey of five raster
-    catalogs in 2026-12 found three with the wrong role.
-
-    The evidence here is weaker than a role or a filename, so the finding is
-    a warning and PTL-MIR-002 keeps the clear cases. A ``source`` asset is an
-    upstream original and owes no role.
-
-    The message states the evidence, and it says when the column list comes
-    from the collection instead of the asset. One list on a collection applies
-    to every Parquet asset of that collection, and metadata cannot say which
-    file holds the items.
+    Covers mirrors PTL-MIR-002 misses: the evidence is weaker, so it warns; ``source`` is exempt.
     """
 
     id = "PTL-MIR-003"

@@ -1,31 +1,6 @@
 """Measure one seeded scenario: counters, time, memory, imports, or instructions.
 
-    uv run python scripts/profile.py <scenario> [--size small|large] --mode MODE
-
-Modes:
-
-``counts``
-    Run once with timings on. Print every counter and the span table. Needs
-    nothing beyond the dev environment.
-``time``
-    Run once under pyinstrument and print its call tree.
-``mem``
-    Run once under memray, then print ``memray stats``. Linux and macOS only.
-``import``
-    Print the 15 slowest imports of ``rashid_core.cli`` from ``python -X importtime``.
-``instr``
-    Run once under ``valgrind --tool=cachegrind`` and print the instruction
-    count. The count varies far less between runs than wall time does.
-``run``
-    Run once with no profiler. The other modes wrap this one.
-
-Scenarios are built once and cached under ``.cache/scenarios`` (see
-``tests/scenarios.py``). Profiler output goes to ``.cache/profiles``. The
-profilers load through ``uv run --with`` at a pinned version, so neither is a
-dependency of rashid.
-
-``--warm`` runs the scenario once before the measured run. The first run in a
-process also loads the bundled schemas; ``--warm`` leaves that cost out.
+Usage: ``uv run python scripts/profile.py <scenario> [--size small|large] --mode MODE``.
 """
 
 from __future__ import annotations

@@ -20,10 +20,7 @@ _RELS = {*_NEIGHBOURS, "latest-version", "version-history"}
 class VersionChainRule(Rule):
     """Check the known version graph without prescribing a catalog layout.
 
-    RFC 5829 defines predecessor and successor as inverses and permits
-    branching and merging. The STAC extension limits latest-version to one
-    link per resource. External targets are left to the live pass. Relative history links may
-    name any existing file, including a changelog.
+    RFC 5829 allows branches and merges; STAC allows one latest-version link per resource.
     """
 
     id = "PTL-VER-001"

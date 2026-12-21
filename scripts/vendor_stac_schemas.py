@@ -1,34 +1,6 @@
-"""Vendor the STAC core and extension JSON Schema closures into the package.
+"""Vendor byte-identical STAC core and registry extension schema closures; run after the fixtures.
 
-The structural pass validates every object against the STAC core schemas for
-its ``type``; the extension pass validates it against the schemas of the STAC
-extensions it declares. Both sets ship in the wheel
-(``src/rashid_core/_schemas/``) so the passes run offline; this script is the only
-way they get there. It crawls the transitive ``$ref`` closure from every root
-and writes each file byte-identical to upstream — the ``$id`` normalization
-that resolution needs happens at load time in :mod:`rashid_core._jsonschema`, never
-on disk, so ``--check`` stays an honest diff against upstream.
-
-The core roots are the three STAC 1.1.0 schemas, fixed here. The extension
-roots are **not** listed here: they are read from
-``src/rashid_core/_schemas/extension-registry.json``, which
-``scripts/vendor_spec_fixtures.py`` syncs from the Portolan STAC profile. The
-profile's extension registry is the single source of truth for which
-extensions Portolan approves and which version of each it pins, so pinning a
-new version in the spec vendors its schema on the next spec sync with no code
-change here. That ordering matters: the fixture script must run before this
-one, or this one reads the previous registry.
-
-Usage::
-
-    uv run python scripts/vendor_stac_schemas.py           # (re)write
-    uv run python scripts/vendor_stac_schemas.py --check   # diff, exit 1 on drift
-
-The spec-sync canary runs ``--check`` nightly: published schemas are immutable
-per version in principle, but a silent upstream edit would otherwise change
-verdicts between rashid releases.
-
-Ported from portolan-cli's ``scripts/refresh_stac_schemas.py``.
+Usage: ``uv run python scripts/vendor_stac_schemas.py [--check]`` (``--check`` exits 1 on drift).
 """
 
 from __future__ import annotations
@@ -45,10 +17,8 @@ from urllib.parse import urljoin, urlsplit
 STAC_VERSION = "1.1.0"
 _STAC_HOST = "https://schemas.stacspec.org/"
 _STAC_BASE = f"{_STAC_HOST}v{STAC_VERSION}/"
-# item.json reaches outside the STAC host: its GeoJSON geometry model is a
-# $ref to geojson.org. Extension schemas reach further still — PROJJSON on
-# proj.org, and STAC 1.0.0 basics.json back on the STAC host. Every host here
-# publishes immutable, versioned-in-practice schemas, so all are vendorable.
+# item.json refs geojson.org, and extension schemas ref proj.org (PROJJSON); every host
+# here publishes immutable, versioned schemas, so all are vendorable.
 _GEOJSON_BASE = "https://geojson.org/schema/"
 _ROOTS = (
     f"{_STAC_BASE}catalog-spec/json-schema/catalog.json",
@@ -56,18 +26,15 @@ _ROOTS = (
     f"{_STAC_BASE}item-spec/json-schema/item.json",
 )
 
-# Hosts a transitive $ref may reach. A root on a host outside this set is
-# allowed when the profile's registry names it (a spec decision, already
-# reviewed); a *transitive* ref to an unknown host stays a hard error, because
-# nobody approved it.
+# Hosts a transitive $ref may reach. A registry root may sit elsewhere, since the spec
+# approved it, but a transitive ref to an unknown host is a hard error.
 _FIXED_HOSTS = ("schemas.stacspec.org", "geojson.org", "proj.org")
 
-# Keep previously supported Contacts catalogs valid without a network fetch.
+# Contacts v0.1.1 stays vendored so catalogs that pin it validate without a network fetch.
 _COMPATIBILITY_ROOTS = ("https://stac-extensions.github.io/contacts/v0.1.1/schema.json",)
 
-# The Portolan profile schema is vendored under _schemas/portolan/ by
-# scripts/vendor_spec_fixtures.py, and validated by the --schema pass. Skip it
-# here so it is not vendored twice under two different paths.
+# scripts/vendor_spec_fixtures.py vendors the profile schema under _schemas/portolan/,
+# so skip it here rather than vendor it twice.
 _PROFILE_URI = re.compile(
     r"^https://schemas\.portolan-sdi\.org/portolan/v\d+\.\d+\.\d+/schema\.json$"
 )
@@ -87,9 +54,7 @@ _STAC_PATH = re.compile(r"^/v(?P<version>[^/]+)/(?P<rest>.+)$")
 def extension_roots() -> tuple[str, ...]:
     """The extension schema URIs to vendor, read from the synced registry.
 
-    The registry is a spec artifact. This function never filters on which
-    extensions rashid "knows about" — every entry the profile pins is
-    vendored, so a new extension needs no code change here.
+    Every pinned entry is vendored unfiltered, so a new extension needs no code change here.
     """
     if not _REGISTRY_FILE.exists():
         raise SystemExit(f"missing {_REGISTRY_FILE}; run scripts/vendor_spec_fixtures.py first")
@@ -155,10 +120,7 @@ def crawl() -> dict[str, dict[str, object]]:
 def _dest(url: str) -> Path:
     """Map a schema URL to its vendored path.
 
-    STAC and GeoJSON keep the layout they have always had, so re-running this
-    script after the extension roots were added rewrites no existing file.
-    Everything else lands under ``extensions/<host>/<path>``, which keeps the
-    URL recoverable at load time and cannot collide across hosts.
+    Other hosts go under ``extensions/<host>/<path>``. Keep the layout: the loader rebuilds URLs from it.
     """
     if url.startswith(_GEOJSON_BASE):
         return _GEOJSON_VENDOR_DIR / url.removeprefix(_GEOJSON_BASE)
@@ -193,11 +155,7 @@ def check(fetched: dict[str, dict[str, object]]) -> int:
 
 
 def prune(fetched: dict[str, dict[str, object]]) -> list[Path]:
-    """Vendored extension files no longer in the closure.
-
-    Keep the current registry closure and explicit compatibility roots.
-    Remove other schema versions when the profile no longer pins them.
-    """
+    """Vendored extension files outside the registry closure and the compatibility roots."""
     keep = {_dest(url) for url in fetched}
     if not _EXTENSION_VENDOR_DIR.exists():
         return []

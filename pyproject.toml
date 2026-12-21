@@ -94,9 +94,8 @@ extend-select = [
 # Lazy imports are deliberate; tests/unit/test_import_budget.py enforces them.
 extend-ignore = ["PLC0415"]
 
-# Characters quoted from the spec and its sources: the × of "512×512", the en dash of
-# ranges such as "2–10" and in docs/rules.md, and the fullwidth solidus a test feeds
-# to the href parser.
+# Characters quoted from the spec: the × of "512×512", the en dash of "2–10", and the
+# fullwidth solidus a test feeds to the href parser.
 allowed-confusables = ["×", "–", "／"]
 
 [tool.ruff.lint.mccabe]
@@ -307,10 +306,8 @@ version_files = [
 ]
 tag_format = "v$version"
 annotated_tag = true
-# uv.lock records this package's own version, and version_files rewrites
-# every line matching its pattern, which in a lock file is every package.
-# Relocking after pyproject.toml is bumped but before the commit keeps the
-# two in step, and cz stages what the hook writes.
+# version_files would rewrite every package's version in uv.lock, so relock after the
+# bump instead; cz stages what the hook writes.
 pre_bump_hooks = ["uv lock"]
 update_changelog_on_bump = true
 changelog_file = "CHANGELOG.md"
@@ -318,9 +315,8 @@ major_version_zero = true
 
 [tool.codespell]
 skip = ".git,uv.lock,.venv,.mypy_cache,.ruff_cache,.pytest_cache,.cache"
-# "unparseable" is a valid English variant used in rule messages, and "zar" is
-# the three-letter family of the Zarr checks (PTL-ZAR-00x), which the check id
-# format fixes at three letters.
+# "unparseable" is a valid variant used in rule messages; "zar" is the three-letter
+# family of the Zarr checks (PTL-ZAR-00x).
 ignore-words-list = "unparseable,zar"
 check-filenames = true
 

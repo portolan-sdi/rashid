@@ -1,46 +1,6 @@
-"""Vendor test fixtures from a portolan-spec checkout, reproducibly.
+"""Vendor profile schemas, the extension registry, and test fixtures from a portolan-spec checkout.
 
-rashid is a validator; its strongest regression guard is a real, spec-authored
-catalog that it must accept, plus the published profile schema it validates
-against. Both live upstream in ``portolan-spec`` and drift as the spec evolves,
-so a hand-copied snapshot rots — that rot is exactly the schema-URI-namespace
-break this script exists to catch early.
-
-Running it against a spec checkout refreshes the bundled schemas and test
-fixtures, and records the spec commit they came from in ``SPEC_REF``:
-
-- ``tests/fixtures/reference-catalog/`` — the JSON and Markdown of the reference
-  catalog, binaries stripped (rashid validates metadata, never asset bytes).
-- ``src/rashid_core/_schemas/portolan/<vX.Y.Z>/schema.json`` — every published
-  profile schema version, discovered from git tags, never hardcoded. These ship in
-  the wheel: the schema pass validates against them offline.
-- ``tests/fixtures/draft-profile-schema.json`` — the profile schema on spec main,
-  used only by tests for an unreleased catalog URI. It never ships in the wheel.
-- ``tests/fixtures/profile-examples/`` — the profile's own hand-authored STAC
-  example objects (the micro-cases its ``check-portolan`` runs).
-- ``src/rashid_core/_schemas/extension-registry.json`` — the profile's normative
-  registry of STAC extensions (``stac/README.md``), parsed out of the Markdown
-  table into a name-to-URI map so ``PTL-CNF-004`` compares versions at runtime
-  without parsing prose.
-- ``tests/fixtures/requirements.yaml`` — the spec's requirements manifest, the
-  per-requirement ID/severity/enforcement register that
-  ``tests/unit/test_spec_coverage.py`` gates every check's ``spec_ids``
-  against.
-- ``tests/fixtures/spatial-metric-vectors.json`` — the test vectors of the
-  incubating spatial-order method, which ``PTL-DAT-006`` reproduces.
-- ``src/rashid_core/_schemas/spec-ref.json`` — the spec commit, as ``SPEC_REF``
-  records it, shipped in the wheel for ``rashid --version`` and the JSON report.
-
-Nothing here assumes a single schema version: the schema set is enumerated from
-the spec checkout's release tags. Only the test fixture includes the draft on main.
-
-Usage::
-
-    uv run python scripts/vendor_spec_fixtures.py --spec ../portolan-spec
-
-The nightly spec-sync canary runs this into a temp dir against a fresh clone of
-``main`` and diffs the result against the committed fixtures; a non-empty diff
-means the spec moved and rashid has not caught up.
+Usage: ``uv run python scripts/vendor_spec_fixtures.py --spec ../portolan-spec`` (records SPEC_REF).
 """
 
 from __future__ import annotations
@@ -199,10 +159,7 @@ def _vendor_profile_examples(spec: Path) -> int:
 def _vendor_extension_registry(spec: Path) -> int:
     """Parse the profile's extension registry table into a name-to-URI map.
 
-    The table in ``stac/README.md`` is the normative register of which
-    extension version a Portolan object pins. Parsing it here, at vendor time,
-    keeps a Markdown parser out of the validator: rashid ships the map and
-    ``PTL-CNF-004`` reads it.
+    Parsing ``stac/README.md`` at vendor time keeps a Markdown parser out of PTL-CNF-004, which reads the map.
     """
     src = spec / EXTENSION_REGISTRY_SRC
     if not src.is_file():

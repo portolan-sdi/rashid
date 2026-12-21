@@ -1,9 +1,6 @@
 """Source-provenance rules (spec: core.md, Source Provenance).
 
-Official vs mirror is derived from a collection's providers: official when
-the producer and host are the same organization, mirror when they differ.
-When providers are malformed these rules stay silent — the provider rules
-already report that, and provenance cannot be derived from broken input.
+Official when producer and host are one organization, else mirror; malformed providers: silent.
 """
 
 from __future__ import annotations
@@ -72,8 +69,7 @@ class MirrorViaLinkRule(Rule):
 class MirrorCanonicalLinkRule(Rule):
     """A mirror of a STAC-publishing upstream links to the upstream STAC.
 
-    Whether the upstream publishes STAC is unknowable from metadata alone,
-    so a missing canonical link is INFO, not a warning.
+    Metadata cannot tell whether the upstream publishes STAC, so a missing link is INFO.
     """
 
     id = "PTL-PRO-002"
@@ -97,11 +93,9 @@ class MirrorCanonicalLinkRule(Rule):
 
 
 class MirrorUpdatedRule(Rule):
-    """A mirror records its last sync time in the top-level updated field.
+    """A mirror records its last sync time in the top-level updated field (PORTO-CORE-057).
 
-    Applies to every mirror collection, and to every catalog, the root or a
-    sub-catalog, whose collections are all mirrors: a mirror sync sets
-    ``updated`` "on every catalog and collection it checks" (PORTO-CORE-057).
+    Applies to mirror collections and to any catalog whose collections are all mirrors.
     """
 
     id = "PTL-PRO-003"
@@ -164,8 +158,7 @@ def _collections_under(graph: CatalogGraph, catalog: Node) -> list[Node]:
 class OfficialNoUpstreamLinksRule(Rule):
     """An official catalog carries no via/canonical links to an upstream.
 
-    A WARNING: the sentence in core.md, Source Provenance, carries no RFC 2119
-    keyword, so the manifest gives it no ID and it is advice, not a MUST.
+    A WARNING: core.md states it with no RFC 2119 keyword, so it has no requirement ID.
     """
 
     id = "PTL-PRO-004"
