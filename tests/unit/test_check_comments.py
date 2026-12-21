@@ -162,6 +162,23 @@ def test_hashes_in_quoted_config_values_are_not_comments(tmp_path: Path) -> None
     assert _codes(tmp_path, "pyproject.toml", multiline) == []
 
 
+@pytest.mark.parametrize(
+    "toml",
+    [
+        '# write """ docstrings\nb = 1  # see #12\n',
+        "a = \"'''\"\nb = 1  # see #12\n",
+        'd = """\nx\n"""  # see #12\n',
+    ],
+)
+def test_triple_quotes_outside_toml_strings_keep_checking(tmp_path: Path, toml: str) -> None:
+    assert _codes(tmp_path, "pyproject.toml", toml) == ["COM-HIST"]
+
+
+def test_yaml_triple_quotes_open_no_string(tmp_path: Path) -> None:
+    yml = 'run: |\n  echo """\nx: 1  # see #12\n'
+    assert _codes(tmp_path, ".github/workflows/ci.yml", yml) == ["COM-HIST"]
+
+
 def test_trailing_config_comments_never_join_a_block(tmp_path: Path) -> None:
     assert _codes(tmp_path, "pyproject.toml", "# one\na = 1  # two\n# three\n") == []
 

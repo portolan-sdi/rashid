@@ -21,7 +21,7 @@ HISTORY = re.compile(
 )
 ISO_DATE = re.compile(r"\b20\d\d-\d\d-\d\d\b")
 PRAGMA = re.compile(r"#!|#\s*(noqa|type:|pragma|fmt:|pyright:|mypy:|nosec)")
-# A quoted value, blanked so a "#" inside it is not a comment. A word apostrophe opens no quote.
+# A YAML quoted value, blanked so a "#" inside it is not a comment. A word apostrophe opens no quote.
 QUOTED = re.compile(r"\"(?:\\.|[^\"\\])*\"|(?<!\w)'[^']*'")
 TRAILING = re.compile(r"(?:^|\s)(#.*)$")
 COVERED = re.compile(
@@ -56,17 +56,38 @@ def _comments(lines: list[tuple[int, str, bool]]) -> list[tuple[int, str]]:
     return found
 
 
-def _config_comments(rows: list[str]) -> list[tuple[int, str, bool]]:
+def _toml_comment(row: str, state: str) -> tuple[int, str]:
+    """The column of the comment on a TOML line, or -1, and the string still open at its end."""
+    i = 0
+    while i < len(row):
+        if state:
+            if row.startswith(state, i):
+                i, state = i + len(state), ""
+            else:
+                i += 2 if state[0] == '"' and row[i] == "\\" else 1
+            continue
+        delim = next((d for d in ('"""', "'''", '"', "'") if row.startswith(d, i)), "")
+        if delim:
+            i, state = i + len(delim), delim
+        elif row[i] == "#":
+            return i, state
+        else:
+            i += 1
+    return -1, state if len(state) == 3 else ""
+
+
+def _config_comments(rows: list[str], toml: bool) -> list[tuple[int, str, bool]]:
     """``(row, text, alone)`` for each comment of a TOML or YAML file, outside quoted values."""
     found: list[tuple[int, str, bool]] = []
-    multiline = False
+    state = ""
     for n, row in enumerate(rows, 1):
-        if row.count('"""') % 2 or row.count("'''") % 2:
-            multiline = not multiline
-            continue
-        hit = None if multiline else TRAILING.search(QUOTED.sub(lambda m: "x" * len(m[0]), row))
-        if hit:
-            found.append((n, row[hit.start(1) :].strip(), not row[: hit.start(1)].strip()))
+        if toml:
+            start, state = _toml_comment(row, state)
+        else:
+            hit = TRAILING.search(QUOTED.sub(lambda m: "x" * len(m[0]), row))
+            start = hit.start(1) if hit else -1
+        if start >= 0:
+            found.append((n, row[start:].strip(), not row[:start].strip()))
     return found
 
 
@@ -106,7 +127,7 @@ def check(path: Path, root: Path) -> list[str]:
     if rel in SYNCED_COPIES or any(SYNCED in row for row in rows[:5]):
         return []
     if path.suffix != ".py":
-        found = _comments(_config_comments(rows))
+        found = _comments(_config_comments(rows, path.suffix == ".toml"))
     else:
         with path.open("rb") as handle:
             toks = [t for t in tokenize.tokenize(handle.readline) if t.type == tokenize.COMMENT]
