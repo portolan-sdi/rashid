@@ -44,7 +44,7 @@ def test_core_base_dependency_closure_has_no_geospatial_stack() -> None:
         name = pending.pop()
         visited.add(name)
         pending.update(dependencies[name] - visited)
-    assert {"click", "jsonschema", "jsonschema-rs", "obstore", "orjson"} <= visited
+    assert {"click", "jsonschema", "jsonschema-rs", "obstore"} <= visited
     assert visited.isdisjoint({"pyarrow", "rasterio", "rio-cogeo", "pyproj", "shapely", "numpy"})
 
 

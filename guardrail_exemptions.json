@@ -7,7 +7,7 @@
       "TID251": "Owns HTTPStore construction and urllib requests with HTTPS and User-Agent policy (#266)."
     },
     "src/rashid_core/_json.py": {
-      "TID251": "Owns counted JSON parsing and the stdlib fallback (#266)."
+      "TID251": "Owns counted JSON parsing (#266)."
     },
     "src/rashid_core/data/formats/_files.py": {
       "TID251": "Owns counted reader construction and partition glob enumeration (#266)."

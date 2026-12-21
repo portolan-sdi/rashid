@@ -9,7 +9,6 @@ extend = "../pyproject.toml"
 "urllib.request.urlopen" = { msg = "Use rashid_core._store for HTTP transport." }
 "json.loads" = { msg = "Use rashid_core._json.loads for counted JSON parsing." }
 "json.load" = { msg = "Read bytes and use rashid_core._json.loads." }
-"orjson.loads" = { msg = "Use rashid_core._json.loads for counted JSON parsing." }
 "obstore.store.HTTPStore" = { msg = "Use rashid_core._store for shared object stores." }
 "obstore.store.S3Store" = { msg = "Use rashid_core._store.list_objects for anonymous bucket listing." }
 "obstore.store.GCSStore" = { msg = "Use rashid_core._store.list_objects for anonymous bucket listing." }

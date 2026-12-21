@@ -1,9 +1,9 @@
-"""Unit tests for rashid_core._json: orjson, with the stdlib's answer where they differ.
+"""Unit tests for rashid_core._json.
 
-orjson rejects some documents the stdlib accepts. Each case here must parse
-exactly as ``json.loads`` parses the same object, bytes or ``str``, and a
-document neither accepts must fail with the stdlib's message, because
-``CatalogGraph.load`` quotes that message in the parse-error finding.
+Each case here must parse exactly as ``json.loads`` parses the same object,
+bytes or ``str``. A document that does not parse must fail with the stdlib's
+message, because ``CatalogGraph.load`` quotes that message in the parse-error
+finding.
 """
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ from rashid_core.catalog import CatalogGraph
     ],
     ids=["nan", "infinity", "negative-infinity", "lone-surrogate"],
 )
-def test_input_orjson_rejects_parses_as_the_stdlib_parses_it(raw: bytes) -> None:
+def test_nonstandard_values_parse_as_the_stdlib_parses_them(raw: bytes) -> None:
     expected = json.loads(raw)
     actual = _json.loads(raw)
     if isinstance(expected, dict) and isinstance(expected["a"], float):
@@ -82,6 +82,12 @@ def test_bytes_that_are_not_utf8_fail_as_a_decode_error() -> None:
 
 def test_str_input_is_accepted() -> None:
     assert _json.loads('{"a": [1, 2.5, null, true]}') == {"a": [1, 2.5, None, True]}
+
+
+def test_an_integer_beyond_64_bits_stays_an_exact_integer() -> None:
+    value = _json.loads(b'{"a": 18446744073709551617}')["a"]
+    assert isinstance(value, int)
+    assert value == 2**64 + 1
 
 
 @pytest.mark.parametrize(

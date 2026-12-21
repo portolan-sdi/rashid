@@ -29,7 +29,6 @@ BASE_DISTRIBUTIONS = {
     "attrs",
     "rpds-py",
     "typing-extensions",
-    "orjson",
     "obstore",
     "tzdata",
     # Python 3.11's venv bootstrap includes setuptools alongside pip.
