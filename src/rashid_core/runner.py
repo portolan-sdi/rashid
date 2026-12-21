@@ -56,7 +56,8 @@ class ValidationOptions:
     #: The offline STAC 1.1.0 core-schema pass.
     structural: bool = True
     structural_validator: _Validator | None = None
-    #: Validate each declared extension against its registry-pinned schema; unlisted ones warn.
+    #: Validate each declared extension against its registry-pinned schema; unlisted ones get a
+    #: PTL-EXT-002 info, or with ``schema_allow_network`` are fetched and validated.
     extensions: bool = True
     #: The Portolan profile schema pass; off by default because it overlaps the metadata pass.
     schema: bool = False
