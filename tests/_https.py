@@ -1,9 +1,6 @@
 """A local HTTPS server for the tests that drive obstore end to end.
 
-obstore sends its requests from Rust, so a monkeypatched ``urlopen`` cannot
-stand in for the network. This server answers over real TLS with a
-certificate from ``trustme``, and ``rashid_core._store`` is told to accept it. Each
-test sets the routes it needs and reads back the requests the server saw.
+obstore sends requests from Rust, past any patched ``urlopen``, so this serves real TLS.
 """
 
 from __future__ import annotations
@@ -31,14 +28,9 @@ from rashid_core import _store
 
 @dataclass
 class Route:
-    """One canned answer. ``length=False`` sends no ``Content-Length``.
+    """One canned answer. ``length=False`` omits ``Content-Length``; ``latency`` delays the status.
 
-    ``delay`` is a pause, in seconds, before each byte of the body after the
-    first, so a test can serve a slow body or one that stalls. ``latency`` is
-    a pause before the status line, as a distant host takes to answer. The
-    first ``fail_first`` requests answer 503 instead, as a throttling host
-    does. With ``fail_agent`` set, only requests whose ``User-Agent``
-    contains it count toward ``fail_first``.
+    ``delay`` paces body bytes; the first ``fail_first`` requests (matching ``fail_agent``) get 503.
     """
 
     status: int = 200
@@ -62,11 +54,7 @@ class Seen:
 class HttpsServer:
     """The routes to answer, and what the server saw.
 
-    ``peak_in_flight`` is the most requests the server held open at once,
-    which shows whether a client sent them in parallel. Only the paths that
-    ``counted`` accepts enter it. ``ca_pem`` is the
-    certificate authority that signed the server's certificate, for a
-    client such as GDAL's libcurl that reads its trust store from a file.
+    ``peak_in_flight`` is peak concurrency over ``counted`` paths; ``ca_pem`` signs the server cert.
     """
 
     def __init__(self) -> None:
@@ -196,11 +184,7 @@ def _handler(server: HttpsServer) -> type[BaseHTTPRequestHandler]:
 class _Server(ThreadingHTTPServer):
     """A threading server that closes without waiting on idle connections.
 
-    GDAL's libcurl keeps its connections open between requests, so a handler
-    thread waits on the next request line until the client goes away. Joining
-    those threads at close would hang. Each thread is a daemon, so the
-    process does not wait on them either. A client that hangs up mid-answer,
-    as a stream closed after its first bytes does, is not an error here.
+    GDAL's libcurl keeps connections open, so handler threads are daemons and are never joined.
     """
 
     block_on_close = False
@@ -215,8 +199,7 @@ class _Server(ThreadingHTTPServer):
 def serving() -> Iterator[HttpsServer]:
     """Run a local HTTPS server that ``rashid_core._store`` trusts until the block ends.
 
-    ``scripts/profile.py`` and ``tests/scenarios.py`` use this outside pytest,
-    so it sets and restores ``allow_invalid_certificates`` itself.
+    Used outside pytest too, so it sets and restores ``allow_invalid_certificates`` itself.
     """
     authority = trustme.CA()
     certificate = authority.issue_cert("127.0.0.1", "localhost")
@@ -264,11 +247,7 @@ DOCUMENT_SUFFIXES = (".json", ".md")
 class ServedTree:
     """A directory served over HTTPS by a child process, and what it saw.
 
-    rasterio calls into GDAL while it holds the GIL, and GDAL can send a
-    request from inside such a call. A server in the same process then cannot
-    answer, and the run deadlocks rather than fails. With its own process and
-    its own GIL, the server answers whatever the client does, so a test that
-    counts requests fails on a regression instead of hanging on one.
+    rasterio holds the GIL while GDAL sends requests, so an in-process server would deadlock.
     """
 
     def __init__(self, child: subprocess.Popen[str], base: str, ca_pem: bytes) -> None:
@@ -307,13 +286,7 @@ class ServedTree:
 def serving_tree(root: Path, latency: float = 0.0) -> Iterator[ServedTree]:
     """Serve every file under ``root`` from a child process until the block ends.
 
-    Each file is a route at its path relative to ``root``. Every file but a
-    ``.json`` document waits ``latency`` seconds before its answer, so the
-    crawl stays fast and the asset reads carry the cost. The peak in flight
-    counts the asset requests only. The crawl fetches each level's documents
-    and its ``.md`` files on many threads, and its overlap must not pass for
-    the data pass's. ``rashid_core._store``
-    trusts the child's certificate for the duration, as with :func:`serving`.
+    Each non-``.json`` file waits ``latency``; only asset requests count toward the peak in flight.
     """
     child = subprocess.Popen(
         [sys.executable, "-m", "tests._https", str(root), str(latency)],

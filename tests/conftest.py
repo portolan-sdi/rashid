@@ -1,8 +1,6 @@
 """Shared fixtures: a programmatic builder for valid Portolan catalogs.
 
-Every builder default produces a fully conformant tree; each test mutates
-exactly one aspect (builder kwarg or post-write surgery via ``mutate_json`` /
-``delete_file``) and asserts the precise findings.
+Builder defaults are conformant; each test mutates one aspect and asserts the exact findings.
 """
 
 from __future__ import annotations
@@ -25,9 +23,8 @@ from rashid_core.report import Report
 # The local HTTPS server that the obstore tests read from.
 pytest_plugins = ["tests._https"]
 
-# Hypothesis profiles for tests/property. A validation takes tens of
-# milliseconds, so no example deadline; CI derandomizes so a red build
-# reproduces from the same examples.
+# Hypothesis profiles for tests/property: a validation takes tens of ms, so no deadline;
+# CI derandomizes so a red build reproduces from the same examples.
 settings.register_profile("default", max_examples=20, deadline=None)
 settings.register_profile("ci", parent=settings.get_profile("default"), derandomize=True)
 settings.load_profile(os.environ.get("HYPOTHESIS_PROFILE", "default"))
@@ -37,8 +34,7 @@ settings.load_profile(os.environ.get("HYPOTHESIS_PROFILE", "default"))
 def _trace_isolation() -> Iterator[None]:
     """Each test starts with zero counters, no spans, and no installed log handlers.
 
-    Counters are process-wide, so without this a count assertion would see
-    the work of every test that ran before it on the same worker.
+    Counters are process-wide, so a count assertion would otherwise see earlier tests' work.
     """
     _trace.enable(None)
     _trace.reset()
@@ -60,11 +56,7 @@ _DEAD_PROXY = "http://127.0.0.1:9"
 def _no_network(request: pytest.FixtureRequest) -> Iterator[None]:
     """Keep a test off the network unless it is marked ``network``.
 
-    Python lookups of other hosts raise. obstore and GDAL resolve names in
-    native code, so they get a dead proxy for every host except loopback.
-    Cached clients are dropped before and after each test, so no client
-    built under one policy serves a test under the other. The fixture keeps
-    its own patch context, so it is torn down after the test's ``monkeypatch``.
+    Python lookups raise; obstore and GDAL resolve in native code, so they get a dead proxy.
     """
     _store.reset()
     with pytest.MonkeyPatch.context() as patch:
@@ -338,20 +330,9 @@ def write_language_trees(
     tag: str = "ro",
     collection_id: str = "roads",
 ) -> Path:
-    """Build a catalog with one alternate-language tree and return the root.
+    """Build a catalog with one alternate-language tree under ``ro/`` and return the root.
 
-    core.md, Alternate-Language Trees: the translation is a second tree of STAC
-    objects, joined to the first by ``alternate`` links and never by ``child``
-    links, and one collection keeps its ID in both trees::
-
-        catalog.json                 (en, the source language)
-        roads/collection.json
-        ro/catalog.json              (the translation, its own root)
-        ro/roads/collection.json
-
-    Both roots declare the STAC Language extension, as a real multilingual
-    catalog does, so a rule reading ``language`` sees what it would in the
-    field.
+    core.md, Alternate-Language Trees: ``alternate`` links join the trees, never ``child`` links.
     """
     catalog.collection(collection_id)
     root = catalog.write()
@@ -398,19 +379,9 @@ def write_language_trees(
 def write_organizing_catalog_layout(
     catalog: CatalogBuilder, collection_href: str = "../../collection.json"
 ) -> Path:
-    """Build a catalog-under-collection tree and return the catalog root.
+    """Build a catalog-under-collection tree (core.md, Core Structure) and return the root.
 
-    core.md, Core Structure allows a catalog below a collection to organize
-    its items. The item's parent is that organizing catalog while its
-    ``collection`` link points at the collection above it::
-
-        catalog.json
-        roads/collection.json
-        roads/2024/catalog.json
-        roads/2024/roads-2024/roads-2024.json
-
-    ``collection_href`` is written verbatim as the item's rel:'collection'
-    href, relative to the item file, so callers can aim it at a wrong target.
+    ``collection_href`` is the item's rel:'collection' href verbatim, relative to the item file.
     """
     collection = catalog.collection("roads")
     item = collection.item("roads-2024")
@@ -474,12 +445,9 @@ def write_organizing_catalog_layout(
 def nest_items_under_organizing_catalog(
     root: Path, collection_dir: Path, catalog_id: str = "2024"
 ) -> Path:
-    """Move a written collection's items under a catalog that organizes them.
+    """Move a collection's items under an organizing catalog and return its directory.
 
-    core.md, Core Structure permits a catalog below a collection to group its
-    items, a raster collection by year being the example it gives. Containment
-    changes, ownership does not, so every item keeps its rel:'collection' link
-    to the collection above. Returns the organizing catalog's directory.
+    core.md, Core Structure: each item keeps its rel:'collection' link to the collection above.
     """
     depth = len(collection_dir.relative_to(root).parts)
     name = collection_dir.name
@@ -592,10 +560,7 @@ _NETWORK_FLAKE_MARKERS = (
 def skip_if_network_flaked(messages: Iterable[str]) -> None:
     """Skip the calling test when a networked check never reached its host.
 
-    Networked tests talk to live servers, which sometimes reset the connection
-    or stall. A finding that reports unreadable bytes or an unresolvable schema
-    describes the transport, not the catalog under test, so it should skip
-    rather than fail.
+    Unreadable bytes or an unresolvable schema describe the transport, not the catalog.
     """
     for message in messages:
         lowered = message.lower()

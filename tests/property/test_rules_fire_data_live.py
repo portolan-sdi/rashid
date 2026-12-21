@@ -1,11 +1,6 @@
 """Every data and live check fires on a valid catalog broken to violate it.
 
-Hypothesis draws a valid data-bearing catalog (``data_live.catalog_specs``),
-and each check's breaker from ``data_live`` edits it to violate that check.
-The check must then report a finding the valid catalog did not have, so a
-check that already notes something about the base, such as the INFO that a
-six-row GeoParquet is too short to judge for ordering, still has to say
-something new. Needs the ``rashid-core[data]`` extra; skips without it.
+The finding must be new to the valid base, so an INFO the base already carries does not count.
 """
 
 from __future__ import annotations

@@ -1,12 +1,6 @@
-"""PTL-DAT-006 tells the producer which row order passes (rashid#339).
+"""PTL-DAT-006 warns, and its fix hint names a curve sort that passes.
 
-The fixture holds the row boxes of the wallonie-spw ``mobilite/nationales``
-file in file order: 3,255 national roads in one row group, written by the
-default ``gpio sort str``, in EPSG:31370 metres rounded to 1 m. The row check
-scores it 0.52, as rashid 0.4.0 did on the published file. The verdict stays
-as the spec sets it, a warning. The finding now carries a fix hint that names
-a curve sort, which the spatial-order calibration found to pass (Hilbert
-median 0.90). ``gpio sort hilbert`` scored 0.68 on this file.
+The fixture holds the row boxes of wallonie-spw ``mobilite/nationales`` after ``gpio sort str``.
 """
 
 from __future__ import annotations

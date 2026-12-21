@@ -1,4 +1,4 @@
-"""Public CLI regressions for the GeoParquet and file owner track (#266)."""
+"""Public CLI regressions for the GeoParquet and file-owner checks."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ pytestmark = pytest.mark.integration
 
 @pytest.mark.parametrize("factors", [[2], [16], [2, 32], [3, 4]])
 def test_overview_pyramid_depth_and_reductions(tmp_path: Path, factors: list[int]) -> None:
-    """#204: presence alone does not prove the pyramid reaches a tile at valid steps."""
+    """Presence alone does not prove the pyramid reaches a tile at valid steps."""
     directory = _catalog(tmp_path)
     path = directory / "image.tif"
     assets.write_cog(path, size=1024, blocksize=256, overviews=False)
@@ -27,7 +27,7 @@ def test_overview_pyramid_depth_and_reductions(tmp_path: Path, factors: list[int
     findings = _findings(tmp_path, "PTL-DAT-011")
     assert len(findings) == 1
     assert findings[0]["severity"] == "error"
-    # Actual level sizes, not Rasterio's rounded factors (#327).
+    # Actual level sizes, not Rasterio's rounded factors.
     sizes = ", ".join(f"{math.ceil(1024 / f)}x{math.ceil(1024 / f)}" for f in factors)
     assert f"overview levels {sizes} " in findings[0]["message"]
     assets.write_cog(path, size=1024, blocksize=256)
@@ -100,7 +100,7 @@ def test_square_cog_rounded_overview_factors(tmp_path: Path) -> None:
 
 
 def test_gdal_cog_overviews_rounding_down_pass(tmp_path: Path) -> None:
-    """#327: GDAL's COG driver writes 4000x1001 levels as 2000x500 ... 250x62."""
+    """GDAL's COG driver writes 4000x1001 levels as 2000x500 ... 250x62."""
     import numpy as np
     from rasterio.transform import from_bounds
 

@@ -1,11 +1,6 @@
 """Forms the spec permits, as transforms of a written catalog tree.
 
-Each transform takes the root directory of a valid tree and rewrites it into a
-form a ``MAY`` permits; the result must still validate clean. The permission
-tests in ``tests/unit/test_may_permissions.py`` apply one form to a hand-built
-tree, and ``tests/property/test_invariance.py`` composes them over generated
-trees. Every transform applies to every object it can, so it does not depend
-on the shape of the tree it is given.
+Each rewrites every object it can in a valid tree into a ``MAY`` form that still validates clean.
 """
 
 from __future__ import annotations
@@ -145,9 +140,10 @@ def catalog_providers(root: Path) -> None:
 
 
 def language_tree(root: Path, tag: str = "ro") -> None:
-    """PORTO-CORE-079: a catalog MAY publish one STAC object tree per language,
-    the root linking each translated root with an ``alternate`` link, as the
-    STAC Language extension defines. The translation repeats every ID."""
+    """PORTO-CORE-079: a catalog MAY publish one STAC object tree per language.
+
+    The root links each translated root by ``alternate`` (STAC Language); translations repeat IDs.
+    """
     target = root / LANGUAGE_DIR
     shutil.copytree(root, target, ignore=lambda d, _: [LANGUAGE_DIR] if Path(d) == root else [])
 
@@ -234,9 +230,7 @@ def _zarr_data(path: Path, store: str | None) -> None:
 def zarr_s3_alternate(root: Path) -> None:
     """PORTO-ZARR-005: an ``s3://`` href MAY sit beside the ``https`` one.
 
-    The STAC spelling for a second location of one object is the Alternate
-    Assets extension, so each collection's data becomes a Zarr store whose
-    asset carries an ``s3`` alternate.
+    Each collection's data becomes a Zarr store with an ``s3`` alternate (Alternate Assets).
     """
     for path in collection_files(root):
         _zarr_data(path, None)

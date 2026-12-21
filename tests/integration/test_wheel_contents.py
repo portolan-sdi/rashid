@@ -1,9 +1,6 @@
 """The built wheel must carry the non-Python files the package relies on.
 
-An editable install masks packaging regressions: importlib.resources resolves
-against the source tree, so a build-config change that drops py.typed or the
-bundled schemas would pass every other test and break only for wheel installs.
-This builds the wheel for real and inspects the archive.
+An editable install resolves resources from the source tree, so this builds and inspects a wheel.
 """
 
 from __future__ import annotations

@@ -1,9 +1,6 @@
-"""Cloud-native storage rules: COG validity/statistics and GeoParquet layout.
+"""Cloud-native storage rules: COG validity and statistics, and GeoParquet layout.
 
-Needs the ``rashid-core[data]`` extra; skips without it. Drives the check functions
-directly on generated assets — a spec-compliant asset produces no findings, and
-each non-compliant variant raises exactly the rule it violates (formats.md:30/64/
-75/91/95).
+Drives the checks on generated assets: a conformant one is clean, each variant raises its rule.
 """
 
 from __future__ import annotations
@@ -140,8 +137,7 @@ def test_a_small_file_with_enough_rows_gets_a_verdict(
 ) -> None:
     """No size floor: a kilobyte file with 400 rows is judged by the row check.
 
-    The verdict depends on the order of the rows, not on the file size, so the
-    sorted copy passes and the shuffled copy fails.
+    Row order decides, not size, so the sorted copy passes and the shuffled one fails.
     """
     points = assets.scattered_points(400)
     if sort:
@@ -172,9 +168,7 @@ def test_a_whole_chunk_of_null_boxes_is_left_out_and_said_so(tmp_path: Path) -> 
 def test_chunk_boundaries_follow_the_spec_for_an_uneven_row_count() -> None:
     """PORTO-FMT-006 pins chunk k to floor(k*N/10) <= i < floor((k+1)*N/10).
 
-    ``numpy.array_split`` and a ceil-sized slice both cut 23 rows differently.
-    Each row's box is its own index, so the chunk boxes read back as index
-    ranges.
+    ``numpy.array_split`` and ceil slices cut 23 rows differently; each row's box is its index.
     """
     boxes: list[tuple[float, float, float, float] | None] = [
         (float(i), 0.0, float(i), 1.0) for i in range(23)
@@ -220,14 +214,7 @@ def test_eight_row_groups_ordered_is_clean(tmp_path: Path) -> None:
 def test_footer_verdict_settles_a_file_the_row_check_would_fail(tmp_path: Path) -> None:
     """One file, one verdict: at the floor the footer decides (PORTO-FMT-050).
 
-    Twenty tight clusters tiling a 5x4 grid, visited in an order that alternates
-    between opposite ends of that grid. Each row group is a small box, so the
-    footer passes; each file-order chunk joins two clusters from opposite
-    corners and spans most of the extent, so the row check would fail. The
-    spec scopes the row check to files the footer does not judge, so the file
-    passes -- and this fixture is the cost of that scope: repacked into other
-    row groups, it loses its locality. The row check is what a publisher's
-    repack would then meet.
+    Row groups are tight clusters but file-order chunks span far corners, so only the footer passes.
     """
     groups = 20
     rows_per_group = 300
@@ -266,11 +253,7 @@ def test_row_group_layout_is_reported_not_judged_below_the_floor(
 ) -> None:
     """Between two and seven row groups the numbers are reported at INFO.
 
-    The incubating spatial-order method (specs/incubating/spatial-order.md)
-    forbids a verdict from those boxes (a grid of so few cells
-    is a poor model of a curve sort), but the numbers still tell a publisher
-    what a reader would skip. One box is the extent itself, so a single row
-    group has no layout to report and stays silent.
+    spatial-order.md forbids a verdict from so few boxes; one row group is the extent, so silent.
     """
     rows = 6300  # divisible by 1, 2, 4, and 7
     path = tmp_path / f"sorted_{groups}.parquet"
@@ -294,8 +277,7 @@ def test_row_group_layout_is_reported_not_judged_below_the_floor(
 def test_row_ordering_is_judged_below_the_row_group_floor(tmp_path: Path, groups: int) -> None:
     """Every file under eight row groups takes the row check.
 
-    Globally scattered rows fail at every count, two groups included, and the
-    verdict always comes from the file-order chunks, never from the boxes.
+    Scattered rows fail at every count; the verdict comes from file-order chunks, never the boxes.
     """
     rows = 6300  # divisible by 1, 2, 4, and 7
     path = tmp_path / f"scattered_{groups}.parquet"
@@ -317,9 +299,7 @@ def test_low_footer_efficiency_below_eight_groups_takes_the_row_check(
 ) -> None:
     """Every box spans the extent, footer efficiency 0.00, yet no footer verdict.
 
-    The retired clear-fail rule would have failed these boxes. Now the rows
-    decide: corner-to-corner rows fail the row check, and the message names
-    the chunks, not the row groups.
+    The rows decide: corner-to-corner rows fail the row check, and the message names the chunks.
     """
     rows = 210 * groups
     path = tmp_path / f"interleaved_{groups}.parquet"
@@ -340,9 +320,7 @@ def test_low_footer_efficiency_below_eight_groups_takes_the_row_check(
 def test_seven_interleaved_row_groups_with_few_rows_get_no_verdict(tmp_path: Path) -> None:
     """Fourteen corner-to-corner rows in seven groups: too few rows to judge.
 
-    The boxes score 0.00, but the incubating spatial-order method
-    (specs/incubating/spatial-order.md) forbids judging them, and its row
-    check needs 200 rows.
+    The boxes score 0.00, but spatial-order.md forbids judging them; the row check needs 200 rows.
     """
     path = tmp_path / "seven_groups.parquet"
     assets.write_geoparquet(path, points=assets.interleaved_points(14))
@@ -368,9 +346,10 @@ def test_an_undefined_footer_efficiency_takes_the_row_check(
 
 
 def test_seven_middling_row_groups_withhold_the_pass(tmp_path: Path) -> None:
-    """specs/incubating/spatial-order.md: below eight groups the boxes give no verdict, and
-    fourteen rows are too few for the row check. The finding says so rather
-    than staying silent."""
+    """Under eight groups and with fourteen rows there is no verdict, and the finding says so.
+
+    specs/incubating/spatial-order.md: the boxes give no verdict and the row check needs more rows.
+    """
     path = tmp_path / "seven_sorted_groups.parquet"
     assets.write_geoparquet(path, points=assets.ordered_points(14))
     assert pq.ParquetFile(path).metadata.num_row_groups == 7
@@ -416,8 +395,7 @@ def _raster(path: Path, asset: dict | None = None) -> list:
 def test_compliant_geoparquet_is_clean(tmp_path: Path) -> None:
     """Six rows in three row groups: too few rows for the row check.
 
-    The file is not judged and the only finding says so. An INFO, never silence, because a publisher reading a clean run
-    must be able to tell "ordered" from "not measured" (rashid#174 review).
+    The only finding is an INFO, so a clean run tells "ordered" from "not measured".
     """
     path = tmp_path / "ok.parquet"
     assets.write_geoparquet(path)
@@ -475,10 +453,7 @@ def test_hilbert_sorted_rows_pass_where_the_criteria_apply(
 ) -> None:
     """The first counts the row-group check judges (formats.md:38).
 
-    A grid is a poor model of a curve sort at small counts: the same
-    Hilbert-sorted rows score 0.89 at five row groups and 0.96 at eight, and
-    real files fell to 0.60 at five. The floor sits at eight so a well-sorted
-    file is not faulted for its row-group count (rashid#174 review, point 3).
+    Hilbert rows score 0.89 at five groups, 0.96 at eight; the floor of eight spares sorted files.
     """
     rows = 6240  # divisible by 8, 10, and 13
     path = tmp_path / f"hilbert_{groups}_{seed}.parquet"
@@ -505,10 +480,7 @@ def test_unsorted_rows_still_fail_where_the_criteria_apply(tmp_path: Path, group
 def test_single_row_group_unordered_rows_flag_dat_006(tmp_path: Path) -> None:
     """The plain stac-geoparquet writer emits one row group at any row count.
 
-    ``parse_stac_items_to_arrow`` returns one contiguous record batch unless a
-    schema is passed, and ``to_parquet`` writes one row group per batch. With
-    only one box to compare, the row-group criteria have nothing to measure
-    and the MUST passes vacuously on entirely unsorted data.
+    With one box there is nothing to compare, so the MUST passes vacuously on unsorted data.
     """
     path = tmp_path / "one_group.parquet"
     points = assets.scattered_points(5000)
@@ -529,9 +501,7 @@ def test_single_row_group_curve_sorted_rows_are_clean(tmp_path: Path) -> None:
 def test_small_single_row_group_collection_is_not_judged(tmp_path: Path) -> None:
     """Too few rows for chunking to mean anything: no verdict, and it says so.
 
-    Half the layers in a small catalog can sit under the 200-row floor, and a
-    silent skip there reads as a pass (rashid#174 review). The INFO names both
-    floors so the publisher knows which check would need what.
+    A silent skip reads as a pass, so the INFO names both floors.
     """
     path = tmp_path / "small.parquet"
     points = assets.local_points(20)
@@ -546,11 +516,7 @@ def test_small_single_row_group_collection_is_not_judged(tmp_path: Path) -> None
 def test_null_geometry_rows_do_not_cost_a_sorted_file_its_check(tmp_path: Path) -> None:
     """A geometry-less row has no position, so it cannot be out of spatial order.
 
-    GeoParquet permits a null geometry and writers give those rows a null
-    covering box, sorted to the end of the file. Reading the covering column
-    row by row must skip them rather than treat the whole column as unreadable,
-    which left every file containing one with its ordering unevaluated and the
-    misleading claim that it had no covering column at all.
+    Null covering boxes are skipped row by row, not taken to mean the column is unreadable.
     """
     points = assets.hilbert_sorted(assets.scattered_points(5000))
     path = tmp_path / "sorted_with_nulls.parquet"
@@ -581,9 +547,7 @@ def test_null_geometry_rows_do_not_mask_unordered_rows(tmp_path: Path) -> None:
 def test_one_surviving_box_is_unevaluated_not_a_crash(tmp_path: Path) -> None:
     """A single box leaves no consecutive pair, so the criteria cannot divide.
 
-    The applicability guard counts rows, but the verdict comes from the boxes
-    that survive the NULL skip. One box in a 300-row file used to reach
-    the skip-rate metric and raise ZeroDivisionError.
+    The rows pass the guard, but one box survives the NULL skip and must not divide by zero.
     """
     points = assets.hilbert_sorted(assets.scattered_points(300))
     path = tmp_path / "one_box.parquet"
@@ -626,9 +590,7 @@ def test_a_handful_of_boxes_is_unevaluated_not_an_error(tmp_path: Path) -> None:
 def test_all_null_geometry_is_never_faulted_as_disorder(tmp_path: Path) -> None:
     """No row carries a box, so there is nothing to measure and nothing to fault.
 
-    A covering column holding no usable value at all is PTL-DAT-007's business;
-    what must not happen is ordering being reported as violated on a file whose
-    order was never measured.
+    An empty covering column is PTL-DAT-007's; ordering must not be reported as violated.
     """
     points = assets.hilbert_sorted(assets.scattered_points(5000))
     path = tmp_path / "all_null.parquet"
@@ -647,8 +609,7 @@ def test_all_null_geometry_is_never_faulted_as_disorder(tmp_path: Path) -> None:
 def test_single_row_group_without_readable_row_boxes_reports_unevaluated() -> None:
     """Honest silence, not a false pass, when the row boxes cannot be read.
 
-    Neither a covering nor a WKB geometry gives a box, so ordering stays
-    unmeasured and the check says so rather than reporting success.
+    Neither a covering nor a WKB geometry gives a box, so the check reports ordering unmeasured.
     """
     defects = geoparquet._row_ordering_defects("data", object(), {}, (5000, 1))
     assert [d.rule_id for d in defects] == [DAT_ORDERING]
@@ -735,10 +696,7 @@ def test_missing_rowgroup_stats_send_the_file_to_the_row_check(tmp_path: Path) -
 
 
 # --- native GeospatialStatistics (GeoParquet 2.x / Parquet GEOMETRY) ---------
-#
-# No dependency in the [data] extra can WRITE native GeospatialStatistics yet
-# (pyarrow reads them from 21.0), so these drive the reader over duck-typed
-# row-group metadata shaped exactly like pyarrow's.
+# The [data] extra cannot write them yet, so these fake row-group metadata shaped like pyarrow's.
 
 
 class _FakeGeoStats:
@@ -825,11 +783,7 @@ def test_oversized_rowgroup_flags_dat_008(tmp_path: Path) -> None:
 def test_sorted_file_split_for_the_ceiling_stays_clean(tmp_path: Path) -> None:
     """The shape PTL-DAT-008 forces on a file just over the ceiling.
 
-    150,001 rows in groups of 50,000 is four row groups, and four boxes off a
-    curve sort average about 46% of the extent. The flat 25% limit read that as
-    unordered, so satisfying one storage rule produced a finding under another.
-    Four row groups is under the floor, so the layout is reported at INFO and
-    the rows decide; a curve sort passes them.
+    150,001 rows in groups of 50,000 make four row groups, under the floor, so the rows decide.
     """
     path = tmp_path / "ceiling.parquet"
     points = assets.hilbert_sorted(assets.scattered_points(150_001))
@@ -850,10 +804,7 @@ def test_plain_parquet_is_skipped(tmp_path: Path) -> None:
 
 
 # --- native-geo Parquet: GEOMETRY logical type, no geo key (PORTO-FMT-004) ---
-#
-# The file DuckDB's Iceberg writer produces (portolan-sdi/rashid#200). The spec
-# accepts it as its third form, so the storage rules run on it; the missing
-# geo key is not a defect, and the native crs gets its own rules.
+# The spec's third form, DuckDB's Iceberg output: storage rules run, and the crs has its own rules.
 
 
 def test_native_geo_columns_are_detected(tmp_path: Path) -> None:
@@ -867,9 +818,8 @@ def test_native_geo_columns_are_detected(tmp_path: Path) -> None:
 
 
 def test_native_geo_unordered_rows_flag_dat_006(tmp_path: Path) -> None:
-    # The issue's shuffled-Iceberg-file case: with no geo key the file was
-    # skipped and no ordering rule ran. The native GeospatialStatistics supply
-    # the row-group boxes, so the footer check judges it now.
+    # The shuffled Iceberg file: with no geo key, native GeospatialStatistics supply the
+    # row-group boxes, so the footer check judges it.
     path = tmp_path / "native.parquet"
     assets.write_native_geoparquet(path, points=assets.interleaved_points())
     defects = _gpq(path)
@@ -897,9 +847,7 @@ def test_native_geometry_without_a_covering_is_judged_from_its_geometry(
 ) -> None:
     """No geo key and no covering: the row check boxes each row from its WKB.
 
-    Four row groups send the file to the row check of spatial-order.md, and the
-    geometry gives every row a box, so the file gets a verdict
-    (rashid#200, spec #226).
+    Four row groups send the file to spatial-order.md's row check, and the geometry boxes each row.
     """
     points = assets.scattered_points(400)
     if sort:
@@ -992,12 +940,7 @@ def test_native_vector_collection_without_table_columns_flags_dat_017(tmp_path: 
 
 
 # --- the native crs (PTL-DAT-023) --------------------------------------------
-#
-# PORTO-FMT-081 is a SHOULD, so every finding is a warning.
-#
-# pyarrow 25 reads a crs off the GEOMETRY logical type but cannot write one,
-# so these drive the check over duck-typed schema metadata shaped exactly like
-# pyarrow's (`logical_type.to_json()`).
+# PORTO-FMT-081 is a SHOULD, so findings warn; pyarrow 25 cannot write a crs, so fakes stand in.
 
 
 class _FakeLogicalType:
@@ -1090,9 +1033,8 @@ def test_broken_inline_projjson_warns() -> None:
 
 
 def test_native_detection_shrugs_off_unhelpful_schemas() -> None:
-    # pyarrow < 21 (no logical_type), a logical type whose JSON does not
-    # parse, a crs that is not a string, and a fake with no schema at all:
-    # each falls back rather than crashes.
+    # pyarrow < 21 (no logical_type), unparseable JSON, a non-string crs, and no schema at all
+    # each fall back rather than crash.
     no_schema = _FakeParquet([])
     assert geoparquet._native_geo_columns(no_schema) == []
     assert geoparquet._native_crs(no_schema, "geometry") is None
@@ -1472,9 +1414,7 @@ def test_single_partition_file_has_nothing_to_compare(tmp_path: Path) -> None:
 
 
 # --- partition bytes (PTL-DAT-006/007/008/012 over the glob) -----------------
-#
-# A partitioned collection carries no data asset, so the per-asset loop reaches
-# none of its bytes. These drive the pass that walks the glob instead.
+# A partitioned collection has no data asset, so these drive the pass that walks the glob.
 
 
 class _NoAssets:
@@ -1650,7 +1590,7 @@ def test_a_file_that_is_also_an_asset_reports_once(tmp_path: Path) -> None:
 
 
 def test_assetless_partitioned_collection_reports_through_check_node(tmp_path: Path) -> None:
-    """Issue #130: the shape formats.md prescribes reached none of these checks."""
+    """An asset-less partitioned collection, the shape formats.md prescribes, reaches each check."""
     parts = tmp_path / "parts"
     parts.mkdir()
     assets.write_geoparquet(parts / "a.parquet")
@@ -1844,9 +1784,7 @@ def test_plain_parquet_is_not_vector(tmp_path: Path) -> None:
 
 
 # --- column descriptions (PTL-DAT-020) --------------------------------------
-#
-# PORTO-FMT-077: every table:columns entry SHOULD carry a description.
-# PORTO-FMT-078: a mirror with no source descriptions notes this in the README.
+# PORTO-FMT-077: describe every table:columns entry; PORTO-FMT-078: a mirror without them says so in README.
 
 
 def _described(node: Node, **asset_fields: object) -> list:

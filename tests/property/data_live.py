@@ -1,17 +1,6 @@
 """Valid data-bearing catalogs, and one breaker per data and live check ID.
 
-Imported only after the caller skips on a missing geospatial stack: it writes
-real GeoParquet, COG, and Zarr assets through ``tests.integration._data_assets``
-and the Zarr store fixtures.
-
-A base catalog holds one to three collections, each of one kind: ``vector``
-(GeoParquet on the collection and on each item), ``raster`` (a COG on each
-item), or ``zarr`` (a conforming store). Collection IDs start with the kind.
-A breaker that needs a kind the base lacks adds a collection of it first, so a
-breaker works on any valid catalog root, including one another strategy wrote.
-
-Live breakers inject :class:`TreeProber`, which answers probes from the tree
-on disk as a well-configured host would, so no request leaves the process.
+Collection IDs start with their kind (``vector``, ``raster``, ``zarr``); breakers add missing kinds.
 """
 
 from __future__ import annotations

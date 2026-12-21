@@ -1,16 +1,6 @@
 """The spec's own profile examples pass the structural, extension, and schema passes.
 
-``tests/fixtures/profile-examples/`` holds the hand-written STAC objects that
-portolan-spec checks with its profile schema. They are single files, so this
-test lays them out as one tree by their links: the catalog at the root, each
-collection in a directory named by its id, and each item under its
-collection. Each object's own ``root`` link proves the layout.
-
-The examples are not complete catalogs. They have no README, data files, or
-thumbnails, so the metadata rules and the data pass do not apply. The passes
-that judge each object against STAC and the profile schema do. An unreleased
-profile URI on spec main uses the test-only draft fixture, as the reference
-catalog test does.
+The single-file examples are laid out as one tree by their links, without metadata or data passes.
 """
 
 from __future__ import annotations

@@ -1,9 +1,6 @@
-"""Generators for real GeoParquet/COG asset bytes used by the data-pass tests.
+"""Generators for real GeoParquet and COG asset bytes used by the data-pass tests.
 
-Not a test module (no ``test_`` prefix, so pytest does not collect it); imported
-only after callers ``importorskip`` the geospatial stack. Produces spec-compliant
-assets plus deliberately non-compliant variants for each ``PTL-DAT`` storage rule,
-with checksums computed from the bytes so nothing is committed and nothing drifts.
+Not collected by pytest; import it only after ``importorskip`` of the geospatial stack.
 """
 
 from __future__ import annotations
@@ -41,17 +38,7 @@ def ordered_points(n: int = 6) -> list[tuple[float, float]]:
 def interleaved_points(n: int = 16) -> list[tuple[float, float]]:
     """Each consecutive pair spans the whole extent, so no row group can be skipped.
 
-    Sixteen points at the default ``row_group_size`` of 2 give eight row
-    groups, which is where PORTO-FMT-006's row-group check starts judging
-    (formats.md:41). A shorter file is reported and not judged, so a test that
-    wants an ordering finding needs at least this many rows.
-
-    Every pair is corner-to-corner, so every row-group box IS the file extent —
-    which is what an unsorted file looks like, and leaves a reader nothing to
-    prune. An earlier version inset each pair by a growing margin, which made the
-    boxes concentric rather than co-extensive: nested boxes still let a reader
-    skip the inner ones, so that shape prunes at about half the achievable rate
-    and no longer reads as unordered under formats.md:38.
+    Sixteen points at ``row_group_size`` 2 give eight row groups, PORTO-FMT-006's judging floor.
     """
     minx, miny, maxx, maxy = BBOX
     return [(minx, miny) if i % 2 == 0 else (maxx, maxy) for i in range(n)]
@@ -60,9 +47,7 @@ def interleaved_points(n: int = 16) -> list[tuple[float, float]]:
 def scattered_points(n: int, seed: int = 0) -> list[tuple[float, float]]:
     """Globally scattered points in insertion order, never spatially sorted.
 
-    Deterministic per ``n`` and ``seed``, so a file built from them does not
-    drift between runs. This is the shape a plain stac-geoparquet writer
-    emits: whatever order the items arrived in.
+    Deterministic per ``n`` and ``seed``: the order a plain stac-geoparquet writer emits.
     """
     rng = np.random.default_rng(seed)
     xs = rng.uniform(-180.0, 180.0, n).tolist()
@@ -85,12 +70,7 @@ _HILBERT_SIDE = 1 << _HILBERT_ORDER
 def hilbert_sorted(points: list[tuple[float, float]]) -> list[tuple[float, float]]:
     """The same points in Hilbert order, a space-filling-curve sort.
 
-    Hilbert is what producers reach for, and the curve matters at the row-group
-    counts formats.md's locality threshold is set against. Z-order leaves boxes
-    about 35% of the extent at five row groups where Hilbert reaches 27%, so a
-    Morton fixture would misrepresent well-sorted data as failing.
-
-    Standard xy2d, no dependency beyond the coordinate scaling.
+    Not Z-order: Morton boxes cover ~35% of the extent at five row groups (Hilbert 27%) and fail.
     """
 
     def key(point: tuple[float, float]) -> int:
@@ -125,15 +105,9 @@ def write_geoparquet(  # noqa: PLR0913 - keyword-only fixture settings vary inde
     bboxes: list[tuple[float, float, float, float]] | None = None,
     null_rows: set[int] | None = None,
 ) -> None:
-    """A GeoParquet file of WKB points, one per entry in ``points``.
+    """A GeoParquet file of WKB points; ``bboxes`` overrides each point's own covering box.
 
-    ``bboxes`` overrides the covering column, which otherwise holds each
-    point's own degenerate box. Passing the two separately lets a test drift
-    the geometry without drifting the covering, and the reverse.
-
-    ``null_rows`` gives those row indices a null geometry and a null covering
-    box, the shape a writer produces for geometry-less features (GeoParquet
-    permits them, and gpio sorts them to the end of the file).
+    ``null_rows`` get a null geometry and covering box, as writers emit geometry-less features.
     """
     pts = points if points is not None else ordered_points()
     xs = [p[0] for p in pts]
@@ -185,13 +159,9 @@ def write_geoparquet(  # noqa: PLR0913 - keyword-only fixture settings vary inde
 
 
 class _WkbGeometryType(pa.ExtensionType):
-    """A minimal ``geoarrow.wkb`` extension type.
+    """A minimal ``geoarrow.wkb`` extension type, written as native ``GEOMETRY`` with statistics.
 
-    pyarrow's Parquet writer maps a ``geoarrow.wkb`` column to the native
-    ``GEOMETRY`` logical type and writes per-row-group GeospatialStatistics —
-    the same file shape DuckDB's Iceberg writer produces. pyarrow 25 drops the
-    extension's crs on write, so files written here carry an absent crs
-    (OGC:CRS84 by definition); CRS variants are driven over fakes instead.
+    pyarrow 25 drops the extension crs on write, so these files have none; fakes drive CRS cases.
     """
 
     def __init__(self) -> None:
@@ -225,9 +195,7 @@ def write_native_geoparquet(
 ) -> None:
     """A Parquet file whose geometry is the native ``GEOMETRY`` logical type.
 
-    No ``geo`` key — the file DuckDB writes with ``GEOPARQUET_VERSION 'NONE'``
-    and the file Iceberg engines publish. The writer computes native
-    GeospatialStatistics per row group on its own.
+    No ``geo`` key: the file DuckDB writes with ``GEOPARQUET_VERSION 'NONE'`` and Iceberg publishes.
     """
     pts = points if points is not None else ordered_points()
     wkb = [struct.pack("<BIdd", 1, 1, x, y) for x, y in pts]
@@ -249,18 +217,9 @@ def write_item_mirror(  # noqa: PLR0913 - keyword-only fixture settings vary ind
     datetimes: list[str] | None = None,
     bboxes: list[tuple[float, float, float, float]] | None = None,
 ) -> None:
-    """A stac-geoparquet item mirror: one row per item, keyed by item id.
+    """A stac-geoparquet item mirror, one row per item, conformant by default (PORTO-FMT-043).
 
-    Conformant by default, because the GeoParquet storage rules bind a mirror
-    as they bind vector data (PORTO-FMT-043): rows on the bbox diagonal, a
-    covering column, row groups under the ceiling. ``ordered=False`` and
-    ``covering=False`` produce the shapes PTL-DAT-006 and PTL-DAT-007 reject.
-    ``ids=None`` omits the ``id`` column, which is the shape PTL-DAT-016
-    rejects outright.
-
-    ``points``, ``datetimes``, and ``bboxes`` set the per-row fields
-    PTL-DAT-016 compares against the items, so a test can drift one of them
-    and leave the rest agreeing.
+    ``ordered``/``covering`` False break PTL-DAT-006 and PTL-DAT-007; ``ids=None``, row fields hit PTL-DAT-016.
     """
     count = len(ids) if ids else 1
     source = ordered_points(max(count, 2)) if ordered else interleaved_points()
@@ -299,15 +258,9 @@ def write_cog(  # noqa: PLR0913 - keyword-only fixture settings vary independent
     mask: bool = False,
     colormap: dict[int, tuple[int, int, int, int]] | None = None,
 ) -> None:
-    """A valid COG (COG driver) with, by default, embedded per-band statistics.
+    """A valid COG; by default it has internal overviews and statistics on band 1 only.
 
-    ``overviews=False`` sets the COG driver's ``OVERVIEWS=NONE``: the file stays
-    a structurally valid COG (cog_validate passes it with only a warning) but
-    carries no internal overviews. ``blocksize`` overrides the internal tile
-    size (default: 512, clamped to the image). ``count`` repeats the band, and
-    ``alpha`` marks the last band as alpha, and ``mask`` adds an internal mask. Only band 1
-    gets statistics. ``colormap`` embeds a color table (TIFF ``ColorMap`` tag)
-    on band 1, as a classified raster has.
+    ``overviews=False`` sets ``OVERVIEWS=NONE``, which cog_validate still passes with a warning.
     """
     band = (np.arange(size * size, dtype="uint8") % 251).reshape(1, size, size)
     arr = np.repeat(band, count, axis=0).astype(dtype)
@@ -352,8 +305,7 @@ def write_cog(  # noqa: PLR0913 - keyword-only fixture settings vary independent
 def write_tiled_tiff(path: Path, *, size: int = 1024, blockx: int = 512, blocky: int = 256) -> None:
     """A tiled GeoTIFF with (by default, non-square) internal tiles.
 
-    Uses the plain GTiff driver: the COG driver only writes square tiles, and
-    the tile-size check inspects tiling regardless of COG validity.
+    Plain GTiff driver, since the COG driver writes only square tiles.
     """
     arr = (np.arange(size * size, dtype="uint8") % 251).reshape(1, size, size)
     with rasterio.open(

@@ -1,13 +1,6 @@
 """Exact operation counts, and a memory ceiling, over the seeded scenarios.
 
-A performance change that claims to do less work changes a number here. The
-change updates the number in the same pull request, so the claim is checked
-by CI rather than by a hand-run timer. A change that makes rashid do more work
-without saying so fails here.
-
-Each run is measured after one warm-up run over the same tree. The first run
-in a process also parses the bundled schemas into ``lru_cache`` registries,
-and that one-time cost would make the counts depend on test order.
+Each run follows a warm-up run, so one-time schema parsing cannot make counts depend on test order.
 """
 
 from __future__ import annotations
@@ -69,9 +62,8 @@ def test_data_small_counts(cache_dir: Path) -> None:
     counts = _steady_counts("data", "small", cache_dir)
     # 2 GeoParquet items + 2 COG items + the collection's thumbnail.
     assert counts["data.assets"] == 5
-    # The checks on one asset share one open (#224). Before, each GeoParquet
-    # asset opened its footer 3 times (the GeoParquet, vector-column, and
-    # consistency checks), and each COG opened 4 times plus one cog_validate.
+    # The checks on one asset share one open: one footer read per GeoParquet, and per COG one
+    # open plus one cog_validate.
     assert counts["parquet.opens"] == 2
     assert counts["raster.opens"] == 2
     assert counts["raster.cog_validates"] == 2
@@ -97,10 +89,7 @@ def _remote_data_run(
 ) -> tuple[list[Seen], int, list[Finding]]:
     """One run of ``remote-data/small``, on a fresh server.
 
-    GDAL keeps a process-wide cache of what it read from each URL, so a second
-    run against the same server would see fewer requests than the first. Each
-    call serves the tree on a new port, which gives the run new URLs.
-    ``prepare`` sets up the server before the run.
+    GDAL caches reads per URL, so each call serves on a new port; ``prepare`` gets the server.
     """
     with scenarios.target("remote-data", "small", cache_dir=cache_dir) as target:
         if prepare is not None:
@@ -116,11 +105,7 @@ def _remote_data_run(
 def test_remote_data_requests_per_asset(cache_dir: Path) -> None:
     """Each remote asset costs a fixed number of requests, whatever GDAL defaults to.
 
-    Without ``EMPTY_DIR``, every raster open also lists the asset's directory
-    and sends a HEAD for each of 7 sidecar names. Those requests leave from
-    rasterio calls that hold the GIL, so on a published host they stall every
-    thread in the pool too (#219). Before this test existed, on GDAL 3.12, a
-    COG cost 44 requests here and a GeoParquet 7: 103 for the scenario, now 15.
+    Without ``EMPTY_DIR`` each raster open lists its directory and HEADs 7 sidecars under the GIL.
     """
     pytest.importorskip("pyarrow")
     rasterio = pytest.importorskip("rasterio")
@@ -147,10 +132,7 @@ def test_remote_data_requests_per_asset(cache_dir: Path) -> None:
 def test_remote_data_reads_in_parallel(cache_dir: Path) -> None:
     """The data pass holds several asset requests open at once.
 
-    The server counts asset requests only, not the crawl's, which fetches its
-    documents on many threads. Each object reads its own assets one at a
-    time, so a serial loop over objects holds at most one. This fails on a
-    return to it, with no wall-clock threshold to flake on a slow runner.
+    Only asset requests count; a serial loop over objects holds at most one. No timing to flake.
     """
     pytest.importorskip("pyarrow")
     pytest.importorskip("rasterio")
@@ -173,8 +155,7 @@ def _data_findings(findings: list[Finding]) -> list[tuple[object, ...]]:
 def test_remote_data_raster_open_retries_a_throttled_request(cache_dir: Path) -> None:
     """GDAL retries a 503, so a throttling host does not make a valid COG broken.
 
-    GDAL sends no retry by default. The first two of GDAL's requests for
-    one COG answer 503 here, and the findings must still match a local run.
+    GDAL does not retry by default; here its first two requests per COG answer 503.
     """
     pytest.importorskip("pyarrow")
     pytest.importorskip("rasterio")
@@ -219,21 +200,14 @@ def test_remote_small_counts(cache_dir: Path) -> None:
 def test_metadata_large_traced_memory_ceiling(cache_dir: Path) -> None:
     """The metadata pass over 2021 objects stays under a fixed traced peak.
 
-    tracemalloc sees Python allocations only. jsonschema-rs, Arrow, and GDAL
-    allocate outside it, so this ceiling covers the metadata pass, which
-    holds every parsed object in ``CatalogGraph.nodes``. Measured in
-    December 2026 after a warm-up run: 16.2 MiB for large, 0.8 MiB for small,
-    and 8.2 KiB more for each extra object. Each limit leaves about 40%
-    headroom. The limit per object guards the slope, which a fixed ceiling
-    hides on a small input.
+    tracemalloc sees Python only; limits leave ~40% headroom; the per-object limit guards the slope.
     """
     peaks: dict[str, int] = {}
     for size in scenarios.SIZES:
         root = scenarios.cached("metadata", size, cache_dir=cache_dir)
         rashid_core.validate(root, options=rashid_core.ValidationOptions(data=False))
-        # pathlib interns path parts. Holding them keeps the run from growing
-        # Python's intern table in the traced window, a 3.7 MiB block that
-        # depends on how many strings earlier tests interned, not on rashid.
+        # Holding pathlib's interned parts keeps the intern table, sized by earlier tests, from
+        # growing in the traced window (a 3.7 MiB block unrelated to rashid).
         _parts = [path.parts for path in root.rglob("*")]
         tracemalloc.start()
         try:

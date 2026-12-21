@@ -1,4 +1,4 @@
-"""Public CLI regressions for the GeoParquet and file owner track (#266)."""
+"""Public CLI regressions for the GeoParquet and file-owner checks."""
 
 from __future__ import annotations
 
@@ -34,11 +34,9 @@ class _WKB(pa.ExtensionType):
 def test_native_geometry_is_accepted_and_still_checks_groups(
     tmp_path: Path, spherical: bool
 ) -> None:
-    """#200: native geometry is spatial even when the GeoParquet key is absent.
+    """Native geometry is spatial even when the GeoParquet key is absent.
 
-    PORTO-FMT-004 makes the native-geo file without a ``geo`` key the spec's
-    third accepted form, so the missing key is no longer faulted (the native
-    ``crs`` recommendation takes its place); the storage rules still run on the file.
+    PORTO-FMT-004 accepts the native-geo file with no ``geo`` key; the storage rules still run.
     """
     directory = _catalog(tmp_path)
     path = directory / "native.parquet"

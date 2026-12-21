@@ -1,4 +1,4 @@
-"""Public CLI regressions for the GeoParquet and file owner track (#266)."""
+"""Public CLI regressions for the GeoParquet and file-owner checks."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ pytestmark = pytest.mark.integration
 
 @pytest.mark.parametrize("null_group", [0, 2, 5])
 def test_null_only_group_retains_statistics_and_ordering(tmp_path: Path, null_group: int) -> None:
-    """#197: null-only groups have no spatial position and are prunable."""
+    """Null-only groups have no spatial position and are prunable."""
     directory = _catalog(tmp_path)
     path = directory / "nulls.parquet"
     points = assets.interleaved_points()

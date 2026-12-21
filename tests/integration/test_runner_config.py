@@ -102,8 +102,7 @@ def test_cli_rejects_a_file_that_is_not_the_root_catalog(catalog: CatalogBuilder
 def _noisy(catalog: CatalogBuilder, count: int) -> Path:
     """A catalog whose every collection trips one warning: ``count`` findings.
 
-    From twenty collections up, the root catalog also trips ``PTL-CAT-001``,
-    the subcatalog fan-out warning, for one finding more.
+    From twenty collections up, the root also trips ``PTL-CAT-001``, for one finding more.
     """
     for index in range(count):
         collection = catalog.collection(f"roads_{index}", title=f"Road centerlines {index}")

@@ -83,7 +83,7 @@ def test_structural_containment_ignores_query_and_fragment(
         ),
     )
     report = _check(root, "--no-data")
-    # Absolute URLs were previously unjudgeable when a self link had a suffix.
+    # A self link with a suffix must not make absolute URLs unjudgeable.
     # A wrong root target forces the policy to prove it actually resolved them.
     assert not [f for f in report["findings"] if f["rule_id"] == "PTL-LNK-006"]
     mutate_json(
