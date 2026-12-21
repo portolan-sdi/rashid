@@ -18,19 +18,14 @@ from rashid_core.catalog import ROOT_CATALOG
 
 log = logging.getLogger(__name__)
 
-#: Documents fetched before the crawl stops enqueuing. Past this a catalog is
-#: large enough that a full remote check wants a local sync anyway, and the
-#: runner says the tree was cut short rather than pretending it was whole.
+#: Documents fetched before the crawl stops; past this, the runner reports the tree as cut short.
 DEFAULT_MAX_DOCUMENTS = 10_000
 
-#: Concurrent fetches per level of the tree. obstore releases the GIL during a
-#: request and reuses one connection pool per host, so the threads overlap the
-#: network waits rather than queue on them.
+#: Concurrent fetches per tree level; obstore releases the GIL and pools connections per host.
 _WORKERS = 32
 
-#: Largest document body the fetcher reads. A STAC document is kilobytes; a
-#: link that lands on something far larger is not a document, and reading it
-#: whole would let one href fill the disk the temporary tree sits on.
+#: Largest document body the fetcher reads. A STAC document is kilobytes, and a larger body
+#: read whole could fill the disk that holds the temporary tree.
 MAX_BODY_BYTES = 32 * 1024 * 1024
 
 # Files fetched beside every catalog and collection, whether linked or not.

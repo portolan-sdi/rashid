@@ -63,10 +63,8 @@ _WORKERS = 32
 # Assets one finding names before it counts the rest.
 _SHOWN = 10
 
-#: Zarr store metadata documents probed per run. A catalog may declare a store
-#: per item, and each probe is a request to somebody's host, so the incubating
-#: check is bounded the way the crawl is. The stores past the cap are reported
-#: as unchecked rather than passed over.
+#: Zarr store metadata documents probed per run, since each is a request to somebody's host.
+#: Stores past the cap are reported as unchecked.
 _MAX_ZARR_PROBES = 64
 
 # An arbitrary origin: a read-permitting CORS policy answers any origin, and a

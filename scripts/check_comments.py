@@ -20,7 +20,10 @@ HISTORY = re.compile(
     rf"|(?i:\b(agent|lane|track))\s+([A-Z]\d*|\d+)\b|\b20\d\d-\d\d-\d\d\b|(?i:\b({MONTHS})\s+20\d\d\b)"
 )
 ISO_DATE = re.compile(r"\b20\d\d-\d\d-\d\d\b")
-PRAGMA = re.compile(r"#!|#:|#\s*(noqa|type:|pragma|fmt:|pyright:|mypy:|nosec)")
+PRAGMA = re.compile(r"#!|#\s*(noqa|type:|pragma|fmt:|pyright:|mypy:|nosec)")
+# A quoted value, blanked so a "#" inside it is not a comment. A word apostrophe opens no quote.
+QUOTED = re.compile(r"\"(?:\\.|[^\"\\])*\"|(?<!\w)'[^']*'")
+TRAILING = re.compile(r"(?:^|\s)(#.*)$")
 COVERED = re.compile(
     r"(^|/)(pyproject\.toml|\.pre-commit-config\.yaml|\.github/workflows/[^/]+\.yml|[^/]+\.py)$"
 )
@@ -50,6 +53,20 @@ def _comments(lines: list[tuple[int, str, bool]]) -> list[tuple[int, str]]:
             run, last = (run + 1 if row == last + 1 else 1), row
             if run == CAP + 1:
                 found.append((row, f"COM-LEN comment block over {CAP} lines"))
+    return found
+
+
+def _config_comments(rows: list[str]) -> list[tuple[int, str, bool]]:
+    """``(row, text, alone)`` for each comment of a TOML or YAML file, outside quoted values."""
+    found: list[tuple[int, str, bool]] = []
+    multiline = False
+    for n, row in enumerate(rows, 1):
+        if row.count('"""') % 2 or row.count("'''") % 2:
+            multiline = not multiline
+            continue
+        hit = None if multiline else TRAILING.search(QUOTED.sub(lambda m: "x" * len(m[0]), row))
+        if hit:
+            found.append((n, row[hit.start(1) :].strip(), not row[: hit.start(1)].strip()))
     return found
 
 
@@ -89,9 +106,7 @@ def check(path: Path, root: Path) -> list[str]:
     if rel in SYNCED_COPIES or any(SYNCED in row for row in rows[:5]):
         return []
     if path.suffix != ".py":
-        found = _comments(
-            [(n, s.strip(), True) for n, s in enumerate(rows, 1) if s.lstrip()[:1] == "#"]
-        )
+        found = _comments(_config_comments(rows))
     else:
         with path.open("rb") as handle:
             toks = [t for t in tokenize.tokenize(handle.readline) if t.type == tokenize.COMMENT]

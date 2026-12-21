@@ -42,9 +42,8 @@ _STATUS = re.compile(r"status code: (\d{3})\b")
 _NO_LENGTH = "MissingContentLength"
 _REDIRECT = "error following redirect"
 
-#: Client options for every store. Tests add ``allow_invalid_certificates``
-#: here to reach a local server with a self-signed certificate; the urllib
-#: transport reads the same key.
+#: Client options for every store; the urllib transport reads the same keys.
+#: Tests add ``allow_invalid_certificates`` here to reach a self-signed local server.
 CLIENT_OPTIONS: dict[str, Any] = {"read_timeout": _IDLE, "timeout": timedelta(hours=24)}
 
 # Retry a 5xx or dropped connection up to 3 times within 30 s of the first attempt, since a

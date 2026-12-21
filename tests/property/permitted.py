@@ -260,9 +260,8 @@ def table_columns_per_asset(data: dict[str, Any]) -> None:
     ]
 
 
-#: Each permitted form keyed by the requirement that permits it. The forms in
-#: :data:`METADATA_ONLY` name a bucket the data pass would list, so a tree
-#: carrying one is validated without the data pass.
+#: Each permitted form keyed by the requirement that permits it. Forms in :data:`METADATA_ONLY`
+#: name a bucket the data pass would list, so their trees skip the data pass.
 FORMS: dict[str, Transform] = {
     "PORTO-CORE-021": _each_collection(partition_fields),
     "PORTO-CORE-031": _each_collection(geojson_alternate),
@@ -278,10 +277,8 @@ FORMS: dict[str, Transform] = {
     "PORTO-ZARR-024": zarr_big_shards,
 }
 METADATA_ONLY = frozenset({"PORTO-CORE-021"})
-#: Forms that describe the data as GeoParquet, and forms that replace it with
-#: a Zarr store. A composition draws from one family: PMTiles must reference
-#: GeoParquet (PORTO-FMT-062), an alternate must have an equivalent primary
-#: (PORTO-CORE-031), and Parquet is the primary of a converted CSV (PORTO-FMT-035).
+#: GeoParquet forms and Zarr forms; a composition draws from one family, because PMTiles needs
+#: GeoParquet (PORTO-FMT-062), an alternate a primary (PORTO-CORE-031), a CSV its Parquet (PORTO-FMT-035).
 GEOPARQUET_FORMS = frozenset(
     {"PORTO-CORE-021", "PORTO-CORE-031", "PORTO-FMT-013", "PORTO-FMT-035", "PORTO-FMT-048"}
 )

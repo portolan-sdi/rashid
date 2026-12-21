@@ -136,6 +136,36 @@ def test_config_files_count_only_comment_lines(tmp_path: Path) -> None:
     assert _codes(tmp_path, ".github/workflows/ci.yml", yml) == ["COM-HIST"]
 
 
+def test_attribute_doc_comments_count_toward_the_cap(tmp_path: Path) -> None:
+    assert _codes(tmp_path, "a.py", "#: one\n#: two\nX = 1\n") == []
+    assert _codes(tmp_path, "a.py", "#: one\n#: two\n#: three\nX = 1\n") == ["COM-LEN"]
+
+
+@pytest.mark.parametrize(
+    ("name", "text"),
+    [
+        ("pyproject.toml", 'version = "1.0"  # pinned for #123\n'),
+        (".pre-commit-config.yaml", "    rev: v1  # see #12\n"),
+        (".pre-commit-config.yaml", "    name: don't # see #12\n"),
+    ],
+)
+def test_trailing_config_comments_are_checked_for_history(
+    tmp_path: Path, name: str, text: str
+) -> None:
+    assert _codes(tmp_path, name, text) == ["COM-HIST"]
+
+
+def test_hashes_in_quoted_config_values_are_not_comments(tmp_path: Path) -> None:
+    toml = 'a = "x #12"\nb = \'y #13\'\nc = "q\\" #14"\n'
+    assert _codes(tmp_path, "pyproject.toml", toml) == []
+    multiline = 'd = """\n# one\n# two\n# three #15\n"""\n'
+    assert _codes(tmp_path, "pyproject.toml", multiline) == []
+
+
+def test_trailing_config_comments_never_join_a_block(tmp_path: Path) -> None:
+    assert _codes(tmp_path, "pyproject.toml", "# one\na = 1  # two\n# three\n") == []
+
+
 def test_files_synced_from_ops_are_skipped(tmp_path: Path) -> None:
     head = "# Thin caller — synced from portolan-sdi/portolan-ops (ci/x.yml).\n# Edit it there.\n"
     assert _codes(tmp_path, ".github/workflows/x.yml", head + "# a\n# b\n# see #12\n") == []

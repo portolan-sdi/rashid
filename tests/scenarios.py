@@ -25,9 +25,8 @@ GENERATOR_VERSION = 1
 
 NAMES = ("metadata", "data", "remote", "remote-data")
 
-#: Seconds each asset request in ``remote-data`` waits before the answer. A
-#: published host takes 0.3 to 0.9 s to a first byte; this keeps the
-#: shape of that cost at a scale a test run can afford.
+#: Seconds each ``remote-data`` asset request waits. A published host takes 0.3 to 0.9 s to a
+#: first byte; this keeps the shape of that cost at a scale a test run affords.
 REMOTE_LATENCY = 0.02
 
 #: Which tree each scenario builds. The remote scenarios serve a local tree.

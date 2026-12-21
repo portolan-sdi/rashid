@@ -15,11 +15,8 @@ from tests.property import permitted
 
 pytestmark = pytest.mark.unit
 
-#: Every ``MAY`` + ``enforcement: validator`` requirement that no check cites,
-#: mapped to the test below that proves rashid accepts what it permits.
-#: ``PORTO-CORE-055`` and ``PORTO-CORE-066`` are absent because checks cite
-#: them: ``PTL-PRV-004`` and ``PTL-VIZ-004`` both emit at INFO, which is what
-#: those two requirements permit a validator to surface.
+#: Each uncited validator ``MAY``, mapped to the test that proves rashid accepts the permitted form.
+#: PTL-PRV-004 and PTL-VIZ-004 cite PORTO-CORE-055 and PORTO-CORE-066 at INFO, so they are absent.
 PERMISSION_TESTS: dict[str, str] = {
     "PORTO-CORE-003": "test_catalogs_may_nest_into_sub_catalogs",
     "PORTO-CORE-021": "test_partitioned_collection_may_represent_partitions_as_items",

@@ -25,9 +25,7 @@ _SEVERITY_TAGS = {
     Severity.INFO: "info",
 }
 
-#: Findings listed one per line before the per-rule summary takes over. Set to
-#: roughly a screenful: past this, a listing costs the reader the top of its
-#: own output.
+#: Findings listed one per line before the per-rule summary takes over: about a screenful.
 _SUMMARY_THRESHOLD = 50
 
 #: Findings quoted verbatim under each rule in the summary. Enough to show

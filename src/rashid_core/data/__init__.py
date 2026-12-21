@@ -23,19 +23,12 @@ from rashid_core.model import Finding, Severity, json_pointer
 # Assets are declared on collections and items; catalogs have none.
 _DATA_KINDS: tuple[Kind, ...] = ("collection", "item")
 
-#: Objects with a remote asset checked at once. A remote asset costs several
-#: requests that each wait hundreds of milliseconds for a first byte.
-#: obstore releases the GIL while it waits, and so does GDAL when it opens or
-#: reads a dataset. GDAL's sidecar probes run inside rasterio calls that keep
-#: the GIL, which is one reason checks.py turns them off for a remote asset.
-#: The threads then overlap those waits rather than queue on them.
+#: Objects with a remote asset checked at once. obstore and GDAL release the GIL while they wait,
+#: so the threads overlap first-byte waits; checks.py turns off GDAL's GIL-holding sidecar probes.
 _REMOTE_WORKERS = 32
 
-#: Objects whose assets are all local checked at once. Parsing a footer and
-#: judging row order is Python work that holds the GIL, so threads past a few
-#: only contend for it: on the large ``data`` scenario the pass took 36 ms on
-#: 4 threads, 43 ms on 8, and 60 ms on 32. A few still overlap file reads and
-#: the hashing of large files, which release it.
+#: Objects with only local assets checked at once. Footer parsing holds the GIL: the large ``data``
+#: scenario took 36 ms on 4 threads, 43 ms on 8, and 60 ms on 32.
 _LOCAL_WORKERS = 4
 # Unreachable hrefs one finding names before it counts the rest.
 _SHOWN = 10

@@ -50,9 +50,8 @@ ZARR_FORMAT = 3
 #: The media-type parameter that names it.
 ZARR_VERSION_PARAMETER = "3"
 
-#: Convention identity, UUID first then name, as each convention's README
-#: defines it. A UUID "MUST NOT change across versions", while schema and spec
-#: URLs carry the version tag and are rewritten, so the UUID is the stable key.
+#: Convention identity, UUID first then name. The UUID "MUST NOT change across versions", while
+#: schema and spec URLs carry the version tag, so the UUID is the stable key.
 SPATIAL_CONVENTION = ("689b58e2-cf7b-45e0-9fff-9cfc0883d6b4", "spatial")
 PROJ_CONVENTION = ("f17cb550-5864-4468-aeb7-f3180cfb622f", "proj")
 MULTISCALES_CONVENTION = ("d35379db-88df-4056-af3a-620245f8e347", "multiscales")
@@ -84,24 +83,19 @@ MAX_READ_FACTOR = 8
 MIN_CHUNK_SAMPLES = 256
 MAX_CHUNK_SAMPLES = 1024
 
-#: Metadata documents read per store, and bytes read per document. A store
-#: with consolidated metadata costs one request; one without costs a request
-#: per node the layout and the STAC variable names name. The caps stop a
-#: pathological hierarchy from turning one asset into thousands of requests.
+#: Metadata documents read per store, and bytes per document. Without consolidated metadata a store
+#: costs a request per node, so the caps stop one asset from costing thousands of requests.
 _MAX_DOCUMENTS = 64
 _MAX_BYTES = 8 << 20
 _MAX_DEPTH = 8
 
-#: Dimension names that mark the Y and X axes when no `spatial:dimensions`
-#: names them. The profile's grid rules still have a subject in that case, and
-#: PTL-ZAR-002 reports the missing declaration on its own.
+#: Names that mark the Y and X axes when no ``spatial:dimensions`` names them, so the grid rules
+#: still have a subject; PTL-ZAR-002 reports the missing declaration.
 _Y_NAMES = frozenset({"y", "lat", "latitude", "northing"})
 _X_NAMES = frozenset({"x", "lon", "long", "longitude", "easting"})
 
-#: Array names that mark a grid-mapping array rather than data. Axis names are
-#: not listed here: an array named after an axis is caught by the rule that an
-#: array naming one of its own dimensions is that dimension's coordinate, and
-#: a real store does publish a data variable called ``z``.
+#: Array names that mark a grid-mapping array. Axis names are absent: an array named after one of
+#: its own dimensions is that dimension's coordinate, and real stores publish a data variable ``z``.
 _COORDINATE_NAMES = frozenset({"spatial_ref", "spatial_reference", "crs", "grid_mapping"})
 
 #: Dimension names that mark a band axis, for the display-range exemption.
@@ -805,7 +799,7 @@ def _check_root(key: str, root: _Meta) -> list[DataDefect]:
 def _check_missing_root(key: str, store: _Store) -> DataDefect:
     """PTL-ZAR-001 when the store root holds no readable ``zarr.json``.
 
-    A 404 means a Zarr v2 store (``.zgroup``), a broken rule; any other failure is an info.
+    A 404 means no root ``zarr.json`` (a Zarr v2 store, say), a broken rule; any other failure is an info.
     """
     if store.root_status == HTTPStatus.NOT_FOUND:
         return _defect(
@@ -1284,13 +1278,8 @@ def _array_faults(
 # --- entry point -----------------------------------------------------------
 
 
-#: What a store's own metadata can make the checks raise. Store metadata is
-#: untrusted input of an arbitrary shape, and the checks read it structurally,
-#: so a shape nobody anticipated reaches arithmetic or indexing rather than a
-#: guard. The data pass treats any exception from a validator as systemic: it
-#: reports one PTL-DAT-000 warning and abandons every object it had not
-#: finished, so one odd store would hide the rest of the catalog's errors. An
-#: incubating check must never cost that much, hence the net below.
+#: What untrusted store metadata can make the checks raise. A validator exception ends the data pass
+#: with PTL-DAT-000, so one odd store would hide the catalog's other errors; the net prevents that.
 _METADATA_FAULTS = (
     ValueError,
     TypeError,

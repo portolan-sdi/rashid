@@ -51,9 +51,8 @@ STORES = Path(__file__).resolve().parents[1] / "fixtures" / "zarr-stores"
 ZARR_MEDIA_TYPE = "application/vnd.zarr; version=3"
 
 
-#: A conforming asset for the ``flat`` and ``pyramid`` stores: one band named
-#: after the store's one variable, with the statistics and no-data value the
-#: display-range and no-data rules ask for.
+#: A conforming asset for the ``flat`` and ``pyramid`` stores: one band named after the variable,
+#: with the statistics and no-data value the display-range and no-data rules ask for.
 def zarr_asset(**overrides: Any) -> dict[str, Any]:
     asset: dict[str, Any] = {
         "href": "./data.zarr",

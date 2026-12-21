@@ -102,14 +102,8 @@ __all__ = ["CHECKS", "CheckInfo", "RegistryError", "describe"]
 
 PassName = Literal["metadata", "runner", "structural", "extensions", "schema", "data", "live"]
 
-#: Check families that enforce an incubating part of the spec. The spec marks
-#: such a requirement ``status: incubating`` and states that it is outside the
-#: conformance surface of the current Portolan version, so a store that breaks
-#: one is not nonconformant. These checks therefore cap at WARNING, however
-#: strong the requirement's own RFC 2119 keyword is. :func:`_build` refuses an
-#: ERROR declaration here, and :func:`rashid_core.runner.cap_incubating` caps the
-#: findings themselves, so neither a new check nor a severity override can
-#: turn an incubating requirement into a conformance failure.
+#: Check families for incubating spec text, which is outside the conformance surface, so they cap at
+#: WARNING. :func:`_build` refuses an ERROR declaration, and ``runner.cap_incubating`` caps findings.
 INCUBATING_FAMILIES = frozenset({"ZAR"})
 # A check ID is PTL-<family>-<number>.
 _ID_PARTS = 3
