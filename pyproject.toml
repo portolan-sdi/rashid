@@ -18,7 +18,6 @@ dependencies = [
     # Already a jsonschema dependency; declared here for our direct registry import.
     "jsonschema-specifications>=2023.3.6",
     "referencing>=0.30",
-    "orjson>=3.11",
     "obstore>=0.9",
     "tzdata; sys_platform == 'win32'",
 ]

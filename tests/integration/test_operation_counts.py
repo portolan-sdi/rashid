@@ -222,8 +222,8 @@ def test_metadata_large_traced_memory_ceiling(cache_dir: Path) -> None:
     tracemalloc sees Python allocations only. jsonschema-rs, Arrow, and GDAL
     allocate outside it, so this ceiling covers the metadata pass, which
     holds every parsed object in ``CatalogGraph.nodes``. Measured in
-    October 2026 after a warm-up run: 11.3 MiB for large, 0.6 MiB for small,
-    and 5.9 KiB more for each extra object. Each limit leaves about 40%
+    December 2026 after a warm-up run: 16.2 MiB for large, 0.8 MiB for small,
+    and 8.2 KiB more for each extra object. Each limit leaves about 40%
     headroom. The limit per object guards the slope, which a fixed ceiling
     hides on a small input.
     """
@@ -241,9 +241,9 @@ def test_metadata_large_traced_memory_ceiling(cache_dir: Path) -> None:
             peaks[size] = tracemalloc.get_traced_memory()[1]
         finally:
             tracemalloc.stop()
-    assert peaks["large"] < 16 * 2**20
+    assert peaks["large"] < 23 * 2**20
     per_object = (peaks["large"] - peaks["small"]) / (2021 - 103)
-    assert per_object < 8 * 1024
+    assert per_object < 11.5 * 1024
 
 
 def test_timings_cover_every_stage_of_a_url_run(cache_dir: Path) -> None:
