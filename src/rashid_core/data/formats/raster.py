@@ -53,8 +53,7 @@ def check_raster(
 ) -> list[DataDefect]:
     """A raster asset MUST be a valid COG (formats.md:91) with embedded band stats.
 
-    ``cog_validate`` takes a path, not a dataset, so it opens the file itself.
-    The other checks share the one dataset in ``files``.
+    ``cog_validate`` opens the path itself; the other checks share the dataset in ``files``.
     """
     defects: list[DataDefect] = []
     try:
@@ -97,9 +96,7 @@ _COLOR_HINT = re.compile(r"^[0-9A-Fa-f]{6}$")
 def _hinted_classes(key: str, asset: dict[str, Any]) -> Iterator[tuple[int | None, int, str, str]]:
     """(file band, class value, JSON pointer, hint) for each class with a color_hint.
 
-    A band list's classes describe the file band at the same position. An
-    asset-level list has no band (None) and describes the asset's only band.
-    A malformed value or hint is left to the metadata rules.
+    An asset-level list has band None; malformed values and hints are left to the metadata rules.
     """
     for found in asset_class_lists(json_pointer("assets", key), asset):
         band = None if found.band_index is None else found.band_index + 1
@@ -118,12 +115,7 @@ def _color_table(src: Any, band: int) -> dict[int, tuple[int, ...]] | None:
 
 
 def _check_class_colors(key: str, asset: dict[str, Any], files: AssetFiles) -> list[DataDefect]:
-    """A class color_hint SHOULD match the band's color table entry (PORTO-FMT-054).
-
-    formats.md: "When a classified band has a color table, the
-    ``color_hint`` for each class SHOULD correspond to the red, green, and
-    blue components of the color table entry for that class value."
-    """
+    """A class color_hint SHOULD match the band's color table entry (PORTO-FMT-054)."""
     hinted = list(_hinted_classes(key, asset))
     if not hinted:
         return []
@@ -169,11 +161,7 @@ def _check_class_colors(key: str, asset: dict[str, Any], files: AssetFiles) -> l
 def _check_class_placement(key: str, asset: dict[str, Any], files: AssetFiles) -> list[DataDefect]:
     """A class list MUST be placed for the file's band count (PORTO-FMT-050).
 
-    ``PTL-CLS-005`` judges placement by the band count the metadata declares.
-    When that disagrees with the file, the file decides: a multi-band file
-    needs the list on a band in ``bands``, a single-band file on the asset,
-    and no list may describe a band the file lacks, since formats.md asks
-    that it "accompany the band it describes".
+    Where the metadata's band count (``PTL-CLS-005``) disagrees with the file, the file decides.
     """
     every = asset_class_lists(json_pointer("assets", key), asset)
     lists = [found for found in every if found.band_field != "raster:bands"]
@@ -211,10 +199,8 @@ def _check_class_placement(key: str, asset: dict[str, Any], files: AssetFiles) -
     ]
 
 
-# OGC 21-026 /req/optimized_geotiff/small-sizes: square internal tiles "sized
-# no larger than a common screen viewport. 512×512 is the usual choice"
-# (formats.md:121). Also the overview cutoff for untiled rasters, where no
-# internal tile size exists to compare against.
+# OGC 21-026 /req/optimized_geotiff/small-sizes: square tiles, 512×512 at most (formats.md:121).
+# Also the overview cutoff for untiled rasters, which have no tile size to compare against.
 _MAX_TILE = 512
 # Each overview level reduces the one before it by a factor in [2, 10].
 _MIN_REDUCTION = 2
@@ -226,9 +212,7 @@ _RGBA_BANDS = 4
 def _tile_shape(src: Any) -> tuple[int, int] | None:
     """The internal tile's (height, width), or None for a striped file.
 
-    Reads the profile's ``tiled`` flag directly (rasterio's ``is_tiled``
-    convenience is pending deprecation); a striped file's blocks are rows,
-    not tiles, so it has no tile shape.
+    Reads the profile's ``tiled`` flag, since rasterio's ``is_tiled`` is pending deprecation.
     """
     if not src.profile.get("tiled", False):
         return None
@@ -237,16 +221,9 @@ def _tile_shape(src: Any) -> tuple[int, int] | None:
 
 
 def _check_overviews(key: str, files: AssetFiles) -> list[DataDefect]:
-    """A raster larger than one internal tile MUST carry internal overviews.
+    """A raster larger than one internal tile MUST carry internal overviews (formats.md:133).
 
-    A SHALL of OGC 21-026's Optimized GeoTIFF conformance class (optional in
-    base COG, which is why ``cog_validate`` reports the absence as a warning
-    only). formats.md:133: "A raster larger than a single internal tile needs
-    internal overviews … one that already fits within a tile is exempt, since
-    it is its own overview." The cutoff is the file's own tile size — a
-    400px raster with 256px tiles needs overviews — falling back to 512 for
-    untiled files (already a COG error, but reported by ``cog_validate``).
-    External ``.ovr`` sidecars are already an error inside ``cog_validate``.
+    An OGC 21-026 Optimized GeoTIFF SHALL; ``cog_validate`` only warns. Untiled cutoff: 512 px.
     """
     try:
         src = files.raster()
@@ -297,14 +274,9 @@ def _overview_reduction(previous: tuple[int, int], current: tuple[int, int]) -> 
 
 
 def _check_tile_size(key: str, files: AssetFiles) -> list[DataDefect]:
-    """Internal tiles MUST be square and no larger than 512×512.
+    """Internal tiles MUST be square and no larger than 512×512 (formats.md:121).
 
-    OGC 21-026 /req/optimized_geotiff/small-sizes ("square internal tiles,
-    sized no larger than a common screen viewport. 512×512 is the usual
-    choice", formats.md:121), checked directly rather than delegated to
-    ``rio-cogeo``, which enforces no explicit bound. Untiled rasters are
-    skipped: tiling itself is a base-COG requirement that ``cog_validate``
-    already reports through PTL-DAT-004.
+    Checked here because ``rio-cogeo`` enforces no bound; untiled rasters are PTL-DAT-004's.
     """
     try:
         shape = _tile_shape(files.raster())
@@ -337,12 +309,9 @@ def _check_tile_size(key: str, files: AssetFiles) -> list[DataDefect]:
 
 
 def _check_cog_stats(key: str, files: AssetFiles) -> list[DataDefect]:
-    """Every COG band MUST carry embedded min/max/mean/stddev (formats.md:95),
-    and SHOULD carry a valid percent — a MUST when the band has a nodata value
-    (formats.md:121).
+    """Every COG band MUST embed min/max/mean/stddev and SHOULD embed valid percent (formats.md:95).
 
-    Only statistics embedded in the file's GDAL_METADATA tag count, which is
-    why :func:`check_raster` reads the dataset with PAM off.
+    Valid percent is a MUST with nodata. Only GDAL_METADATA stats count, so read with PAM off.
     """
     try:
         src = files.raster()
@@ -400,12 +369,9 @@ def _check_cog_stats(key: str, files: AssetFiles) -> list[DataDefect]:
 def check_display(
     node: Node, key: str, asset: dict[str, Any], files: AssetFiles
 ) -> list[DataDefect]:
-    """formats.md, Raster: an overview is 8-bit RGB(A); an imagery scene masks empty pixels.
+    """formats.md, Raster: an overview is 8-bit RGB(A); a 3+-band item data COG masks empty pixels.
 
-    An imagery scene is an item-level data COG with three or more bands and no
-    mask role: a one-band DEM or index is not drawn as a photo, so it is not judged.
-    Overview color interpretation is not compared: GDAL's COG driver writes
-    three 8-bit bands as undefined unless PHOTOMETRIC=RGB is set.
+    Color interp goes unchecked: GDAL's COG driver marks RGB undefined unless PHOTOMETRIC=RGB.
     """
     roles = set(roles_of(asset))
     overview = node.kind == "collection" and is_overview_asset(asset)

@@ -1,32 +1,6 @@
-"""Incubating Zarr profile checks: does a Zarr store read like a raster?
+"""Incubating Zarr profile checks (``specs/incubating/zarr.md``), all capped at WARNING.
 
-``specs/incubating/zarr.md`` describes the store Portolan intends to accept as
-raster data beside COG. Nothing in it is part of the conformance surface of the
-current Portolan version, so every check here caps at WARNING; see
-:func:`rashid_core.runner.cap_incubating`.
-
-The checks read metadata only. A Zarr v3 store states its whole shape in
-``zarr.json`` documents — ``zarr_format``, ``node_type``, ``shape``,
-``chunk_grid``, ``codecs``, ``dimension_names``, and the convention attributes
-under ``attributes`` — so every validator-enforced requirement of the profile
-is decidable without opening one chunk. A root that includes
-``consolidated_metadata`` states its descendants' metadata too, which makes the
-usual store one request.
-
-Reads go through the pass's :class:`~rashid_core.data.reader.AssetReader`, by asking
-it for the ``zarr.json`` *inside* the store rather than for the store itself: an
-asset href names a key prefix, which is a directory on disk and nothing
-fetchable over HTTP. That keeps one resolution path for local trees, catalogs
-read over https, and ``--data-scope local``, which declines the store as it
-declines any asset outside the tree. An HTTP store cannot be listed, so the
-children that consolidated metadata does not name are discovered from the
-``multiscales`` ``layout`` and from the variable names the STAC asset declares
-in ``cube:variables`` and ``bands``.
-
-The conventions the profile cites identify themselves by a permanent UUID, and
-a real store was found naming the proj convention's UUID beside a schema URL
-from a different repository, so identity is read from the UUID first and the
-name second.
+They read ``zarr.json`` metadata only, through the AssetReader; conventions match by UUID, not name.
 """
 
 from __future__ import annotations
@@ -198,11 +172,7 @@ _V2_MARKERS = (".zgroup", ".zarray", ".zmetadata")
 class _Store:
     """The metadata documents of one store, read once each and cached.
 
-    ``unreadable`` holds why the root could not be read and ``root_status``
-    the HTTP status behind it, when the host gave one. The two differ in what
-    they settle: a 404 for the root ``zarr.json`` is the host's answer that the
-    store holds none, which is what a Zarr v2 store looks like, while a
-    transport failure settles nothing at all.
+    ``unreadable`` says why the root failed; a 404 ``root_status`` means no ``zarr.json`` (Zarr v2).
     """
 
     def __init__(self, node: Node, href: str, reader: AssetReader) -> None:
@@ -228,9 +198,7 @@ class _Store:
     def unread(self, path: str) -> bool:
         """Whether ``path`` went unread because the document budget ran out.
 
-        A check that reads an attribute off an ancestor must tell "the group
-        says nothing" from "rashid never asked the group", because the first
-        is a defect and the second is rashid's own limit.
+        Tells "the group says nothing" (a defect) from "rashid never asked" (rashid's limit).
         """
         return self.exhausted and self._cache.get(path) is None
 
@@ -321,8 +289,7 @@ def _read_capped(stream: Iterator[bytes]) -> bytes:
 class _Level:
     """One resolution level: its layout entry, its group, and the arrays under it.
 
-    ``arrays`` is every array the level holds; ``variables`` is the subset that
-    carries data rather than describing the grid. Checks read ``variables``.
+    ``variables`` is the subset of ``arrays`` that carries data; checks read ``variables``.
     """
 
     entry: dict[str, Any]
@@ -338,16 +305,7 @@ class _Level:
 def _layout(root: _Meta) -> list[dict[str, Any]]:
     """The multiscales layout entries declared on the store root.
 
-    Only the multiscales convention's own spelling counts: a ``multiscales``
-    object holding a ``layout`` array. Stores in the wild also carry an older
-    ``multiscales`` list of ``datasets`` with a ``path`` and a ``factor``,
-    which is a different model; the profile cites the convention, so such a
-    store declares no layout and PTL-ZAR-002 reports the undeclared
-    convention.
-
-    An entry that names no ``asset`` is kept rather than dropped. It is a
-    defect of the layout, which PTL-ZAR-010 reports, not a level to pass over
-    in silence.
+    Only ``multiscales.layout`` counts, not a legacy ``datasets`` list; asset-less entries stay.
     """
     multiscales = root.attributes.get("multiscales")
     raw = multiscales.get("layout") if isinstance(multiscales, dict) else None
@@ -367,9 +325,7 @@ def _layout_path(entry: dict[str, Any]) -> str | None:
 def _variable_names(asset: dict[str, Any], declarations: list[dict[str, Any]]) -> list[str]:
     """Variable names the STAC object declares, for discovering arrays by name.
 
-    ``cube:variables`` keys name them directly. A ``bands`` entry names one
-    too, and the STAC Zarr Best Practices spell a band inside a variable as
-    ``reflectance[band=blue]``, so the variable is the part before the bracket.
+    ``cube:variables`` keys and ``bands`` names; ``reflectance[band=blue]`` yields ``reflectance``.
     """
     names: list[str] = []
     for holder in declarations:
@@ -394,11 +350,7 @@ def _discover(
 ) -> list[_Level]:
     """The store's levels, finest first, with the arrays and variables under each.
 
-    Group paths come from the layout; a store with no pyramid has one level at
-    the root. Arrays come from consolidated metadata where the root has it, and
-    otherwise from one read per declared variable name under each level. A
-    layout entry that names no group contributes a level with no arrays, so the
-    layout check can still report it.
+    Arrays come from consolidated metadata, else one read per declared variable name per level.
     """
     entries = _layout(root)
     paths = [_layout_path(entry) for entry in entries] or [""]
@@ -431,8 +383,7 @@ def _arrays_under(known: list[_Meta], path: str) -> Iterator[_Meta]:
 def _level_rank(level: _Level) -> int:
     """How fine a level is, in samples, for ordering finest to coarsest.
 
-    A layout entry states its own ``spatial:shape``; a level that omits it,
-    and a store with no pyramid, are measured from the arrays themselves.
+    From the layout entry's ``spatial:shape``, else measured from the arrays.
     """
     extent = level.extent
     if extent is not None:
@@ -449,11 +400,7 @@ def _level_rank(level: _Level) -> int:
 def _numbers(value: object, count: int) -> list[float] | None:
     """``count`` finite numbers, or None.
 
-    A JSON number literal may overflow to infinity: ``1e999`` parses without
-    complaint and reads as ``inf``, and ``float("nan")`` arrives the same way
-    from a parser that accepts the token. Neither is a coordinate or a shape,
-    and ``int(inf)`` raises, so both are refused here rather than at the
-    arithmetic that would meet them.
+    JSON can yield ``inf`` (``1e999``) or ``nan``, and ``int(inf)`` raises, so both are refused.
     """
     if not isinstance(value, list) or len(value) != count:
         return None
@@ -483,14 +430,7 @@ def _ancestors(path: str) -> Iterator[str]:
 def _inherited(store: _Store, array: _Meta, key: str, entry: dict[str, Any]) -> Any:
     """A ``spatial:`` value for ``array``: its own, its level's, then a group's.
 
-    The spatial convention makes a group-level value a default for its direct
-    child arrays, which is where the search stops for every key but
-    ``spatial:dimensions``. That one key walks the whole ancestor chain,
-    because the convention's own multiscales example declares it on the
-    pyramid root while the arrays sit two levels below, and because a level's
-    layout entry never restates it. The per-level values, ``spatial:transform``
-    and ``spatial:shape``, do come from the layout entry, so they need no
-    chain.
+    A group value covers direct children only; ``spatial:dimensions`` walks every ancestor.
     """
     if key in array.attributes:
         return array.attributes[key]
@@ -523,8 +463,7 @@ def _proj_value(store: _Store, array: _Meta, key: str) -> Any:
 def _declared_axes(store: _Store, array: _Meta, entry: dict[str, Any]) -> tuple[str, str] | None:
     """The Y and X dimension names ``spatial:dimensions`` gives, when it matches.
 
-    One name cannot be both axes, so a repeated name resolves nothing;
-    PTL-ZAR-002 reports it as the malformed declaration it is.
+    A repeated name resolves nothing; PTL-ZAR-002 reports it as malformed.
     """
     raw = _inherited(store, array, "spatial:dimensions", entry)
     if not _two_dimension_names(raw):
@@ -555,12 +494,7 @@ def _guessed_axes(array: _Meta) -> tuple[str, str] | None:
 def _is_coordinate(store: _Store, array: _Meta) -> bool:
     """Whether ``array`` describes the grid rather than carrying data on it.
 
-    Three signals, any one of which is enough. The array's name is a
-    well-known axis or coordinate spelling, or equals one of its own dimension
-    names, which is how a 1-D coordinate variable is written. Its parent group,
-    or the group above, names it in the CF ``coordinates`` attribute, which is
-    how a curvilinear store points at its 2-D ``lat`` and ``lon``. Or the
-    enclosing group types it in a way a coordinate carries.
+    Any of: an axis-like or own-dimension name, a CF ``coordinates`` mention, or a coordinate type.
     """
     name = array.name
     lowered = name.lower()
@@ -585,11 +519,7 @@ def _data_variables(
 ) -> list[_Meta]:
     """The level's renderable arrays that carry data rather than describe the grid.
 
-    ``cube:variables`` gives each variable a ``type``, and the datacube
-    extension reserves ``data`` for the measurements, so an explicit type
-    settles the question either way: it keeps a data variable whose name looks
-    like an axis, and it drops an ``auxiliary`` one however many spatial axes
-    it spans. Without a type the store's own metadata decides.
+    A ``cube:variables`` ``type`` decides (``data`` keeps, others drop); else store metadata does.
     """
     typed = _variable_types(declarations)
     kept = []
@@ -621,11 +551,7 @@ def _variable_types(declarations: list[dict[str, Any]]) -> dict[str, str]:
 def _positional_axes(array: _Meta) -> tuple[str, str] | None:
     """The two trailing axes of an array that names no dimensions at all.
 
-    ``dimension_names`` is optional in Zarr v3. An array without it still has
-    axes, and the profile's grid, chunking, and overview rules still bind
-    them, so reading the last two by position keeps such a store checkable
-    rather than invisible. PTL-ZAR-006 then cannot fail for it, which is
-    right: with no names declared there is no declared order to contradict.
+    Zarr v3 makes ``dimension_names`` optional, yet the grid rules bind; PTL-ZAR-006 cannot fail for such an array.
     """
     dimensions = array.dimensions
     if array.named or len(dimensions) <= 1:
@@ -640,10 +566,7 @@ def _axes(store: _Store, array: _Meta, entry: dict[str, Any]) -> tuple[str, str]
 def _renderable(store: _Store, level: _Level) -> list[_Meta]:
     """The level's arrays that carry both spatial dimensions.
 
-    This is the axis test alone. A curvilinear store writes ``lat`` and
-    ``lon`` as 2-D arrays over the very axes the data variable uses, so the
-    axis test passes them too; :func:`_data_variables` is what separates data
-    from the grid that describes it.
+    The axis test alone: 2-D ``lat``/``lon`` pass it too, and :func:`_data_variables` filters them.
     """
     return [array for array in level.arrays if _axes(store, array, level.entry) is not None]
 
@@ -704,10 +627,7 @@ def _spatial_shape(array: _Meta, axes: tuple[str, str]) -> tuple[int, int] | Non
 def _any_axes(array: _Meta) -> tuple[str, str] | None:
     """The array's spatial axes without a store to read a declaration from.
 
-    Measuring a level needs no inherited ``spatial:dimensions``: an array that
-    declares its own, or spells its axes conventionally, or names no
-    dimensions at all is enough, and a level whose arrays give none is ranked
-    by its layout entry instead.
+    Ranking a level needs no inherited ``spatial:dimensions``; the layout entry ranks the rest.
     """
     raw = array.attributes.get("spatial:dimensions")
     if _two_dimension_names(raw) and all(name in array.dimensions for name in raw):
@@ -779,8 +699,7 @@ def _declarations(node: Node, asset: dict[str, Any]) -> list[dict[str, Any]]:
 def _has_rescale(declarations: list[dict[str, Any]]) -> bool:
     """Whether any ``renders`` entry carries a ``rescale``.
 
-    The profile's open questions record that the render extension cannot tie
-    an entry to one variable of a cube, so any entry's rescale counts.
+    The render extension cannot tie an entry to one cube variable, so any entry counts.
     """
     for holder in declarations:
         renders = holder.get("renders")
@@ -800,12 +719,9 @@ def _defect(
     message: str,
     field: str | None = None,
 ) -> DataDefect:
-    """One Zarr defect, capped at WARNING.
+    """One Zarr defect, capped at WARNING because the spec marks the profile incubating.
 
-    Every Zarr finding passes through here, so no check in this module can
-    emit an ERROR for a requirement the spec marks incubating. The registry
-    refuses an ERROR declaration and :func:`rashid_core.runner.cap_incubating` caps
-    the report, so a bypass of this function is caught twice over.
+    The registry and :func:`rashid_core.runner.cap_incubating` catch a bypass of this function too.
     """
     capped = Severity.WARNING if severity is Severity.ERROR else severity
     return DataDefect(rule_id, capped, f"asset '{key}': {message}", key, field)
@@ -814,8 +730,7 @@ def _defect(
 def _collapse(key: str, faults: list[_Fault]) -> list[DataDefect]:
     """One defect per rule, naming the first array and how many more failed.
 
-    A 12-level pyramid holds one array per level, so an unchecked loop would
-    report the same grid defect a dozen times for one store.
+    Without it, a 12-level pyramid reports one grid defect a dozen times.
     """
     groups: dict[str, list[_Fault]] = {}
     for fault in faults:
@@ -836,11 +751,7 @@ def _collapse(key: str, faults: list[_Fault]) -> list[DataDefect]:
 def _check_media_type(key: str, asset: dict[str, Any]) -> list[DataDefect]:
     """PTL-ZAR-004, from the STAC asset alone, so an unreadable store still gets it.
 
-    The asset reached this check because something about it names a store, so
-    the message names what the declaration should have been rather than
-    repeating that a store was expected. A base type that is misspelled, a
-    missing ``version`` parameter, and a missing type altogether are the three
-    forms seen in the wild, and each is reported as the one difference it is.
+    The message names the expected type: misspelled base, missing ``version``, or no type at all.
     """
     declared = asset.get("type")
     base = media_base_type(declared)
@@ -894,11 +805,7 @@ def _check_root(key: str, root: _Meta) -> list[DataDefect]:
 def _check_missing_root(key: str, store: _Store) -> DataDefect:
     """PTL-ZAR-001 when the store root holds no readable ``zarr.json``.
 
-    A 404 is the host's answer that no ``zarr.json`` is there, which is how a
-    Zarr v2 store reads: it declares ``.zgroup`` and ``.zmetadata`` instead. A
-    store that answers that way is not Zarr v3, so the requirement is broken
-    rather than unchecked. Any other failure leaves the question open and is
-    reported as information.
+    A 404 means a Zarr v2 store (``.zgroup``), a broken rule; any other failure is an info.
     """
     if store.root_status == HTTPStatus.NOT_FOUND:
         return _defect(
@@ -921,14 +828,7 @@ def _check_missing_root(key: str, store: _Store) -> DataDefect:
 def _declares(root: _Meta, convention: tuple[str, str]) -> bool:
     """Whether ``zarr_conventions`` declares a convention, by its UUID.
 
-    The profile says a convention is identified by its UUID, and the
-    conventions agree: the UUID "MUST NOT change across versions", while the
-    schema and spec URLs carry the version tag and get rewritten. Stores in
-    the wild bear that out. Real ones name the proj convention ``"proj:"``
-    with a trailing colon, or point its ``schema_url`` at a repository that
-    no longer holds it, or tag it ``v1`` where only ``v0.1`` was released,
-    and every one of them still carries the right UUID. The name is therefore
-    not read at all: it is the field that drifts.
+    The UUID "MUST NOT change across versions"; names and URLs drift in real stores, so are ignored.
     """
     uuid, _name = convention
     raw = root.attributes.get("zarr_conventions")
@@ -990,10 +890,7 @@ def _check_conventions(key: str, root: _Meta, *, pyramid: bool) -> list[DataDefe
 def _check_crs(key: str, store: _Store, levels: list[_Level]) -> list[DataDefect]:
     """PTL-ZAR-008: the store carries ``proj:code``, or ``proj:projjson`` instead.
 
-    The store carries a field when its root does, or when every renderable
-    array resolves one through the proj convention's group-to-array
-    inheritance. Falling back to PROJJSON is what PORTO-ZARR-010 permits, so
-    that case is reported as information rather than as a missed SHOULD.
+    On the root or inherited by every renderable array; PROJJSON is an info (PORTO-ZARR-010).
     """
     root = store.read("")
     arrays = [array for level in levels for array in level.variables]
@@ -1079,8 +976,7 @@ def _check_pyramid(key: str, store: _Store, levels: list[_Level]) -> list[DataDe
 def _check_layout(key: str, levels: list[_Level]) -> list[DataDefect]:
     """PTL-ZAR-010 and PTL-ZAR-011: layout fields, and the step between levels.
 
-    The fields bind each entry, so a one-entry layout is checked too; the step
-    needs two levels.
+    Fields bind each entry, even in a one-entry layout; the step needs two levels.
     """
     if not any(level.entry for level in levels):
         return []  # no layout: the store has no pyramid
@@ -1118,9 +1014,7 @@ def _check_layout(key: str, levels: list[_Level]) -> list[DataDefect]:
 def _halves(fine: int, coarse: int) -> bool:
     """Whether ``coarse`` is ``fine`` halved, allowing either rounding.
 
-    A shape is a whole number of samples, so halving an odd extent rounds. Both
-    roundings are a factor of 2; anything else is not, which is what keeps a
-    factor-3 step reported.
+    Halving an odd extent rounds either way; a factor-3 step still fails.
     """
     return coarse in {math.ceil(fine / 2), fine // 2}
 
@@ -1211,10 +1105,7 @@ def _chunk_faults(
 ) -> Iterator[_Fault]:
     """PTL-ZAR-015 to PTL-ZAR-018: read amplification, chunk size, and shard span.
 
-    PORTO-ZARR-020 bounds what a client reads "for one timestep at full
-    resolution", so the read-amplification fault is raised for the finest
-    level only. PORTO-ZARR-025 carries no such qualifier, so the shard span
-    binds every level: a coarse level a client draws costs its shards too.
+    Amplification binds the finest level (PORTO-ZARR-020); shard span binds all (PORTO-ZARR-025).
     """
     axes = _axes(store, array, entry)
     dimensions = array.dimensions
@@ -1232,10 +1123,8 @@ def _chunk_faults(
             f" dimensions {[name for name, _ in extra]}, so a client reads {factor} samples"
             f" for every sample it draws, more than {MAX_READ_FACTOR}",
         )
-    # A band dimension holds the bands of one image, so chunking it whole is
-    # how a client draws that image in one read. The profile exempts it from
-    # the chunk-length SHOULD, and only from that: it still counts toward the
-    # 8-sample bound above, which is what keeps a 16-band image reported.
+    # The profile exempts a band axis from the chunk-length SHOULD only: chunked whole, it draws in
+    # one read, but it still counts toward the 8-sample bound, so a 16-band image is reported.
     wide = [name for name, length in extra if length != 1 and not _is_band_axis(name)]
     if wide:
         yield _Fault(
@@ -1259,17 +1148,9 @@ def _chunk_faults(
 def _chunk_size_faults(
     array: _Meta, chunk: list[int], axes: tuple[str, str], dimensions: list[str]
 ) -> Iterator[_Fault]:
-    """PTL-ZAR-017: the inner chunk spans 256 to 1024 samples on X and Y.
+    """PTL-ZAR-017: the inner chunk spans 256 to 1024 samples on X and Y; a shard may exceed it (PORTO-ZARR-024).
 
-    PORTO-ZARR-024 permits a shard to be larger, which is why only the inner
-    chunk shape reaches this check.
-
-    The profile states the waiver the first draft had to infer: "The lower
-    bound does not apply to an axis shorter than 256 samples." Shorter is
-    strict, so an axis of exactly 256 keeps the floor. The waiver exists
-    because a pyramid's coarsest level MUST fit in 4 chunks
-    (PORTO-ZARR-012), and a level a few hundred samples wide cannot also
-    chunk at 256 or more.
+    The floor skips an axis shorter than 256, so a coarsest level fits 4 chunks (PORTO-ZARR-012).
     """
     shape = _shape(array)
     extents = {
@@ -1321,8 +1202,7 @@ def _band_axis_length(array: _Meta) -> int:
 def _band_count(asset: dict[str, Any], array: _Meta) -> int:
     """How many bands ``array`` carries.
 
-    The profile reads the count off the entries of ``bands`` or the positions
-    of a band dimension, so this prefers whichever one the catalog states.
+    From the ``bands`` entries or the band dimension, whichever the catalog states.
     """
     return max(len(_bands(asset)), _band_axis_length(array))
 
@@ -1330,11 +1210,7 @@ def _band_count(asset: dict[str, Any], array: _Meta) -> int:
 def _has_alpha_band(asset: dict[str, Any], array: _Meta) -> bool:
     """Whether ``array`` carries an alpha band.
 
-    The profile names two forms: a band called ``alpha``, and the fourth band
-    of a four-band variable. The second is what an RGBA store writes, where
-    one variable spans a band dimension of four and the fourth position is the
-    alpha channel rather than a separate entry. Only the variable's own bands
-    count: its band axis, or the ``bands`` entries named after it.
+    A band named ``alpha``, or the fourth of a four-band variable's own bands (RGBA).
     """
     if any(band.get("name") == "alpha" for band in _bands(asset)):
         return True
@@ -1347,16 +1223,9 @@ def _has_alpha_band(asset: dict[str, Any], array: _Meta) -> bool:
 
 
 def _display_exempt(asset: dict[str, Any], array: _Meta) -> bool:
-    """Whether ``array`` is 8-bit with three or more bands.
+    """Whether ``array`` is 8-bit with three or more bands, so its samples are display values.
 
-    The profile exempts such an array because its samples are display values
-    already, and says where the count comes from: "The bands are the entries
-    of ``bands`` or the positions of a band dimension." An RGB or RGBA store
-    commonly declares one variable over a band dimension rather than one band
-    entry per channel, which is why the second source is needed.
-
-    The test is per array, not per store: a store may hold an 8-bit RGBA array
-    beside a float32 measurement, and only the first is a display value.
+    Bands count from ``bands`` entries or a band dimension, per array: RGBA may sit beside float32.
     """
     if str(array.data.get("data_type")) not in _EIGHT_BIT:
         return False
@@ -1397,9 +1266,7 @@ def _array_faults(
 ) -> list[_Fault]:
     """Every per-array complaint, over the renderable arrays of every level.
 
-    The read-amplification rule is scoped to the finest level, because
-    PORTO-ZARR-020 bounds what a client reads "for one timestep at full
-    resolution". Every other per-array rule binds every level.
+    Read amplification is scoped to the finest level (PORTO-ZARR-020); the other rules bind all.
     """
     rescaled = _has_rescale(declarations)
     finest = list(levels[0].variables) if levels else []
@@ -1439,15 +1306,9 @@ _METADATA_FAULTS = (
 def check_zarr(
     node: Node, *, key: str, asset: dict[str, Any], reader: AssetReader
 ) -> list[DataDefect]:
-    """Check one Zarr store asset against the incubating Zarr profile.
+    """Check one Zarr store asset against the incubating Zarr profile, at WARNING or below.
 
-    Returns ``PTL-ZAR-0xx`` defects, every one at WARNING or below. The media
-    type is judged from the STAC asset, so it is reported even when the store
-    itself cannot be opened; everything else needs the store's metadata.
-
-    A store whose metadata defeats the checks yields one INFO. The checks are
-    incubating, so they may not end the data pass for the objects after this
-    one; see :data:`_METADATA_FAULTS`.
+    The media type needs only the STAC asset; metadata that defeats the checks is one INFO.
     """
     href = asset.get("href")
     if not isinstance(href, str) or not href:

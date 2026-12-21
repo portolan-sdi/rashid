@@ -1,22 +1,6 @@
-"""Resolve asset hrefs to their bytes — local files and remote ``https``.
+"""Resolve asset hrefs to their bytes: local files and remote ``https``, streamed or seekable.
 
-The data pass needs an asset's actual bytes two ways: a whole-object stream
-(checksum and size must see every byte) and seekable random access (a Parquet
-footer or COG/PMTiles header is a small read at a known offset). This module
-provides both over the two href kinds a conformant catalog uses: relative paths
-resolved against the catalog tree, and absolute ``https`` URLs. Remote reads go
-through :mod:`rashid_core._store`; the format-specific modules in :mod:`rashid_core.data`
-parse geospatial data.
-
-Non-fetchable hrefs — ``s3``/``http``/``file`` or a relative path that escapes
-the tree — resolve to ``None``, and the data pass skips them. ``PTL-AST-002``
-reports a non-https absolute href. The data pass asks the reader for the
-https ``alternate`` of such an href instead (PORTO-CORE-087).
-
-A caller can narrow that further. :class:`LocalOnlyReader` resolves only what
-lives in the tree, which is what a metadata-only mirror needs: the checks that
-read its own files run, and the assets hosted elsewhere — terabytes of them —
-are treated as unfetchable rather than streamed.
+Non-fetchable hrefs resolve to ``None``; :class:`LocalOnlyReader` also declines remote ones.
 """
 
 from __future__ import annotations
@@ -73,9 +57,7 @@ class AssetReader(Protocol):
 class FilesystemHttpReader:
     """The default reader: local paths under the catalog root, plus ``https``.
 
-    For a catalog read over https (``graph.base_url`` set), a relative href
-    names a file the crawl did not fetch — assets are not documents — so it
-    resolves to its URL under the base instead of to the tree on disk.
+    Over https (``graph.base_url`` set), a relative href resolves to its URL under the base.
     """
 
     def __init__(self, graph: CatalogGraph) -> None:
@@ -115,11 +97,7 @@ class FilesystemHttpReader:
 class LocalOnlyReader:
     """Resolves only assets inside the catalog tree; remote hrefs are ``None``.
 
-    Delegates to :class:`FilesystemHttpReader` and drops the remote half of its
-    answer, so path resolution — the part with the escaping-relative-href rules
-    — has one implementation. A remote asset becomes indistinguishable from an
-    ``s3`` one: unfetchable, so every check that needs its bytes is skipped
-    without a network read and without a second finding.
+    Delegates to :class:`FilesystemHttpReader`, so path resolution has one implementation.
     """
 
     def __init__(self, graph: CatalogGraph) -> None:
@@ -150,8 +128,7 @@ def _http_stream(url: str) -> Iterator[bytes]:
 class _HttpRangeFile(io.RawIOBase):
     """A seekable, read-only file over HTTP range requests.
 
-    Enough of the file protocol for ``pyarrow.parquet.ParquetFile`` and the
-    PMTiles reader to pull a footer or header without downloading the object.
+    Enough for ``pyarrow.parquet.ParquetFile`` and PMTiles to read a footer or header.
     """
 
     def __init__(self, url: str, size: int | None = None) -> None:

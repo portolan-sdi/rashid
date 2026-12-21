@@ -1,34 +1,6 @@
-"""Data pass: verify asset bytes against what the metadata declares.
+"""Data pass: check that asset bytes match the checksum, size, format, and extent declared.
 
-The metadata pass checks that assets *declare* the required fields — an
-``href``, a media ``type``, a positive ``file:size``, a well-formed
-``file:checksum`` (``PTL-AST-001..004``). None of that opens the asset, so a
-catalog can declare a checksum, size, format, or extent that its actual bytes
-contradict and still pass. core.md makes several of these a hard MUST:
-``file:checksum``/``file:size`` "MUST be regenerated at publish time … so they
-always match what is in the bucket", and each format requires a specific media
-type.
-
-This pass reads the bytes — local files and remote ``https`` assets — and
-reports where they diverge from the claim. It runs by default; CLI ``--no-data``
-or ``ValidationOptions(data=False)`` skips it. It reaches the network for remote
-assets. If the geospatial stack is missing, storage and Zarr checks still run
-and one WARNING explains which checks were skipped.
-
-Which bytes it may read is the caller's choice. ``reader_factory`` supplies the
-:class:`~rashid_core.data.reader.AssetReader`, defaulting to
-:class:`~rashid_core.data.reader.FilesystemHttpReader`; passing
-:class:`~rashid_core.data.reader.LocalOnlyReader` (CLI ``--data-scope local``) keeps
-the checks that read the catalog's own files and skips the ones that would have
-to stream someone else's host.
-
-The pass checks objects on a thread pool and reports in catalog order. On a
-published catalog each asset read waits on the network, and a serial loop
-over thousands of assets took hours (#219).
-
-The geospatial dependencies (``pyarrow``, ``rasterio``, ``rio-cogeo``,
-``pyproj``, ``shapely``) are imported lazily by :func:`default_validator`.
-Storage and Zarr checks need none of them.
+It runs by default (CLI ``--no-data`` skips it); ``reader_factory`` chooses which bytes it reads.
 """
 
 from __future__ import annotations
@@ -52,7 +24,7 @@ from rashid_core.model import Finding, Severity, json_pointer
 _DATA_KINDS: tuple[Kind, ...] = ("collection", "item")
 
 #: Objects with a remote asset checked at once. A remote asset costs several
-#: requests that each wait hundreds of milliseconds for a first byte (#219).
+#: requests that each wait hundreds of milliseconds for a first byte.
 #: obstore releases the GIL while it waits, and so does GDAL when it opens or
 #: reads a dataset. GDAL's sidecar probes run inside rasterio calls that keep
 #: the GIL, which is one reason checks.py turns them off for a remote asset.
@@ -81,15 +53,7 @@ ReaderFactory = Callable[[CatalogGraph], AssetReader]
 def default_validator(graph: CatalogGraph | None = None) -> Validator:
     """Build the byte-verifying validator, importing the geospatial deps lazily.
 
-    Importing :mod:`rashid_core.data.formats.checks` loads the geospatial stack.
-    A missing extra raises ``ImportError``; :func:`validate_data` then runs
-    storage and Zarr checks and reports one WARNING.
-
-    ``graph`` is bound into the returned validator for the one check that needs
-    more than a single object: the item mirror must agree with the collection's
-    items, which means reading every item beneath the collection
-    (``PTL-DAT-016``).
-    Called without it, that check is skipped and the rest run unchanged.
+    ``graph`` lets ``PTL-DAT-016`` read the collection's items; without it that check is skipped.
     """
     from rashid_core.data.formats import checks
 
@@ -104,27 +68,9 @@ def validate_data(
     *,
     reader_factory: ReaderFactory | None = None,
 ) -> list[Finding]:
-    """Verify every asset's bytes against its declared metadata.
+    """Verify every asset's bytes against its declared metadata, as ``PTL-DAT-*`` findings.
 
-    Returns ``PTL-DAT-00x`` findings for each mismatch. If the validator is
-    missing its geospatial dependencies, storage and Zarr checks still run,
-    with one ``PTL-DAT-000`` warning. A systemic validator failure also reports
-    one warning instead of failing the run.
-
-    An object with a remote asset is checked on a pool of ``_REMOTE_WORKERS``
-    threads, and any other on a pool of ``_LOCAL_WORKERS``; the two run at
-    once. Findings are emitted in catalog order, so the report does not depend on
-    which thread finishes first. The first object whose validator raises ends
-    the pass as the serial loop did: the findings of the objects before it are
-    kept, the objects not yet started are cancelled, and nothing after it is
-    reported. The objects still running then fail at their next call to the
-    reader, so a whole-object stream stops within one chunk. A ``validator`` and the reader ``reader_factory`` builds are
-    therefore called from several threads at once, and must be thread-safe.
-
-    ``reader_factory`` chooses which assets are readable at all;
-    :class:`~rashid_core.data.reader.LocalOnlyReader` narrows the pass to the
-    catalog's own files. An asset its reader declines is skipped silently, so a
-    narrowed scope produces a subset of the findings rather than new ones.
+    Objects run on threads; findings keep catalog order. Validator and reader must be thread-safe.
     """
     unavailable: list[Finding] = []
     if validator is None:
@@ -173,12 +119,8 @@ def validate_data(
                 return findings
             findings.extend(_to_findings(node, defects))
     finally:
-        # Every future is done on the normal path. On a systemic failure or an
-        # interrupt, drop the objects not yet started and return without
-        # waiting. An object already reading may be streaming gigabytes for a
-        # checksum, and its result would be thrown away. The pool threads are
-        # not daemons, so the interpreter joins them at exit: ending the reader
-        # makes each one stop at its next chunk or reader call.
+        # Normal path: every future is done. On failure or interrupt, cancel unstarted objects and
+        # return without waiting; ending the reader stops running threads at their next chunk.
         ended.set()
         for pool in (remote, local):
             pool.shutdown(wait=False, cancel_futures=True)
@@ -192,8 +134,7 @@ class _PassEnded(Exception):
 class _EndableReader:
     """``reader``, until ``ended`` is set; then every call and chunk raises.
 
-    GDAL's own reads of a ``/vsicurl`` raster bypass this reader. They fetch
-    a header and a few tiles, not the whole object, so they end soon anyway.
+    GDAL's own ``/vsicurl`` reads bypass it, but they fetch only a header and a few tiles.
     """
 
     def __init__(self, reader: AssetReader, ended: threading.Event) -> None:
@@ -227,11 +168,7 @@ class _EndableReader:
 def _reads_remote(node: Node, reader: AssetReader) -> bool:
     """Whether any asset on ``node``, or its bucket ``partition:glob``, is remote under ``reader``.
 
-    Locating is the reader's own answer, so a narrowed reader such as
-    :class:`~rashid_core.data.reader.LocalOnlyReader` sends every object to the
-    local pool. A reader that fails here sends the object to the local pool
-    too, where the validator meets the same failure and the pass reports it
-    as a systemic one.
+    A narrowed reader, or one that fails here, sends the object to the local pool.
     """
     hrefs = [read_target(asset) for _pointer, _key, asset in assets_of(node)]
     glob = node.data.get("partition:glob")
@@ -251,9 +188,7 @@ def _reads_remote(node: Node, reader: AssetReader) -> bool:
 def _unreachable_note(nodes: list[Node]) -> list[Finding]:
     """One ``PTL-DAT-000`` info that lists the assets whose bytes no reader can reach.
 
-    Their href uses a scheme other than https, such as ``s3``, and they have no
-    https alternate (PORTO-CORE-087), so no byte check runs on them.
-    ``PTL-AST-002`` reports the href itself.
+    Their hrefs use a non-https scheme such as ``s3`` with no https alternate (PORTO-CORE-087); PTL-AST-002 reports the href itself.
     """
     unreachable = [
         f"{node.path}#{pointer}"

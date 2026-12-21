@@ -32,20 +32,7 @@ def _raster_open(path: str, *, overview_level: int | None = None) -> Any:
 class AssetFiles:
     """One asset's open Parquet file and raster dataset, shared by its checks.
 
-    Each check used to open the asset itself, so a GeoParquet footer was read
-    three times and a COG header four (#224). On a remote asset each open is
-    its own round of range requests. Here the first check to ask opens the
-    file and the rest reuse it.
-
-    An open that fails is remembered too, and every later call raises the same
-    exception object. Each check keeps its own ``except`` branch, so a check
-    reports what it reported when it opened the file itself, down to the
-    exception text in the message. The traceback is dropped before each raise,
-    so it does not grow by one check's frames per raise.
-
-    The raster dataset is opened by whoever asks first, under the GDAL
-    environment active at that moment. Callers read it under
-    ``rasterio.Env(GDAL_PAM_ENABLED="NO")``, since GTiff loads PAM lazily.
+    A failed open re-raises to each check. GTiff loads PAM lazily: read under GDAL_PAM_ENABLED=NO.
     """
 
     def __init__(self, located: Locator) -> None:
@@ -58,6 +45,7 @@ class AssetFiles:
 
     def parquet(self) -> Any:
         if self._parquet_error is not None:
+            # Drop the traceback so each re-raise of the cached error does not grow it.
             raise self._parquet_error.with_traceback(None)
         if self._parquet is None:
             try:
@@ -82,10 +70,9 @@ class AssetFiles:
         return self._raster
 
     def overview_shapes(self) -> list[tuple[int, int]]:
-        """Actual (height, width) of each level; Rasterio's factors are rounded.
+        """Actual (height, width) of each level; Rasterio's width-based factors are rounded.
 
-        Rasterio exposes rounded width-based factors, not overview dimensions.
-        Open only ambiguous levels; ordinary pyramids reuse the base dataset.
+        Opens only ambiguous levels; ordinary pyramids reuse the base dataset.
         """
         src = self.raster()
         shapes: list[tuple[int, int]] = []
@@ -115,8 +102,7 @@ class AssetFiles:
 def partition_files(base: Path, pattern: str) -> list[tuple[str, Path]]:
     """List a locally scoped glob in stable order with POSIX message paths.
 
-    The caller owns href applicability and containment; this owner performs
-    filesystem enumeration only.
+    The caller owns href applicability and containment; this only enumerates files.
     """
     matches = sorted(globmodule.glob(pattern, root_dir=str(base), recursive=True))
     return [(Path(match).as_posix(), base / match) for match in matches]
@@ -125,9 +111,7 @@ def partition_files(base: Path, pattern: str) -> list[tuple[str, Path]]:
 def glob_regex(pattern: str) -> re.Pattern[str]:
     """A regex that matches the keys a partition glob names.
 
-    ``*`` and ``?`` stay within one path segment, ``**`` spans segments, and
-    ``[...]`` is a character class (``[!...]`` negates it), as in DuckDB,
-    GDAL, and fsspec.
+    ``*`` and ``?`` stay in one segment, ``**`` spans segments, and ``[!...]`` negates, as in GDAL.
     """
     out: list[str] = []
     i = 0
@@ -169,9 +153,7 @@ def remote_partition_files(
 ) -> tuple[list[tuple[str, int]], int, bool]:
     """The ``(key, size)`` of each listed object the glob matches, sorted by key.
 
-    Also returns how many objects the listing returned, and whether it
-    stopped at ``limit`` with more to come. A listing failure is a
-    :class:`rashid_core._store.StoreError`; an invalid pattern is a ``re.error``.
+    Also the listing count and whether it hit ``limit``. Raises ``StoreError`` or ``re.error``.
     """
     regex = glob_regex(pattern)  # a bad pattern fails before any request
     listed, truncated = _store.list_objects(
