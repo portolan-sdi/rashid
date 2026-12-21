@@ -1,17 +1,6 @@
-"""Structural pass: STAC 1.1.0 core validation against the vendored schemas.
+"""Structural pass: validate each object against the vendored STAC 1.1.0 core schemas, offline.
 
-The metadata pass (``rashid_core.rules``) checks Portolan requirements over raw JSON
-and is deliberately stdlib-only. STAC *structural* validity — that each object
-satisfies the STAC 1.1.0 core schema for its type — is a separable pass the
-Portolan spec explicitly delegates to a STAC validator (profile: Validation,
-pass 1). This module runs that pass by compiling the STAC core schemas shipped
-in the wheel (``rashid_core/_schemas/stac``, plus the GeoJSON geometry schemas
-``item.json`` references) and validating every object against the schema its
-``type`` selects. No network is involved.
-
-The validator is injectable so tests can substitute their own. A validator that
-cannot run — ``jsonschema`` absent, or a schema failure — downgrades to a
-single WARNING so the offline metadata findings still surface.
+The profile delegates this to a STAC validator (Validation, pass 1); failures degrade to a warning.
 """
 
 from __future__ import annotations
@@ -40,11 +29,9 @@ _ROOT_SCHEMAS: dict[str, str] = {
 
 
 def default_validator() -> Validator:
-    """Build the structural validator over the vendored STAC 1.1.0 closure.
+    """Build the structural validator over the vendored STAC 1.1.0 closure, importing lazily.
 
-    ``jsonschema`` is imported lazily: the metadata pass never needs it. Each
-    object is validated against the core schema its ``type`` selects; an
-    unknown or missing ``type`` is itself the structural error.
+    Each object meets the core schema its ``type`` selects; a bad ``type`` is the structural error.
     """
     from jsonschema import Draft7Validator
 
@@ -86,13 +73,9 @@ def default_validator() -> Validator:
 
 
 def validate_structural(graph: CatalogGraph, validator: Validator | None = None) -> list[Finding]:
-    """Validate every catalog, collection, and item against STAC 1.1.0 core.
+    """Validate every catalog, collection, and item against STAC 1.1.0 core (``PTL-STR-001``).
 
-    Returns ``PTL-STR-001`` errors for each structural failure, each carrying
-    the JSON pointer of the violation. If the validator is unavailable
-    (``jsonschema`` missing) or a call fails, returns a single ``PTL-STR-000``
-    warning instead of failing the run — a systemic failure is reported once,
-    not once per object.
+    A missing ``jsonschema`` or failing call yields one ``PTL-STR-000`` warning, not one per object.
     """
     return _PASS.run(
         validator, default_validator, schema_targets(graph, "STAC 1.1.0 structural")

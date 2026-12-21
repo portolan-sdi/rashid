@@ -1,54 +1,6 @@
-"""Read https objects through obstore, and through urllib where obstore cannot.
+"""Read https objects through obstore, and over urllib for what obstore cannot send or read.
 
-The crawl, the data reader, the schema fetch, and the live pass's per-asset
-HEADs all read objects by URL. obstore sends those requests from Rust. It keeps
-one connection pool per host, so a crawl of thousands of documents reuses its
-TLS connections, and it releases the GIL while a request is in flight, so a
-thread pool runs the requests in parallel.
-
-obstore reports a failure as an exception, and an HTTP status only in the
-exception's text. :class:`StoreError` carries the status that text names, so a
-caller can tell a 404 from a dead host. Every failure is an :class:`OSError`,
-which is what the data pass treats as an unread asset.
-
-obstore cannot send every request a catalog can name, nor read every answer a
-server can give:
-
-- It builds the request URL from an object path, so a URL with a query string,
-  an encoded ``/`` (``%2F``), or an empty, ``.`` or ``..`` segment has no
-  object path that requests the same URL.
-- It refuses a response with no ``Content-Length``, which a chunked HTTP/1.1
-  answer or an HTTP/2 answer may omit.
-
-Those requests go out over urllib instead, with the same agent, the same
-https-only redirect policy, the same retries of a 5xx or a failed connection,
-and the same errors, so the transport is invisible to callers. One difference
-stays: obstore also retries a body that breaks off part-way, and urllib does
-not.
-
-A :class:`StoreError` with ``refused`` set means the server answered but the
-answer was not one rashid accepts: a redirect off https, or a HEAD with no
-``Content-Length``. urllib cannot do better with either, so neither is sent
-again here; the live prober, which reads such an answer anyway, sends it again
-itself through :func:`probe`. That request does not follow a redirect
-off https either. It returns the redirect as the answer, so the prober can
-report where it points.
-
-Timeouts: ``read_timeout`` bounds each wait for bytes, as urllib's socket
-timeout does, so a stalled server fails in 30 s while a large asset that keeps
-arriving downloads in full. obstore also requires an overall ``timeout``; it is
-set far past any download a check makes, so only a server that trickles bytes
-forever reaches it.
-
-``obstore``, ``ssl``, and ``urllib.request`` load on the first request, not on
-import. They add about 15 ms to ``import rashid_core``, and ``--help`` or a
-``--no-data`` check of a directory sends no request.
-
-The first import of obstore is not safe across threads. A thread that imports
-``obstore`` while another imports ``obstore.store`` can deadlock, and the
-loser then finds ``obstore.exceptions`` empty. Every obstore call goes through
-:func:`_store`, which imports obstore under a lock, so each later ``import
-obstore`` finds the package loaded.
+Import obstore only through :func:`_store`: concurrent first imports of obstore can deadlock.
 """
 
 from __future__ import annotations
@@ -90,14 +42,12 @@ _STATUS = re.compile(r"status code: (\d{3})\b")
 _NO_LENGTH = "MissingContentLength"
 _REDIRECT = "error following redirect"
 
-#: Client options for every store. Tests add ``allow_invalid_certificates``
-#: here to reach a local server with a self-signed certificate; the urllib
-#: transport reads the same key.
+#: Client options for every store; the urllib transport reads the same keys.
+#: Tests add ``allow_invalid_certificates`` here to reach a self-signed local server.
 CLIENT_OPTIONS: dict[str, Any] = {"read_timeout": _IDLE, "timeout": timedelta(hours=24)}
 
-# Retry a 5xx or a dropped connection up to 3 times, for up to 30 s after the
-# first attempt. A host that throttles a parallel crawl answers 503 now and then.
-# The urllib transport reads the same values.
+# Retry a 5xx or dropped connection up to 3 times within 30 s of the first attempt, since a
+# host that throttles a parallel crawl answers 503 now and then. urllib reads the same values.
 _RETRY: dict[str, Any] = {"max_retries": 3, "retry_timeout": _IDLE}
 
 # The urllib transport's first wait before a retry; each retry doubles it.
@@ -113,11 +63,9 @@ def is_success(status: int) -> bool:
 
 
 class StoreError(OSError):
-    """A request that failed.
+    """A failed request; ``status`` is its HTTP status, if any. An OSError: the data pass reads it as unread.
 
-    ``status`` is the HTTP status, when one came back. ``refused`` is set when
-    the server answered but rashid did not accept the answer: a redirect off
-    https, or a HEAD with no ``Content-Length``.
+    ``refused``: the server answered, but with an off-https redirect or a HEAD lacking a length.
     """
 
     def __init__(self, message: str, status: int | None = None, *, refused: bool = False) -> None:
@@ -171,9 +119,7 @@ def _error(method: str, url: str, exc: Exception) -> StoreError:
 def _urllib_can_read(exc: Exception) -> bool:
     """Whether urllib can send the request or read the answer obstore did not.
 
-    obstore cannot parse some paths, and it refuses a body with no
-    ``Content-Length``; urllib handles both. A redirect off https is refused by
-    both transports, so asking urllib only repeats the request.
+    urllib handles odd paths and missing ``Content-Length``; both refuse a redirect off https.
     """
     from obstore.exceptions import InvalidPathError
 
@@ -186,14 +132,7 @@ def _urllib_can_read(exc: Exception) -> bool:
 def _build_opener(*, refuse: bool) -> OpenerDirector:
     """A urllib opener with the store's TLS options that never steps off https.
 
-    A redirect to another https URL is followed. A redirect off https raises
-    :class:`StoreError` when ``refuse`` is set, as obstore refuses it. Without
-    ``refuse``, the handler returns None, so urllib raises the redirect as an
-    ``HTTPError`` with its status and its ``Location`` header, and sends
-    nothing to the new URL.
-
-    ``ssl`` and ``urllib.request`` load here, so the handler class is defined
-    here too.
+    An off-https redirect raises :class:`StoreError` if ``refuse``, else an ``HTTPError``.
     """
     import ssl
     from urllib.request import HTTPRedirectHandler, HTTPSHandler, build_opener
@@ -224,9 +163,7 @@ def _opener() -> OpenerDirector:
 def _probe_opener() -> OpenerDirector:
     """The live prober's urllib opener: the same TLS options, and no step off https.
 
-    A redirect to another https URL is followed. A redirect off https is the
-    answer: ``open`` raises it as an ``HTTPError`` that carries the status and
-    the ``Location``, and no request goes to the http URL.
+    An off-https redirect is the answer, raised as an ``HTTPError`` with status and ``Location``.
     """
     return _build_opener(refuse=False)
 
@@ -255,11 +192,9 @@ def probe(url: str, method: str, headers: dict[str, str]) -> Any:
 
 
 def bucket_region(bucket: str) -> str | None:
-    """The AWS region of an S3 bucket, from the ``x-amz-bucket-region`` header.
+    """The AWS region of an S3 bucket, from the ``x-amz-bucket-region`` header, or None.
 
-    S3 sends the header on every answer to a HEAD of the bucket, a 301 or a
-    403 included, so no credentials are needed. None when the header is
-    absent or the host cannot be reached.
+    S3 sends it on any answer to a bucket HEAD, even 301 or 403, so no credentials are needed.
     """
     url = f"https://s3.amazonaws.com/{quote(bucket, safe='')}"
     _trace.count("http.heads")
@@ -279,13 +214,9 @@ def bucket_region(bucket: str) -> str | None:
 def list_objects(
     scheme: str, bucket: str, prefix: str, *, limit: int, config: dict[str, Any]
 ) -> tuple[list[tuple[str, int]], bool]:
-    """List up to ``limit`` objects under ``prefix`` in a bucket, anonymously.
+    """List up to ``limit`` objects under ``prefix`` in a ``s3``/``gs``/``az`` bucket, unsigned.
 
-    ``scheme`` is ``s3``, ``gs``, or ``az``; ``config`` is the store's own
-    settings, such as ``region`` and ``endpoint``. Requests are unsigned and
-    share the agent, timeouts, and retries of every other store. Returns
-    ``(key, size)`` pairs in listing order, and whether more objects exist
-    past ``limit``. A failure is a :class:`StoreError` with its status.
+    Returns ``(key, size)`` pairs in order, and whether more exist past ``limit``.
     """
     with _IMPORT_LOCK:
         import obstore
@@ -404,8 +335,7 @@ def _fallback(method: str, url: str, reason: object) -> None:
 def head_size(url: str) -> int:
     """The ``Content-Length`` a HEAD of ``url`` answers.
 
-    A HEAD with no ``Content-Length`` has no size for urllib to read either,
-    so only a path obstore cannot parse goes out over urllib.
+    Only a path obstore cannot parse falls back to urllib; a missing length has no fallback.
     """
     _trace.count("http.heads")
     with _trace.span("http.head"):
@@ -434,9 +364,7 @@ def head_size(url: str) -> int:
 def get_range(url: str, start: int, end: int) -> bytes:
     """Bytes ``start`` up to, not including, ``end``.
 
-    A server that ignores ``Range`` answers 200 with the whole object, and
-    obstore refuses that answer. The object is then read whole and sliced, as
-    a client without range support has to.
+    A server that ignores ``Range`` answers 200, which obstore refuses; then read whole and slice.
     """
     _trace.count("http.ranges")
     with _trace.span("http.range"):

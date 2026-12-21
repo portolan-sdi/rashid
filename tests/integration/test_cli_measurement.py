@@ -1,7 +1,6 @@
 """The root CLI flags for logging and timings, and the ``meta`` block they add.
 
-Log records and the timings table go to stderr. stdout carries only the
-report, so ``rashid check --json`` stays parseable at every verbosity.
+Logs and timings go to stderr, so ``rashid check --json`` stdout stays parseable.
 """
 
 from __future__ import annotations

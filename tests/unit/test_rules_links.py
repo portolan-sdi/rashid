@@ -124,9 +124,8 @@ def _add_root_self(d: dict) -> None:
 
 
 def test_absolute_child_link_resolves_through_root_self(catalog: CatalogBuilder) -> None:
-    # The spec takes no position on relative versus absolute links. The root
-    # self link names the published base (PORTO-CORE-081), so an absolute
-    # child href under it maps onto the tree and resolves normally.
+    # The root self link names the published base (PORTO-CORE-081), so an
+    # absolute child href under it maps onto the tree and resolves normally.
     catalog.collection("roads")
     root = catalog.write()
 
@@ -303,9 +302,8 @@ def test_clean_catalog_has_no_link_findings(catalog: CatalogBuilder) -> None:
 
 
 def test_collection_link_across_organizing_catalog(catalog: CatalogBuilder) -> None:
-    # issue #61: a catalog may sit below a collection to organize its items,
-    # so the item's parent is that catalog while its collection link points
-    # two levels up at the enclosing collection. Both are correct.
+    # A catalog below a collection organizes its items: the item's parent is that
+    # catalog, and its collection link points two levels up. Both are correct.
     root = write_organizing_catalog_layout(catalog, "../../collection.json")
     assert findings_for(validate(root), "PTL-LNK-006") == []
 

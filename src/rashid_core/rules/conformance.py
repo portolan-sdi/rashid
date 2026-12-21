@@ -53,9 +53,7 @@ class SchemaUriDeclaredRule(Rule):
 class SchemaUriConsistencyRule(Rule):
     """All objects declare the root catalog's schema URI.
 
-    The spec makes declaring the URI a MUST but explicitly downgrades a
-    mismatch with the root to a warning: a mixed-version catalog remains
-    valid.
+    Declaring is a MUST; a mismatch with the root only warns, since mixed versions stay valid.
     """
 
     id = "PTL-CNF-002"
@@ -100,10 +98,7 @@ class SchemaUriConsistencyRule(Rule):
 class AppliedProfileVersionRule(Rule):
     """Say which profile version's requirements rashid applies.
 
-    rashid judges every catalog by the newest profile it bundles. A root that
-    declares another version gets one info finding, so the reader knows the
-    findings follow the newest requirements. The schema pass still validates
-    against the declared version's schema.
+    rashid judges by the newest bundled profile; the schema pass uses the declared version.
     """
 
     id = "PTL-CNF-005"
@@ -145,8 +140,7 @@ class AppliedProfileVersionRule(Rule):
 
 
 # The STAC version extension, the one place dataset versioning may live.
-# Version-tolerant prefix, matching how other extension declarations are
-# checked (web-map-links in viz, partition in partitions).
+# Version-tolerant prefix, like the web-map-links and partition checks.
 _VERSION_EXTENSION_PREFIX = "https://stac-extensions.github.io/version/"
 
 # Fields the version extension defines on catalogs, collections, and items.
@@ -156,15 +150,9 @@ _MAX_VERSION_DIGITS = 18
 
 
 class VersionExtensionRule(Rule):
-    """Dataset versioning, where used, declares the STAC version extension.
+    """Dataset versioning, where used, declares the STAC version extension (core.md).
 
-    core.md, Conformance and Versioning: "The specification version MUST NOT
-    be conflated with the dataset version. Dataset versioning, where used,
-    MUST use the STAC version extension." The specification version's only
-    home is the Portolan schema URI (PTL-CNF-001); a dataset version's only
-    home is the version extension's fields, and using those fields without
-    declaring the extension's schema in ``stac_extensions`` is the
-    machine-checkable violation.
+    Using its fields without its schema in ``stac_extensions`` is the checkable violation.
     """
 
     id = "PTL-CNF-003"
@@ -202,27 +190,7 @@ def _declares_version_extension(node: Node) -> bool:
 class ExtensionVersionRule(Rule):
     """A registered extension meets the registry pin or a compatible newer version.
 
-    The profile's STAC extension registry (the spec's ``stac/README.md``) is
-    the normative list of which extensions Portolan uses and which schema URI
-    to pin for each. core.md defers to it: "Which extensions are required
-    versus recommended, the exact schema URIs and versions to pin, and their
-    usage are defined normatively by the Portolan STAC Profile." That sentence
-    carries no RFC 2119 keyword, so the requirements manifest assigns the
-    registry no ID and this rule cites none.
-
-    The finding is a warning rather than an error. The registry advances after
-    catalogs are published, and a catalog that pinned the then-current version
-    is not broken, only behind. For stable extensions, SemVer permits newer
-    minor and patch versions within the same major. Major zero promises no
-    compatibility, so those declarations must still match the pin exactly.
-
-    Extensions absent from the registry are ignored: the registry governs what
-    it lists, not what a publisher adds. The partition extension is skipped
-    on a collection, where PTL-PRT-001 reports its version (formats.md pins
-    v1.x); a catalog or item still gets this warning. The
-    Portolan schema URI is ignored too, because the version a catalog declares there is owned by PTL-CNF-001
-    and PTL-CNF-002, which the spec pins to a warning about the root catalog
-    rather than about the registry.
+    Warns, since a catalog behind the registry is not broken; 0.x pins must match exactly.
     """
 
     id = "PTL-CNF-004"

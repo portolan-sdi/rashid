@@ -1,11 +1,6 @@
 """Shared contract for the property tests: one breaker per check ID.
 
-A breaker takes a valid catalog tree that a strategy generated and wrote to
-``root``. It edits the tree so that exactly its rule is violated, and returns
-the options to validate with, or a :class:`Target` when the tree must be
-validated from another location, such as a URL a fetcher serves it under.
-``test_rules_fire.py`` asserts that the check ID appears in the report. The completeness gate there requires
-``set(BREAKERS) | set(UNBREAKABLE) == set(CHECKS)``.
+A breaker edits a valid tree at ``root`` to violate its rule and returns options or a Target.
 """
 
 from __future__ import annotations

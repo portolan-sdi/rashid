@@ -1,7 +1,6 @@
 """The Portolan profile versions this build bundles, and the spec commit behind them.
 
-It reads only the package data directory, so the CLI, the rules, and the
-schema pass can ask which version is newest without loading a schema.
+It reads only package data, so callers can ask for the newest version without loading a schema.
 """
 
 from __future__ import annotations
@@ -75,9 +74,8 @@ def declared_schema_uris(node: Node) -> list[str]:
 _REGISTRY_RESOURCE = "extension-registry.json"
 
 
-# Every registered URI pins a version: <base>/vX.Y.Z/schema.json. The base
-# has the host and the extension's path, so it identifies the extension
-# across versions on either host the registry uses.
+# Every registered URI pins a version: <base>/vX.Y.Z/schema.json. The base (host plus extension
+# path) identifies the extension across versions on either registry host.
 EXTENSION_URI_PATTERN = re.compile(
     r"^(?P<base>https://\S+?)/(?P<version>v\d+\.\d+\.\d+)/schema\.json$"
 )
@@ -98,12 +96,9 @@ def registry() -> dict[str, tuple[str, str]]:
 
 
 def registered_extension(uri: str) -> tuple[str, str] | None:
-    """``(name, version)`` when ``uri`` is a registered extension's pinned URI.
+    """``(name, version)`` when ``uri`` is a registered extension's pinned URI, else None.
 
-    ``None`` covers a URI that is not a versioned schema URI, an extension the
-    registry does not list, and a registered extension declared at a version
-    the registry does not pin. :func:`registered_at_other_version` tells the
-    last case apart.
+    :func:`registered_at_other_version` picks out a registered extension at an unpinned version.
     """
     parsed = EXTENSION_URI_PATTERN.match(uri)
     if parsed is None:
@@ -117,11 +112,7 @@ def registered_extension(uri: str) -> tuple[str, str] | None:
 def registered_at_other_version(uri: str) -> tuple[str, str] | None:
     """``(name, declared version)`` when ``uri`` is a registered extension at an unpinned version.
 
-    A catalog declaring Raster v1.1.0 must not be validated against the pinned
-    v2.0.0 schema, which invents errors about fields v1.1.0 never had. It must
-    not escape validation either, or declaring an older version would turn
-    every schema error into a PTL-CNF-004 warning. The extension pass uses this
-    to validate such objects against the schema of the version they declare.
+    Validate those at their declared version: the pinned one invents errors; skipping hides them in a PTL-CNF-004 warning.
     """
     parsed = EXTENSION_URI_PATTERN.match(uri)
     if parsed is None:

@@ -1,7 +1,6 @@
 """Asset rules (spec: core.md, Assets).
 
-Field presence and well-formedness only; verifying sizes and checksums
-against actual bytes is a data-pass job.
+Field presence and form only; the data pass checks sizes and checksums against the bytes.
 """
 
 from __future__ import annotations
@@ -95,8 +94,7 @@ class AssetFieldsRule(Rule):
 class AssetHrefSchemeRule(Rule):
     """Absolute asset hrefs use https, or carry an https ``alternate``.
 
-    Another scheme without an https alternate breaks the MUST
-    (PORTO-CORE-087); with one, only the SHOULD (PORTO-CORE-023) remains.
+    No https alternate breaks the MUST (PORTO-CORE-087); with one, the SHOULD (PORTO-CORE-023).
     """
 
     id = "PTL-AST-002"
@@ -134,14 +132,9 @@ class AssetHrefSchemeRule(Rule):
 
 
 class DataAssetSingleFileRule(Rule):
-    """A data asset's href names one file, not a glob.
+    """A data asset's href names one file: no ``*`` or ``[`` anywhere, even an IPv6 host.
 
-    formats.md: "Each data asset links to only one file. Its `href` MUST NOT
-    contain `*` or `[`. It MAY include a query string." The whole href counts,
-    query, fragment, and host included, so an IPv6 literal host fails too: the
-    requirement makes no exception for it. A percent-encoded ``%2A`` or
-    ``%5B`` is not a glob character. A ``source`` asset is an upstream
-    original and is exempt (PORTO-FMT-045).
+    ``%2A`` and ``%5B`` are not glob characters; a ``source`` asset is exempt (PORTO-FMT-045).
     """
 
     id = "PTL-AST-012"
@@ -201,12 +194,9 @@ class AssetTitleDescriptionRule(Rule):
 
 
 class CogMediaTypeRule(Rule):
-    """Primary raster data declares the required COG media type.
+    """Primary raster data declares the required COG media type; source assets are exempt.
 
-    Raster intent comes from the data role plus a TIFF type or href, rather
-    than from an already-correct COG declaration. Otherwise an incomplete
-    type removes the asset from every COG-gated rule. A source asset is an
-    upstream original and is exempt from the cloud-native format requirements.
+    Raster intent is the data role plus a TIFF type or href, so a wrong type cannot hide the asset.
     """
 
     id = "PTL-AST-006"
@@ -235,14 +225,9 @@ class CogMediaTypeRule(Rule):
 
 
 class AssetFileFieldsRule(Rule):
-    """Assets should carry file metadata unless they refer to their STAC object.
+    """Assets carry ``file:size`` and ``file:checksum``; self-references omit both (PORTO-CORE-085).
 
-    Self-references must omit both fields (PORTO-CORE-085). Other assets
-    should carry ``file:size`` and ``file:checksum`` (PORTO-CORE-028).
-    A catalog that describes data it does not host cannot checksum bytes it
-    never touches, so the absence is a warning rather than an error. A
-    ``file:size`` that is present but not a positive integer is reported here
-    too; the schema pass errors on its type independently (PORTO-CORE-028).
+    Absence warns: a catalog cannot checksum data it does not host (PORTO-CORE-028).
     """
 
     id = "PTL-AST-003"
@@ -283,10 +268,8 @@ class AssetFileFieldsRule(Rule):
                     actual=size,
                 )
             if asset.get("file:checksum") is None and not is_zarr_store_asset(asset):
-                # incubating/zarr.md, Size and checksum: a Zarr store is a key
-                # prefix holding thousands of objects, with no single digest,
-                # so core.md's recommendation does not reach it. file:size
-                # still does: it is the total size of those objects.
+                # incubating/zarr.md: a Zarr store is a key prefix with no single digest,
+                # so it needs no checksum; file:size still applies as the total size.
                 yield self.finding(
                     node,
                     f"asset '{key}' has no file:checksum",
@@ -298,12 +281,9 @@ class AssetFileFieldsRule(Rule):
 
 
 class CatalogAssetsRule(Rule):
-    """Catalogs carry no assets.
+    """Catalogs carry no assets: data sits at collection or item level (core.md).
 
-    core.md, Core Structure: "catalogs and collections are internal nodes,
-    items are leaves, and assets (data files) MUST sit at collection or item
-    level. Catalogs organize only". An ``assets`` field on a catalog puts data
-    at the wrong level, so its mere presence is the defect.
+    An ``assets`` field on a catalog is the defect, whatever it holds.
     """
 
     id = "PTL-AST-005"
@@ -323,15 +303,9 @@ class CatalogAssetsRule(Rule):
 
 
 class CollectionDataRule(Rule):
-    """Every collection refers to its primary data.
+    """Every collection refers to its primary data: a data-role asset or ``partition:glob``.
 
-    core.md, Collections: "A collection MUST refer to its primary data. The
-    reference is an asset carrying the ``data`` role — on the collection
-    itself or on its items — or ``partition:glob`` on a partitioned
-    collection." A thumbnail, style, or metadata asset alone describes
-    nothing a client can fetch. A collection whose items exist but carry no
-    data asset fails here too, since no item supplies the reference;
-    PTL-AST-008 also names each such item.
+    The asset may sit on an item; PTL-AST-008 also names each item that lacks one.
     """
 
     id = "PTL-AST-007"
@@ -359,12 +333,7 @@ class CollectionDataRule(Rule):
 
 
 class ItemDataRule(Rule):
-    """Every item carries an asset with the data role.
-
-    core.md, Items: "Where items do exist, each one MUST carry at least one
-    asset with the ``data`` role. An item exists to attach per-file metadata
-    to a data file, so an item without one describes nothing."
-    """
+    """Every item carries an asset with the data role (core.md, Items)."""
 
     id = "PTL-AST-008"
     spec_ids = ("PORTO-CORE-083",)
@@ -410,16 +379,9 @@ class ChecksumMultihashRule(Rule):
 
 
 class PMTilesDataRule(Rule):
-    """PMTiles renders GeoParquet data owned by the same collection.
+    """PMTiles renders GeoParquet owned by the same collection; raster PMTiles get no exemption.
 
-    Check the reference once per collection, emitting findings on each asset's
-    owner. Item visits only handle orphans, which have no collection reference.
-
-    A PMTiles archive of rendered raster tiles gets no exemption. formats.md
-    puts PMTiles under Vector, and Portolan publishes raster as COG. A raster
-    basemap belongs to a tile service, which renders XYZ tiles from the COGs,
-    so a catalog has no reason to ship the pyramid as an asset. The rule
-    reports such an archive, and the hint names the COG route.
+    Checked once per collection; item visits handle only orphans with no collection.
     """
 
     id = "PTL-AST-009"

@@ -1,18 +1,6 @@
 """The hand rules must cover the profile schema: ``schema_invalid => rashid error``.
 
-This is issue #8's invariant, run offline against the bundled schema. The schema
-pass stays opt-in precisely because the metadata rules restate its verdicts with
-better messages and fix hints; this test is what makes that stance safe. If a
-spec change lands in the schema without a matching hand rule, the mutation that
-trips the schema here will produce a clean metadata report and fail the test.
-
-Each case mutates one aspect of a conformant tree. The corpus is not exhaustive;
-it covers the requirement families the schema encodes (titles, extents,
-providers, license, assets, conformance).
-
-Every case also runs against the draft profile schema on spec main, with the
-tree declaring the draft's URI. That rehearses the next profile release: a
-hand rule the draft needs fails here before the release is bundled.
+Cases run against the bundled schema and spec main's draft, so a missing hand rule fails early.
 """
 
 from __future__ import annotations

@@ -1,15 +1,6 @@
 """Catalog-organization rules (spec: core.md, Nested Catalogs, Flat Collections).
 
-Portolan puts catalogs at every level above a leaf, so a publisher can group
-children thematically at any depth. core.md asks them to: "A catalog or
-collection with twenty or more children SHOULD organize them into subcatalogs,
-thematic or otherwise, so users can browse the data" (``PORTO-CORE-078``).
-SHOULD-level, so a WARNING.
-
-The requirement names both object types, because a collection has the same
-problem: it links its items, and a flat list of hundreds reads no better than a
-flat list of child collections. core.md permits the repair on both sides, since
-a catalog may sit below a collection to organize its items.
+PORTO-CORE-078 is a SHOULD on catalogs and collections alike, so a WARNING.
 """
 
 from __future__ import annotations
@@ -27,12 +18,7 @@ _FANOUT_THRESHOLD = 20
 class SubcatalogFanoutRule(Rule):
     """A catalog or collection groups its children at twenty or more of them.
 
-    The count covers the children the object has not grouped: collections and
-    items directly beneath a catalog, items directly beneath a collection.
-    Children that are themselves catalogs are the organization the requirement
-    asks for, so they do not count toward the threshold. An object that already
-    holds subcatalogs still reports when a flat tail of twenty or more ungrouped
-    children remains beside them.
+    Child catalogs are the grouping, so only the ungrouped collections and items count.
     """
 
     id = "PTL-CAT-001"

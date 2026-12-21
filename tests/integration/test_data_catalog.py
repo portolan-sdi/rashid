@@ -1,14 +1,6 @@
-"""End-to-end data pass over a catalog with real, spec-compliant asset bytes.
+"""End-to-end data pass over a catalog with real, conformant GeoParquet and COG bytes.
 
-Builds a conformant Portolan catalog whose assets are genuine GeoParquet and COG
-files — spatially ordered, with a bbox covering column, bounded row groups, and
-embedded band statistics — with checksums computed from the bytes at build time,
-so nothing is committed and nothing can drift. The pristine catalog passes the
-data pass cleanly; each test then mutates one metadata field and asserts the one
-finding it should raise. Byte-structure rules (COG validity, spatial ordering,
-statistics) are covered in ``test_data_storage``.
-
-Needs the ``rashid-core[data]`` extra; skips without it. Fully local — no network.
+Each test mutates one metadata field; byte-structure rules live in ``test_data_storage``.
 """
 
 from __future__ import annotations
@@ -40,9 +32,8 @@ _PARQUET_TYPE = "application/vnd.apache.parquet"
 _COG_TYPE = "image/tiff; application=geotiff; profile=cloud-optimized"
 
 
-# The columns write_geoparquet lays down. A vector collection documents them on
-# itself (PORTO-FMT-046) and an item carrying a GeoParquet asset documents them
-# in properties (PORTO-FMT-047), so a pristine catalog declares both.
+# The columns write_geoparquet writes, documented on the collection (PORTO-FMT-046) and in the
+# properties of an item with a GeoParquet asset (PORTO-FMT-047).
 _TABLE_COLUMNS = [
     {"name": "geometry", "type": "byte_array", "description": "WKB point"},
     {"name": "value", "type": "int64", "description": "a per-row value"},
@@ -65,9 +56,8 @@ def _patch_checksum(item_json: Path, asset_path: Path, key: str = "data") -> Non
 
 def _build(root: Path) -> Path:
     cat = CatalogBuilder(root)
-    # The collection carries two real assets of its own: a proj:epsg written at
-    # the collection root governs both, which is what PTL-DAT-005 must report
-    # once rather than once per inheritor.
+    # Two collection assets share one root proj:epsg, which PTL-DAT-005 must report once,
+    # not once per inheritor.
     col = cat.collection(
         "layers",
         assets={
@@ -122,9 +112,10 @@ def _item(root: Path, name: str) -> Path:
 
 
 def _too_small_to_judge(findings: list) -> list:
-    """The pristine GeoParquet fixtures hold fewer than 200 rows, so a clean
-    run carries one INFO per file saying it has too few rows to judge
-    (PORTO-FMT-052). Everything else must be silent."""
+    """A clean run's only findings are one PTL-DAT-006 INFO per file (PORTO-FMT-006).
+
+    The pristine GeoParquet fixtures hold fewer than 200 rows, too few to judge.
+    """
     ordering = [f for f in findings if f.rule_id == DAT_ORDERING]
     assert all(f.severity is Severity.INFO for f in ordering)
     assert all("too few rows to judge" in f.message for f in ordering)

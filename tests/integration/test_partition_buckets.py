@@ -1,7 +1,6 @@
 """Bucket partition globs: anonymous listing, sampling, and refusals by policy.
 
-The end-to-end tests list a local HTTPS server as an S3-compatible service,
-named by a ``custom-s3`` storage scheme, so real obstore requests go out.
+End-to-end tests list a local HTTPS server as ``custom-s3`` storage, with real obstore requests.
 """
 
 from __future__ import annotations

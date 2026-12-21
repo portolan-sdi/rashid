@@ -1,14 +1,6 @@
 """Partition rules (spec: formats.md, Partitioned Collections).
 
-formats.md: "Partitioning MUST follow the partition extension v1.0.0. Declare
-its schema in `stac_extensions`, and set `partition:scheme`, `partition:keys`,
-and `partition:glob`." And: "`partition:glob` MUST be an absolute URL with a
-scheme that supports listing. Publishers SHOULD use `s3://`, `gs://`, or
-`az://`."
-
-A collection is taken to be partitioned when it declares any ``partition:*``
-field or the partition extension URI — the signals the Portolan partition
-extension writes.
+A collection is partitioned when it declares any ``partition:*`` field or the extension URI.
 """
 
 from __future__ import annotations
@@ -30,9 +22,7 @@ _PARTITION_V1 = re.compile(re.escape(PARTITION_EXTENSION_PREFIX) + r"v1\.\d+\.\d
 class PartitionFieldsRule(Rule):
     """A partitioned collection declares the extension and its required fields.
 
-    One finding per missing piece: the extension URI in ``stac_extensions``,
-    and each of ``partition:scheme``, ``partition:keys``, ``partition:glob``.
-    A glob mentioned only in the description does not satisfy the field.
+    One finding per missing piece; a glob named only in the description does not count.
     """
 
     id = "PTL-PRT-001"
@@ -98,14 +88,9 @@ _PARTITION_V1_URI = f"{PARTITION_EXTENSION_PREFIX}v1.0.0/schema.json"
 
 
 class PartitionGlobSchemeRule(Rule):
-    """``partition:glob`` is an absolute URL that clients can list.
+    """``partition:glob`` is an absolute URL that clients can list (:func:`bucket_glob`).
 
-    :func:`rashid_core._href.bucket_glob` decides what a client can list. An
-    ``s3``, ``gs``, or ``az`` URL with a bucket and a key pattern passes.
-    An ERROR under PORTO-FMT-064: a relative path, an ``http(s)://`` URL, a
-    ``file`` URL, which names a path on one machine, a Windows drive path,
-    or a URL with no host, bucket, or key pattern.
-    A WARNING under PORTO-FMT-075: any other scheme with a host.
+    s3, gs, or az pass; http(s), file, or relative fail (PORTO-FMT-064); other hosts warn (PORTO-FMT-075).
     """
 
     id = "PTL-PRT-002"

@@ -1,16 +1,6 @@
 """Visualization rules (spec: core.md, Visualization; formats.md, PMTiles and Raster).
 
-Metadata-checkable subset only: thumbnail presence, style assets when a
-visualization derivative exists, and PMTiles registration. Whether a
-render-from-source path is genuinely viable (a "small" GeoParquet, a
-display-ready COG) is not decidable from metadata, so its absence is at
-most an INFO nudge, never an error.
-
-The thumbnail rule and the render-path nudge bind geospatial collections
-only, and metadata does not always say which a collection is. Where the
-answer decides whether a finding fires, the undecidability is itself
-reported, softened one severity, so a publisher reading a clean run never
-mistakes "could not tell" for "nothing to fix".
+Where metadata cannot tell if a collection is geospatial, the doubt is reported one severity lower.
 """
 
 from __future__ import annotations
@@ -70,18 +60,9 @@ def _has_spatial_media_type(node: Node) -> bool:
 
 
 def is_geospatial(node: Node, graph: CatalogGraph) -> bool | None:
-    """Best-effort geospatial detection from metadata alone.
+    """Best-effort geospatial detection from metadata alone; None when no signal decides.
 
-    The spec identifies a tabular collection by its Parquet data having no
-    geometry column — a data-pass fact. From metadata we can only look for
-    positive signals: an item with a geometry, an inherently spatial media
-    type, or a geometry column declared via the table extension. A declared
-    column list that excludes geometry is the one negative signal, and it
-    yields to a spatial media type, since a COG stays raster however an
-    attribute table beside it is described. A list whose only candidate is a
-    binary column is no signal, because the column can hold WKB. With no
-    signal either way, return None: callers report that uncertainty rather
-    than guess past it.
+    A column list without geometry is the one negative signal; a spatial media type overrides it.
     """
     for child in graph.items_of(node):
         if child.data.get("geometry") is not None:
@@ -94,13 +75,7 @@ def is_geospatial(node: Node, graph: CatalogGraph) -> bool | None:
 def _undecided_because(node: Node, graph: CatalogGraph) -> str:
     """The signals that were absent, phrased as one clause each.
 
-    Only called where :func:`is_geospatial` returned None, so no signal
-    decided the question; the item clause reports which of the two
-    ways that happened, since publishing items and giving them geometries are
-    separate edits. It reports absent geometry evidence and nothing more:
-    whether the collection owes items at all is ``PTL-COL-005``'s question,
-    and a structural fault must not reach the reader only through a sentence
-    about thumbnails.
+    Reports only absent geometry evidence; whether items are owed is PTL-COL-005's question.
     """
     items = len(graph.items_of(node))
     if items == 0:
@@ -144,14 +119,9 @@ def _pmtiles_registration(node: Node) -> tuple[bool, bool]:
 
 
 class ThumbnailRule(Rule):
-    """Every geospatial collection carries a thumbnail asset.
+    """Every geospatial collection carries a thumbnail asset (PORTO-CORE-067).
 
-    A collection whose geospatial nature metadata cannot decide gets a WARNING
-    naming the missing signals, not silence: PORTO-CORE-067 is a MUST, and a
-    skipped MUST that reads as a pass hides the gap from the publisher. The
-    warning is limited to collections carrying no thumbnail at all, because a
-    collection that carries one satisfies the requirement whichever way the
-    question would have resolved.
+    If metadata cannot tell whether it is geospatial, a collection with no thumbnail gets a WARNING.
     """
 
     id = "PTL-VIZ-001"
@@ -207,8 +177,7 @@ class ThumbnailRule(Rule):
 class StylesForDerivativeRule(Rule):
     """A derivative needs styles unless it is a self-rendering browse COG.
 
-    A visual COG without the data role declares the display-ready browse
-    path exempted by core.md. Primary data and PMTiles still need styles.
+    core.md exempts a visual COG without the data role; primary data and PMTiles need styles.
     """
 
     id = "PTL-VIZ-002"
@@ -296,13 +265,9 @@ class PMTilesRegistrationRule(Rule):
 
 
 class StyleMediaTypeRule(Rule):
-    """Style assets in a PMTiles collection carry the MapLibre media type.
+    """Style assets in a PMTiles collection carry the MapLibre media type (formats.md, PMTiles).
 
-    formats.md, PMTiles: "For PMTiles the style is a MapLibre GL style file
-    (MapLibre GL style spec v8) in a `styles/` subdirectory, with media type
-    `application/vnd.mapbox.style+json`". Scoped to collections that provide
-    PMTiles, where the spec pins the style format; the style's presence is
-    PTL-VIZ-002's finding.
+    A missing style is PTL-VIZ-002's finding.
     """
 
     id = "PTL-VIZ-005"
@@ -335,12 +300,7 @@ class StyleMediaTypeRule(Rule):
 class DefaultStyleRoleRule(Rule):
     """A collection with multiple styles marks its default with the `default` role.
 
-    core.md, Visualization Styles: "when a collection provides more than one
-    style, exactly one style asset MUST carry both `style` and `default` in its
-    `roles`". STAC assets are an unordered JSON object whose keys carry no
-    meaning a client is expected to understand, so the default can be read off
-    neither position nor key; the second role names it. A lone style is the
-    default implicitly, so this only bites when more than one is registered.
+    STAC assets are unordered and their keys carry no meaning, so only a role can name the default.
     """
 
     id = "PTL-VIZ-006"
@@ -374,14 +334,7 @@ class DefaultStyleRoleRule(Rule):
 class LargeVectorWithoutVisualRule(Rule):
     """Large vector data without a visual derivative gets a nudge.
 
-    The spec requires a zero-infrastructure render path; render-from-source
-    is only plausible for small files. The size threshold is heuristic, so
-    this is INFO, never an error.
-
-    A collection whose geospatial nature metadata cannot decide gets the same
-    nudge worded as the uncertainty it is, still INFO: a large Parquet file
-    needs a visual derivative only if it holds geometries, and nothing here
-    establishes that it does.
+    The size threshold is heuristic, so this is INFO, also when geometry is undecided.
     """
 
     id = "PTL-VIZ-004"
@@ -445,9 +398,7 @@ def _bbox_area(box: Any) -> float | None:
 def _mosaic_items(node: Node, graph: CatalogGraph) -> int:
     """How many raster items tile the collection's extent, or 0 if not a mosaic.
 
-    Bands and time periods are not compared, so the footprint test alone must
-    rule out a time series: every item has to be much smaller than the extent,
-    and the items must sit at enough distinct places.
+    Footprints alone rule out a time series: items are far smaller than the extent, and spread.
     """
     extents = bboxes_of(node)
     extent = _bbox_area(extents[0][1]) if extents else None
@@ -471,8 +422,7 @@ def _mosaic_items(node: Node, graph: CatalogGraph) -> int:
 class MosaicOverviewRule(Rule):
     """A collection of two or more rasters provides an overview COG (visual, overview roles).
 
-    Mosaic detection is a footprint heuristic (see :func:`_mosaic_items`), so
-    this is a WARNING, the SHOULD's own severity, and stays silent when unsure.
+    Mosaic detection is a heuristic (:func:`_mosaic_items`), so this warns, and is silent if unsure.
     """
 
     id = "PTL-VIZ-007"

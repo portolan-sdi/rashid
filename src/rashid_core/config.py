@@ -10,22 +10,16 @@ from rashid_core.model import Severity
 
 @dataclass(frozen=True)
 class RulesConfig:
-    """Per-run rule configuration.
-
-    Attributes:
-        disabled: Rule ids to skip entirely.
-        severity_overrides: Rule id to severity, replacing the rule default.
-    """
+    """Per-run rule configuration: rule ids to skip, and per-rule severity overrides."""
 
     disabled: frozenset[str] = frozenset()
     severity_overrides: dict[str, Severity] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> RulesConfig:
-        """Build from a plain dict, e.g. parsed from JSON/TOML.
+        """Build from a plain dict, e.g. parsed from JSON or TOML.
 
-        Shape: ``{"disabled": ["PTL-TTL-002"],
-        "severity": {"PTL-TTL-002": "error"}}``.
+        Shape: ``{"disabled": ["PTL-TTL-002"], "severity": {"PTL-TTL-002": "error"}}``.
         """
         return cls(
             disabled=frozenset(raw.get("disabled", ())),

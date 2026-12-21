@@ -157,10 +157,8 @@ def test_encoded_dot_self_identity_matches_local_file_access(
 def test_iri_hrefs_resolve_and_fetch_like_ascii_hrefs(
     catalog: CatalogBuilder, https_server: HttpsServer, name: str
 ) -> None:
-    # rashid#338. STAC 1.1 declares href as iri-reference (RFC 3987). The IRI
-    # collection must get exactly the findings of its ASCII twin, from the
-    # file tree and over HTTPS, and every request must carry the UTF-8
-    # percent-encoded URI (RFC 3987 section 3.1).
+    # STAC 1.1 hrefs are iri-references (RFC 3987): the IRI collection matches its ASCII twin's
+    # findings on disk and over HTTPS, and requests carry the percent-encoded URI (section 3.1).
     for directory, stem in (("ascii", "data"), ("iri", name)):
         asset = {
             "href": f"./{stem}.bin",

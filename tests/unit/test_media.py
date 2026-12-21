@@ -32,7 +32,7 @@ def test_media_type_essence(value: object, essence: str | None) -> None:
         ([{"name": "shape", "type": "GEOGRAPHY(OGC:CRS84)"}], True),
         ([{"name": "geom"}], True),
         ([{"name": "geographic_region", "type": "string"}], False),
-        # Esri and GDAL/OGR default geometry column names (#334).
+        # Esri and GDAL/OGR default geometry column names.
         ([{"name": "Shape", "type": "binary"}], True),
         ([{"name": "wkb_geometry", "type": "binary"}], True),
         ([{"name": "WKB_GEOM"}], True),

@@ -1,10 +1,6 @@
-"""Unit tests for the data pass wiring — validator injection, no bytes, no deps.
+"""Unit tests for the data pass wiring, with a fake validator and no bytes read.
 
-These exercise :func:`rashid_core.data.validate_data` and its runner/CLI wiring with a
-fake validator, exactly as ``test_schema.py`` does for the schema pass: the
-byte-reading and geospatial stack are not touched here (that is
-``test_data_checks``/``test_data_catalog``), so these run without the
-geospatial stack (now a core dependency, still lazily imported).
+``test_data_checks`` and ``test_data_catalog`` cover the byte-reading and geospatial stack.
 """
 
 from __future__ import annotations
@@ -152,8 +148,7 @@ def test_findings_keep_catalog_order_when_objects_finish_out_of_order(
 ) -> None:
     """The first object waits for the last one, so the pool must run them at once.
 
-    A serial loop would block on the first object until the wait times out,
-    which this test reports as a failure rather than a hang.
+    A serial loop blocks until the wait times out, which fails the test rather than hanging it.
     """
     graph = _items_graph(catalog, 6)
     last_done = threading.Event()
@@ -266,8 +261,7 @@ class _EndlessReader(_HrefReader):
 def test_systemic_failure_stops_a_running_stream(catalog: CatalogBuilder) -> None:
     """An object still streaming stops at its next chunk once the pass returns.
 
-    The pool threads are not daemons, so the interpreter joins them at exit.
-    A stream that ran on would hold the process open after the report.
+    Pool threads are not daemons, so a stream that ran on would hold the process open at exit.
     """
     graph = _items_graph(catalog, 2)
     streaming = threading.Event()
@@ -417,8 +411,7 @@ def test_disabling_one_rule_silences_only_it(catalog: CatalogBuilder) -> None:
 def test_disabling_all_rules_skips_pass(catalog: CatalogBuilder) -> None:
     """Every rule the pass can emit, named one by one, must skip it.
 
-    The data pass also runs the Zarr profile's store checks, which carry their
-    own id family, so the set below spans both families.
+    The pass also runs the Zarr store checks, so the set spans both id families.
     """
     graph_root = _graph(catalog).root_path
     validator = _NoOpValidator()

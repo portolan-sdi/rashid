@@ -438,8 +438,7 @@ def _raster_pmtiles() -> dict[str, Any]:
 def test_a_raster_pmtiles_basemap_is_reported(catalog: CatalogBuilder) -> None:
     """Portolan publishes raster as COG, so a rendered pyramid owes the reference.
 
-    A raster basemap belongs to a tile service, which renders XYZ tiles from
-    the COG. The hint names that route.
+    The hint names the route: a tile service rendering XYZ tiles from the COG.
     """
     catalog.collection(
         "naip-basemap",
@@ -877,9 +876,9 @@ def test_a_geography_column_is_a_geoparquet_reference(
 @pytest.mark.parametrize(
     ("columns", "findings"),
     [
-        # Esri exports name the WKB column Shape (#334, free-flowing-rivers).
+        # Esri exports name the WKB column Shape.
         ([{"name": "Shape", "type": "binary"}], 0),
-        # GDAL/OGR names it wkb_geometry (#334, hydrolakes).
+        # GDAL/OGR names it wkb_geometry.
         ([{"name": "wkb_geometry", "type": "binary"}], 0),
         # Any binary column can hold WKB, so the list does not exclude geometry.
         ([{"name": "footprint", "type": "binary"}], 0),

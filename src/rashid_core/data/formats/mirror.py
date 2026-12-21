@@ -24,18 +24,12 @@ from rashid_core.model import Severity
 # --- item mirrors -----------------------------------------------------------
 
 
-# Coordinate agreement tolerance, in degrees, for the mirror comparison. Item
-# JSON and WKB both carry float64, so the only divergence a conformant pair
-# shows is decimal formatting on the JSON side: a coordinate written to six
-# decimals lands within 5e-7 of the value the mirror stores. 1e-6 degrees is
-# about 0.11 m at the equator, well under any edit a publisher makes to a
-# footprint.
+# Mirror coordinate tolerance in degrees (about 0.11 m): six-decimal item JSON lands within
+# 5e-7 of the float64 the mirror stores.
 _MIRROR_COORD_TOL = 1e-6
 
-# Timestamp agreement tolerance. A STAC datetime is an RFC 3339 string with
-# arbitrary fractional precision, while a Parquet timestamp column stores one
-# fixed unit, so a conformant mirror rounds the fraction away. A mirror left
-# behind by an edited item is off by minutes at least.
+# Timestamp tolerance: a Parquet column stores one fixed unit, so a conformant mirror rounds the
+# fraction away, while a mirror left behind by an edited item is off by minutes.
 _MIRROR_TIME_TOL = timedelta(seconds=1)
 
 # RFC 3339: fromisoformat on Python 3.10 rejects the 'Z' suffix and any
@@ -50,8 +44,7 @@ _RFC3339 = re.compile(
 class _MirrorRows:
     """The mirror columns the comparison reads, one entry per row.
 
-    ``geometry``, ``datetimes``, and ``bboxes`` are None when the file carries
-    no such column, which is not the same as a column full of nulls.
+    A field is None when the file has no such column, unlike a column full of nulls.
     """
 
     ids: list[Any]
@@ -60,31 +53,12 @@ class _MirrorRows:
     bboxes: list[Any] | None
 
 
-def check_mirror(  # noqa: PLR0911 - guard clauses follow the documented skip conditions
+def check_mirror(  # noqa: PLR0911 - one guard per skip condition
     node: Node, key: str, files: AssetFiles, graph: CatalogGraph | None
 ) -> list[DataDefect]:
     """A mirror MUST reproduce the collection's items (PORTO-FMT-042).
 
-    formats.md, Raster § Item mirror: "the file MUST reproduce the
-    collection's items exactly at publish time — one row per item, each row
-    carrying that item's fields." Five comparisons stand in for that: the row
-    count against the item count, the two id sets against each other, and the
-    geometry, datetime, and bbox of every matched row against the item it
-    names. Geometry and datetime are what a client queries the mirror on, and
-    they are what goes stale when an item is edited and the mirror is not
-    regenerated.
-
-    Fidelity stops short of every field. stac-geoparquet is lossy by design in
-    places — its ``docs/drawbacks.md`` names the
-    defined-versus-undefined-versus-null distinction among item properties — so
-    a field-by-field equality rule would fault conformant files.
-
-    Skipped when the graph is unavailable, when the node is not a collection,
-    when the collection's items carry no ids to join on, or when it has no
-    items at all. That last case is a structural defect rather than a
-    row-level one, and ``PTL-COL-005`` owns it: a mirror on an item-less
-    collection is reported there, from metadata alone, without the data extra
-    and without reading the Parquet bytes.
+    Compares row count, ids, geometry, datetime, and bbox; stac-geoparquet loses other fields.
     """
     if graph is None or node.kind != "collection":
         return []
@@ -124,9 +98,7 @@ def _mirror_membership_defects(
 ) -> list[DataDefect]:
     """One row per item, and the two id sets equal.
 
-    The counts are compared as counts because the id sets are sets: two rows
-    sharing one id satisfy set equality, and a mirror that repeats an item is
-    not one row per item.
+    Counts are compared separately, since a repeated id still satisfies set equality.
     """
     defects: list[DataDefect] = []
     if len(rows.ids) != len(identified):
@@ -164,11 +136,7 @@ def _mirror_field_defects(
 ) -> list[DataDefect]:
     """Geometry, datetime, and bbox of each matched row against its item.
 
-    Only ids both sides carry are compared; an id on one side alone is the
-    membership defect's business. A column the file lacks is left to the rule
-    that owns it: the GeoParquet rules own a file with no geometry, and
-    ``PTL-DAT-007`` owns one with no bbox covering column. A missing datetime
-    column has no other owner, so it is reported here.
+    A missing column is left to its owning rule, except datetime, which has no other owner.
     """
     index = {value: i for i, value in enumerate(rows.ids) if isinstance(value, str)}
     off: dict[str, list[str]] = {"geometry": [], "datetime": [], "bbox": []}
@@ -231,16 +199,7 @@ def _read_mirror_rows(parquet: Any) -> _MirrorRows | None:
 def _geometry_agrees(item: Node, blob: Any) -> bool:
     """Does one mirror row's geometry reproduce the item's?
 
-    Both sides are built as shapely geometries, the mirror's from WKB and the
-    item's from GeoJSON, and compared with ``shapely.equals_exact`` within
-    ``_MIRROR_COORD_TOL``. That comparison is structural: it holds only when
-    the two agree on type, on part and ring nesting, and on vertex order, so a
-    polygon whose rings were redrawn over the same points is drift rather than
-    a match. The tolerance is there because both sides hold float64, so exact
-    equality would fault a mirror built from full-precision sources against
-    item JSON written to a fixed number of decimals. A blob shapely cannot
-    decode is left alone, because an encoding it does not know is not evidence
-    of drift; a null geometry against an item that has one is drift.
+    ``equals_exact`` within ``_MIRROR_COORD_TOL``: structure and vertex order count. Bad WKB passes.
     """
     declared = _shape(item.data.get("geometry"))
     if declared is None:
@@ -256,11 +215,7 @@ def _geometry_agrees(item: Node, blob: Any) -> bool:
 
 
 def _shape(geometry: Any) -> BaseGeometry | None:
-    """A GeoJSON geometry mapping as a shapely geometry, or None if unusable.
-
-    An empty geometry counts as unusable: a member-less collection or a
-    coordinate-less point carries nothing to compare a mirror row against.
-    """
+    """A GeoJSON geometry mapping as a shapely geometry, or None if unusable or empty."""
     if not isinstance(geometry, dict):
         return None
     try:
@@ -281,10 +236,7 @@ def _from_wkb(blob: bytes) -> BaseGeometry | None:
 def _datetime_agrees(item: Node, value: Any) -> bool:
     """Does one mirror row's timestamp reproduce the item's ``datetime``?
 
-    Both sides are normalized to UTC before the comparison, so a mirror
-    written in local time with its offset still agrees with a ``Z`` item. An
-    item whose ``datetime`` is null carries the interval in
-    ``start_datetime``/``end_datetime`` instead and has nothing to compare.
+    Both sides compare in UTC; an item with a null ``datetime`` has nothing to compare.
     """
     declared = _item_datetime(item)
     if declared is None:

@@ -11,12 +11,9 @@ from typing import Any
 
 
 class Severity(Enum):
-    """Severity of a finding.
+    """Severity of a finding: ERROR breaks a MUST, WARNING a SHOULD or an excepted MUST.
 
-    ERROR: a MUST requirement is violated; the catalog does not conform.
-    WARNING: a SHOULD requirement is violated, or a MUST with an explicit
-        spec exception (e.g. schema-URI mismatch from the root).
-    INFO: a suggestion the validator cannot fully decide from metadata.
+    INFO is a suggestion the validator cannot fully decide from metadata.
     """
 
     ERROR = "error"
@@ -33,24 +30,9 @@ def json_pointer(*tokens: str | int, prefix: str = "") -> str:
 
 @dataclass(frozen=True)
 class Finding:
-    """A single defect found in a single object.
+    """A single defect found in a single object; ``path`` is POSIX, relative to the catalog root.
 
-    Attributes:
-        rule_id: Stable identifier of the rule, e.g. ``PTL-LNK-006``.
-        severity: Severity of this finding.
-        message: Human-readable description of the defect.
-        path: POSIX path of the offending file, relative to the catalog root.
-        object_id: STAC ``id`` of the offending object, when known.
-        json_pointer: Optional locator within the file, e.g. ``/links/3/href``.
-        fix_hint: Optional suggestion for fixing the issue.
-        expected: The correct value at that location per the authoritative
-            source (e.g. the recomputed checksum, the served byte count), when
-            the rule compares two concrete values. JSON-serializable.
-        actual: What the object currently declares there. JSON-serializable.
-        data: Optional rule-specific machine-usable context for automated
-            remediation. JSON-serializable. ``expected``/``actual``/``data``
-            make findings actionable without parsing prose; note they also make
-            a Finding unhashable in practice when they hold mutable values.
+    ``expected``, ``actual``, and ``data`` are JSON-serializable; mutable ones make it unhashable.
     """
 
     rule_id: str

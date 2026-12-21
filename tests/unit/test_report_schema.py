@@ -1,4 +1,4 @@
-"""The --json report matches its published JSON Schema (issue #207)."""
+"""The --json report matches its published JSON Schema."""
 
 from __future__ import annotations
 

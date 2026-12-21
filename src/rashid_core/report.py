@@ -12,21 +12,9 @@ from rashid_core.registry import describe
 
 @dataclass(frozen=True)
 class RuleSummary:
-    """How often one check fired, and over how much of the catalog.
+    """How often one check fired at one severity, and over how many files.
 
-    A catalog that violates a per-asset rule produces one finding per asset,
-    so a large catalog can yield thousands of near-identical lines. Collapsing
-    them to a count plus the rule's description is what makes such a report
-    readable.
-
-    Attributes:
-        rule_id: Stable identifier of the check, e.g. ``PTL-AST-003``.
-        severity: Severity of the findings counted here. A check that emits at
-            two severities yields two summaries, one per severity.
-        count: Number of findings with this rule id and severity.
-        file_count: Number of distinct files those findings name.
-        description: One-line statement of what the check requires; empty when
-            the rule id is not in the registry.
+    ``description`` is the check's one-line requirement, empty when the id is not registered.
     """
 
     rule_id: str
@@ -56,10 +44,9 @@ _SEVERITY_RANK = {Severity.ERROR: 0, Severity.WARNING: 1, Severity.INFO: 2}
 
 @dataclass
 class Report:
-    """Aggregate of all findings from one validation run.
+    """Aggregate of all findings from one validation run, plus the ``passes`` that ran.
 
-    ``declared_profile`` is the Portolan schema URI the root catalog declares,
-    when it declares exactly one. ``passes`` names the passes that ran.
+    ``declared_profile`` is the Portolan schema URI the root declares, when it declares exactly one.
     """
 
     findings: list[Finding] = field(default_factory=list)
@@ -87,8 +74,7 @@ class Report:
     def by_rule(self) -> list[RuleSummary]:
         """Findings collapsed to one row per (rule id, severity), loudest first.
 
-        Rows sort by severity, then by count descending, then by rule id, so
-        the check responsible for the most findings leads the report.
+        Rows sort by severity, then count descending, then rule id.
         """
         counts: dict[tuple[str, Severity], int] = {}
         paths: dict[tuple[str, Severity], set[str]] = {}

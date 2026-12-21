@@ -57,14 +57,9 @@ def check_asset(
 
 
 def check_column_descriptions(node: Node, key: str, asset: dict[str, Any]) -> list[DataDefect]:
-    """Every ``table:columns`` entry of a data asset has a description.
+    """Every ``table:columns`` entry of a data asset has a description (PORTO-FMT-077).
 
-    formats.md, Vector Data: "Every entry in ``table:columns`` SHOULD include a
-    ``description``" (PORTO-FMT-077). A name and a type are already in the
-    Parquet footer. A mirror whose source has no descriptions notes this in the
-    collection README (PORTO-FMT-078) and still gets this warning. The check
-    is presence only: it does not detect placeholders (PORTO-FMT-079). It
-    reads no file.
+    Presence only, so placeholders pass (PORTO-FMT-079); a mirror whose README notes the gap (PORTO-FMT-078) still warns.
     """
     if "data" not in roles_of(asset):
         return []
@@ -79,13 +74,9 @@ def check_column_descriptions(node: Node, key: str, asset: dict[str, Any]) -> li
 
 
 def check_collection_column_descriptions(node: Node) -> list[DataDefect]:
-    """PTL-DAT-020 for the ``table:columns`` a collection declares on itself.
+    """PTL-DAT-020 for the ``table:columns`` a collection declares on itself (PORTO-FMT-046).
 
-    A collection with no data asset, such as one that publishes through
-    ``partition:glob`` or whose items contain the files, still documents its
-    columns on itself (PORTO-FMT-046), and the per-asset check never sees
-    them. With a data asset, that check reads the collection's columns too
-    and owns the finding.
+    Only for a collection with no data asset; otherwise the per-asset check owns the finding.
     """
     columns = node.data.get("table:columns")
     if node.kind != "collection" or not isinstance(columns, list):

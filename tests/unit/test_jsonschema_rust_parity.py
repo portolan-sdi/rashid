@@ -1,11 +1,6 @@
-"""jsonschema-rs and jsonschema must reach the same verdict on every object.
+"""jsonschema-rs and jsonschema must reach the same verdict on every bundled schema and fixture.
 
-``rashid_core._jsonschema.screened`` trusts ``jsonschema-rs`` to pass a valid
-object and only asks ``jsonschema`` about a rejected one. Where the engines
-disagree, a finding disappears (Rust passes what Python rejects) or a valid
-object costs a Python call (the reverse). These tests compile every schema
-rashid bundles with both engines and compare the verdicts over the fixture
-objects, valid and mutated.
+``_jsonschema.screened`` asks Python only about Rust rejects, so a Rust false pass hides a finding.
 """
 
 from __future__ import annotations

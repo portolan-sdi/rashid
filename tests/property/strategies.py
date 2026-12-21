@@ -1,12 +1,6 @@
 """Hypothesis strategies that generate valid Portolan catalogs.
 
-A strategy draws a :class:`CatalogPlan`, a frozen description of a tree, and
-the test writes it with :meth:`CatalogPlan.write` into a temporary directory
-it owns. Hypothesis forbids function-scoped fixtures such as ``tmp_path``
-across examples, so the plan, not the directory, is what gets drawn.
-
-Every plan writes a tree that ``validate`` reports clean, as the builder in
-``tests.conftest`` does (``tests/integration/test_validate_clean.py``).
+Strategies draw a frozen :class:`CatalogPlan`, not a directory, since Hypothesis bars ``tmp_path``.
 """
 
 from __future__ import annotations
@@ -20,14 +14,12 @@ from hypothesis import strategies as st
 from tests.conftest import CatalogBuilder, mirror_providers, mutate_json
 from tests.property.permitted import mirror_links
 
-# core.md, Collection IDs: lowercase [a-z0-9_-], starting with a letter, and
-# unique across the tree (PORTO-CORE-016). Sub-catalog and item directories
-# reuse the same alphabet so every id is also a safe directory name.
+# core.md, Collection IDs (PORTO-CORE-016): unique, lowercase [a-z0-9_-], starting with a letter.
+# Sub-catalog and item directories reuse the alphabet, so every id is a safe directory name.
 _IDS = st.from_regex(r"[a-z][a-z0-9_-]{0,11}", fullmatch=True)
 
-# core.md, Human-Readable Titles (PORTO-CORE-038, PORTO-CORE-040): words of
-# letters and digits, any script, separated by spaces. A single word is not a
-# slug; only a run joined by "_" or "." is.
+# core.md, Human-Readable Titles (PORTO-CORE-038, PORTO-CORE-040): space-separated words of
+# letters and digits, any script; only a run joined by "_" or "." is a slug.
 _LETTERS = st.characters(categories=("Lu", "Ll", "Lo"), include_characters="0123456789")
 _WORD = st.text(alphabet=_LETTERS, min_size=1, max_size=8)
 _TITLES = st.lists(_WORD, min_size=1, max_size=3).map(" ".join)
@@ -61,9 +53,8 @@ class CatalogPlan:
         return written
 
     def _fill(self, builder: CatalogBuilder) -> None:
-        # PORTO-CORE-057 asks every catalog whose collections are all mirrors
-        # for an 'updated' field; an 'updated' on any catalog is plain STAC
-        # common metadata, so every catalog records one.
+        # PORTO-CORE-057 wants 'updated' on all-mirror catalogs; it is plain STAC common
+        # metadata elsewhere, so every catalog records one.
         builder.overrides["updated"] = _SYNCED
         for plan in self.collections:
             overrides: dict[str, Any] = {}
@@ -91,10 +82,10 @@ class CatalogPlan:
 
 @st.composite
 def catalogs(draw: st.DrawFn, *, min_items: int = 0, max_depth: int = 1) -> CatalogPlan:
-    """A valid catalog: a root with one to three collections and up to two
-    sub-catalogs (PORTO-CORE-003 lets catalogs nest), each nesting at most
-    ``max_depth`` levels. The first root collection has at least ``min_items``
-    items, so a breaker can count on one being there."""
+    """A valid catalog: a root with one to three collections and up to two sub-catalogs.
+
+    Nesting stops at ``max_depth`` (PORTO-CORE-003); the first collection has ``min_items`` items.
+    """
     ids = iter(draw(st.lists(_IDS, min_size=40, max_size=40, unique=True)))
 
     def collection(min_count: int) -> CollectionPlan:

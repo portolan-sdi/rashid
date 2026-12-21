@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import subprocess
 import tomllib
@@ -229,6 +230,32 @@ def test_jscpd_hook_runs_in_the_ci_commit_stage() -> None:
     assert (ROOT / ".github/workflows/reusable-python-ci.yml").is_file()
     assert "pytest -n 8" in ci["jobs"]["ci"]["with"]["test-command"]
     assert ci["jobs"]["ci"]["with"]["sync-args"] == "--all-packages --all-extras"
+
+
+def test_check_comments_hook_runs_in_the_commit_stage() -> None:
+    config = yaml.safe_load((ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8"))
+    (hook,) = [
+        hook for repo in config["repos"] for hook in repo["hooks"] if hook["id"] == "check-comments"
+    ]
+    assert hook["entry"] == "uv run python scripts/check_comments.py"
+    assert hook["language"] == "system"
+    assert hook.get("pass_filenames", True) is True
+    assert hook["stages"] == ["pre-commit"]
+    covered = re.compile(hook["files"])
+    excluded = re.compile(hook["exclude"])
+    for path in (
+        "src/rashid_core/api.py",
+        "tests/unit/test_api.py",
+        "scripts/gate_selftest.py",
+        "pyproject.toml",
+        "meta/rashid/pyproject.toml",
+        ".pre-commit-config.yaml",
+        ".github/workflows/spec-sync.yml",
+    ):
+        assert covered.search(path), path
+        assert not excluded.search(path), path
+    assert not covered.search("docs/development.md")
+    assert excluded.search("tests/fixtures/reference-catalog/x.py")
 
 
 def test_ci_runs_the_gate_selftest_on_linux() -> None:

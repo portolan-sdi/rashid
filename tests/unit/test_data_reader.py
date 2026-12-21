@@ -1,8 +1,6 @@
-"""Unit tests for the asset reader — local resolution and HTTPS reads.
+"""Unit tests for the asset reader: href classification, local streaming, HTTP fallbacks.
 
-Remote reads go to a local HTTPS server (``tests._https``), so these need no
-network. They cover href classification, local streaming, and the HTTP
-range/stream fallbacks the remote path relies on.
+Remote reads go to a local HTTPS server (``tests._https``), so these need no network.
 """
 
 from __future__ import annotations

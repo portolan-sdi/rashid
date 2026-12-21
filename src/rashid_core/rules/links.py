@@ -25,8 +25,7 @@ _REQUIRED_LINK_TARGETS = {
 }
 
 # core.md, Catalog Logo: the media types a browser renders in an <img> element.
-# A client drops an icon whose media type it does not recognize, so an icon
-# outside this set renders nowhere even when the link itself is well formed.
+# A client drops an icon with any other media type, even when the link is well formed.
 ICON_MEDIA_TYPES = frozenset(
     {
         "image/apng",
@@ -43,10 +42,7 @@ ICON_MEDIA_TYPES = frozenset(
 def _icon_links(node: Node) -> Iterable[tuple[int, dict[str, Any]]]:
     """Every rel:'icon' link on the node, with its index in the links array.
 
-    core.md scopes publishing a logo to the root catalog, but says nothing to
-    forbid one elsewhere, and STAC Browser renders a per-entity icon on
-    collection and item cards. So the rules below constrain any icon link they
-    find rather than only the root's.
+    Not only the root's: STAC Browser renders icons on collection and item cards too.
     """
     for index, link in indexed_links_of(node):
         if link.get("rel") == "icon":
@@ -56,10 +52,7 @@ def _icon_links(node: Node) -> Iterable[tuple[int, dict[str, Any]]]:
 class RequiredLinksRule(Rule):
     """Every object carries its required structural links.
 
-    The root of an alternate-language tree is exempt from ``parent``, the same
-    way the catalog's own root is. core.md, Alternate-Language Trees: each
-    tree keeps its own root catalog with no ``parent`` link, and a validator
-    does not report that as a failure.
+    An alternate-language tree's root needs no ``parent``, like the catalog root (core.md).
     """
 
     id = "PTL-LNK-001"
@@ -88,12 +81,7 @@ class RequiredLinksRule(Rule):
 class ChildLinkCompletenessRule(Rule):
     """A child or item link exists for every object the node contains.
 
-    An alternate-language tree sits in a subdirectory, so the walk that builds
-    the graph reads its root catalog as an object the catalog contains. core.md,
-    Alternate-Language Trees says otherwise: a translation stays outside the
-    containment tree, and a validator does not report the missing ``child``
-    link as a failure. :meth:`CatalogGraph.translation_roots` names the objects
-    that carve-out covers.
+    Translation roots sit in subdirectories but stay outside containment, so they are skipped.
     """
 
     id = "PTL-LNK-002"
@@ -116,9 +104,8 @@ class ChildLinkCompletenessRule(Rule):
                 elif target is not None:
                     linked.add(target.path)
         if unjudged:
-            # An absolute child or item link with no published base to map it
-            # onto the tree may well point at a contained object, so a
-            # missing-link finding here would be a guess. Report nothing.
+            # With no published base, an absolute child or item link may point at a contained
+            # object, so a missing-link finding would be a guess.
             return
         for expected in expected_links(graph, node):
             if expected.rel not in ("child", "item") or expected.target.path in linked:
@@ -204,27 +191,7 @@ def _wrong_target(node: Node, graph: CatalogGraph, rel: str, target: Node) -> st
 class LinkResolutionRule(Rule):
     """Link and asset hrefs use IRI-reference syntax (RFC 3987); structural links resolve.
 
-    Syntax is checked before resolving targets, including hrefs on links
-    whose targets this pass cannot judge.
-
-    A relative href resolves against the file tree directly. An absolute
-    href resolves through the published base the root self link names
-    (PORTO-CORE-081); without that base the pass cannot judge it and stays
-    quiet, since the spec permits absolute links.
-
-    core.md, Links requires each link to resolve to "the correct object",
-    which for an item's rel:'collection' link is the collection that encloses
-    it. That is not always its direct parent. core.md, Core Structure allows
-    "a catalog ... below a collection to organize its items", and in that
-    layout an item's parent is the organizing catalog while its collection
-    link points at the collection above. The check therefore compares the
-    target against the nearest collection ancestor, not the direct parent.
-
-    A ``root`` link is judged against the root of the language tree the object
-    sits in. core.md, Alternate-Language Trees: each tree keeps its own root
-    catalog, and that is what the tree's own ``root`` links point at, so a
-    translated object pointing at the catalog's primary root would be the
-    error here rather than the fix.
+    ``collection`` targets the nearest collection ancestor; ``root``, its language tree's root.
     """
 
     id = "PTL-LNK-006"
@@ -272,9 +239,8 @@ class LinkResolutionRule(Rule):
                 continue  # The syntax finding above names this exact href.
             judgeable, target = graph.resolve_structural_link(node, href)
             if not judgeable:
-                # The spec permits absolute structural links, and without a
-                # published base from a root self link this pass cannot say
-                # what the URL points at. It leaves the link unreported.
+                # The spec permits absolute structural links; without a published base from
+                # the root self link (PORTO-CORE-081) this pass cannot judge one.
                 continue
             if target is None:
                 message, hint = _unresolved_message(node, graph, rel, href)
@@ -387,16 +353,7 @@ class IconRelativeHrefRule(Rule):
 class ContainmentStaysInLanguageRule(Rule):
     """A child or item link does not reach into an alternate-language tree.
 
-    core.md, Alternate-Language Trees: a translated tree stays outside the
-    containment tree, so the catalog must not reach its objects through a
-    ``child`` or ``item`` link. A publisher who links the translation as a
-    child instead of an alternate gets two catalogs of the same data in a
-    client's tree, one of them in a language the reader did not ask for.
-
-    This rule covers links into a translated tree only. A translated
-    collection that links back to an item in the source tree is not reported
-    here. PTL-LNK-006 reports it, because the link must point to an item the
-    collection contains.
+    Links out of a translated tree into the source tree are PTL-LNK-006's.
     """
 
     id = "PTL-LNK-010"

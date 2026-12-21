@@ -1,10 +1,5 @@
-# Daily security audit — notification layer, zero secrets required.
-#
-# Philosophy (same as portolan-cli): separate GATE (the security job in the
-# shared reusable-python-ci.yml blocks PRs) from NOTIFICATION (this workflow
-# manages a tracking issue).
-# Fix PRs come from Dependabot (dependabot.yml + auto-merge), so no bot PAT
-# is needed here.
+# Daily security audit that only notifies, through a tracking issue, and needs no secrets.
+# The security job in reusable-python-ci.yml gates PRs; Dependabot opens the fix PRs.
 name: Security Audit
 
 on:

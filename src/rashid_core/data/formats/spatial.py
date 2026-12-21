@@ -26,9 +26,8 @@ _PMTILES_HEADER_BYTES = 127
 _BBOX_2D = 4
 _BBOX_3D = 6
 
-# Intermediate points per bbox edge when reprojecting. A projected rectangle's
-# edges curve in WGS84, and their extremes usually fall between the corners, so
-# every edge is walked rather than sampled at its ends.
+# Points per bbox edge when reprojecting: a projected edge curves in WGS84 and its extremes
+# usually fall between the corners.
 _DENSIFY_PTS = 21
 
 
@@ -36,9 +35,7 @@ _DENSIFY_PTS = 21
 class _EpsgDeclaration:
     """A ``proj:epsg`` value and the document node that declares it.
 
-    ``pointer`` is ``None`` when the asset declares the value itself. Otherwise
-    the asset inherits it from the enclosing collection or item, and ``pointer``
-    locates the single field that governs every asset on that object.
+    ``pointer`` is ``None`` when the asset declares it; else it locates the inherited field.
     """
 
     value: int
@@ -52,26 +49,16 @@ class Geo:
     bbox: list[float] | None
     epsg: int | None
     crs: Any | None  # pyproj CRS, when EPSG alone doesn't capture it
-    # Whether ``bbox`` is the tight envelope of the data or merely contains it.
-    # A geometry column's bbox is tight, so the data reaches every edge; a raster
-    # grid only contains its data, and a nodata collar can be wide.
+    # Whether ``bbox`` is tight to the data (a geometry column) or only contains it (a raster
+    # grid, whose nodata collar can be wide).
     tight: bool = True
 
 
 @dataclass(frozen=True)
 class Wgs84Bounds:
-    """Where the WGS84 envelope of an asset's data must lie.
+    """Where the WGS84 envelope of an asset's data must lie: inside ``outer``, around ``inner``.
 
-    ``outer`` contains that envelope. ``inner``, when known, is contained by it,
-    so together they pin each side from opposite directions. A bracket is the
-    most a header-only check can say about a projected asset: under a non-affine
-    projection the native rectangle maps to a curved quadrilateral, whose
-    bounding box is a strict superset of the envelope of the data inside it, so
-    neither box alone is the answer. An unprojected asset has no distortion to
-    absorb and the two boxes coincide.
-
-    ``inner`` is ``None`` when the native bbox was not tight to begin with, which
-    leaves plain containment in ``outer`` as the only sound assertion.
+    A header-only check can only bracket a projected asset; ``inner`` is None for a loose bbox.
     """
 
     outer: list[float]
@@ -124,14 +111,7 @@ def check_collection_extent(
 def epsg_defect(node: Node, key: str, declared: _EpsgDeclaration, actual: int) -> DataDefect:
     """Fault the document node that carries the declaration, not its inheritor.
 
-    An asset that declares its own ``proj:epsg`` and contradicts its own bytes
-    is faulted on the asset: the two claims are about the same object, and only
-    the publisher knows which one is true. A value inherited from the enclosing
-    collection or item is faulted where it is written, and the message says the
-    assets inherit it, because the field an editor must change is that one and
-    the asset the reader was sent to holds no ``proj:epsg`` at all. The file's
-    own spatial metadata settles the inherited case, so ``expected`` carries the
-    CRS the bytes declare and ``actual`` the stale value in the document.
+    Inherited values are faulted where written; ``expected`` is the file CRS, ``actual`` the field.
     """
     if declared.pointer is None:
         return DataDefect(
@@ -239,12 +219,7 @@ def wgs84_bounds(geo: Geo) -> Wgs84Bounds | None:
 def _inner_bounds(transformer: Transformer, bbox: list[float]) -> list[float] | None:
     """The largest box the reprojected envelope is guaranteed to *contain*.
 
-    A native bbox is tight, so some geometry touches each of its four edges.
-    Reprojecting one edge therefore pins one side of the true envelope from the
-    inside: the touching point's longitude is at most that edge's largest
-    longitude, so the envelope's own minimum longitude is at most that too, and
-    symmetrically for the other three sides. Taking the tightest such bound over
-    all four edges holds however the projection reorients the rectangle.
+    Each edge of a tight native bbox touches data, so its reprojection pins one side from inside.
     """
     minx, miny, maxx, maxy = bbox[:4]
     steps = [i / (_DENSIFY_PTS + 1) for i in range(_DENSIFY_PTS + 2)]
@@ -271,10 +246,7 @@ def _inner_bounds(transformer: Transformer, bbox: list[float]) -> list[float] | 
 def bbox_within(declared: list[float], bounds: Wgs84Bounds) -> bool:
     """Does a declared bbox sit inside the bracket, side by side?
 
-    Every side must land inside ``outer``. When ``inner`` is known each side must
-    also reach at least that far, which is what keeps an under-declared bbox
-    detectable; where the two boxes coincide the pair collapses to plain equality
-    within the tolerance.
+    Each side lies within ``outer`` and reaches ``inner`` when known, so under-declaring is caught.
     """
     minx, miny, maxx, maxy = declared[:4]
     west, south, east, north = bounds.outer
@@ -311,9 +283,7 @@ def declared_bbox(node: Node) -> list[float] | None:
 def declared_epsg(node: Node, asset: dict[str, Any]) -> _EpsgDeclaration | None:
     """Find the ``proj:epsg`` an asset is governed by, and where it is written.
 
-    The asset's own value wins, then the enclosing object's ``properties``, then
-    its document root. The two outer sources are inherited: one field governs
-    every asset on the object, and that field is the one an editor changes.
+    The asset's own value wins, then the object's ``properties``, then its document root.
     """
     sources: tuple[tuple[Any, str | None], ...] = (
         (asset, None),

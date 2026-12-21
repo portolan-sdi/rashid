@@ -1,9 +1,6 @@
 """Required-file rules (spec: core.md, Core Structure / AGENTS.md / README.md).
 
-Existence, linkage, and the README content minimum. core.md, README.md: "The
-`README.md` MUST contain at minimum a title, description, license, and data
-provenance." The graph reads README text on demand because README.md is not
-a STAC object.
+Existence, linkage, and README content; the graph reads README text on demand, as it is not STAC.
 """
 
 from __future__ import annotations
@@ -20,9 +17,8 @@ _REQUIRED = ("AGENTS.md", "README.md")
 
 # A Markdown heading of any level — the README's title.
 _HEADING = re.compile(r"(?m)^#{1,6}\s+\S")
-# Heuristic markers for the license and data-provenance mentions the spec
-# requires. Substring matches on the casefolded text, so "Licensed under",
-# "data sources", "Provenance:" all count.
+# Heuristic license and provenance markers, matched as substrings of the casefolded text,
+# so "Licensed under", "data sources", and "Provenance:" all count.
 _LICENSE_MARKERS = ("license", "licence", "spdx")
 _PROVENANCE_MARKERS = ("provenance", "source", "produced", "derived", "origin", "collected")
 
@@ -106,11 +102,7 @@ class ReadmeLinkRule(Rule):
 class ReadmeContentRule(Rule):
     """README.md carries actual content: non-empty, with a title heading.
 
-    core.md, README.md: "The `README.md` MUST contain at minimum a title,
-    description, license, and data provenance." The machine-decidable core of
-    that MUST is checked here: an empty or whitespace-only README, or one with
-    no Markdown heading (no title), cannot satisfy it. The license and
-    provenance mentions are heuristic and live in PTL-FIL-005.
+    This is the decidable core of core.md's README MUST; PTL-FIL-005 checks license and provenance.
     """
 
     id = "PTL-FIL-004"
@@ -142,13 +134,7 @@ class ReadmeContentRule(Rule):
 class ReadmeSectionsRule(Rule):
     """README.md mentions the license and the data's provenance.
 
-    The same content MUST as PTL-FIL-004, but whether prose "contains a
-    license" or "contains data provenance" is only heuristically decidable
-    (keyword markers on the text), and heuristics misfire — so, like
-    PTL-TTL-002, this defaults to WARNING; use a severity override to promote
-    it. Scoped to collections: license and provenance are properties of the
-    data, and the reference catalog's organizing sub-catalogs legitimately
-    describe structure, not licensing.
+    Keyword matching misfires, so this warns, like PTL-TTL-002; it covers collections only.
     """
 
     id = "PTL-FIL-005"

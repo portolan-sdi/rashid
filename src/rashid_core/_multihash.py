@@ -1,9 +1,6 @@
-"""Multihash well-formedness checking.
+"""Multihash well-formedness checking (https://github.com/multiformats/multihash).
 
-A multihash is ``varint(code) + varint(digest length) + digest``, hex-encoded
-(https://github.com/multiformats/multihash). This module only checks that a
-string decodes as one; verifying the digest against file bytes is a data-pass
-job, so no hashing happens here and no dependency is needed.
+It checks only that a string decodes as one; digest verification is the data pass's job.
 """
 
 from __future__ import annotations
@@ -43,12 +40,9 @@ def _read_varint(data: bytes, offset: int) -> tuple[int, int] | None:
 
 
 def decode_multihash(value: object) -> tuple[int, bytes] | None:
-    """Decode a hex multihash into ``(hash-function code, digest bytes)``.
+    """Decode a hex multihash into ``(hash-function code, digest bytes)``, e.g. ``0x12`` sha2-256.
 
-    Returns None when ``value`` is not a hex string that decodes as a complete
-    multihash. The code names the hash function (e.g. ``0x12`` = sha2-256); the
-    data pass maps it to a hashlib algorithm to verify the digest against the
-    asset's bytes.
+    None when ``value`` is not a hex string that decodes as a complete multihash.
     """
     if not isinstance(value, str) or not value:
         return None
@@ -71,15 +65,9 @@ def decode_multihash(value: object) -> tuple[int, bytes] | None:
 
 
 def encode_multihash(code: int, digest: bytes) -> str:
-    """Encode a hash-function code and digest as a hex multihash.
+    """Encode a hash-function code and digest as a hex multihash, the inverse of decode.
 
-    This is the inverse of :func:`decode_multihash`, for tools that write
-    ``file:checksum`` rather than check it. The usual call passes
-    :data:`SHA2_256` and the output of ``hashlib.sha256(...).digest()``.
-
-    Raises:
-        ValueError: When ``code`` is negative or ``digest`` is empty. Neither
-            decodes again, and encoding one would write an invalid checksum.
+    Raises ValueError for a negative ``code`` or empty ``digest``, which would not decode again.
     """
     if code < 0:
         raise ValueError(f"hash-function code must be non-negative, got {code}")

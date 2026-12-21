@@ -568,8 +568,7 @@ def test_duplicate_id_is_flagged_once_on_the_later_collection(catalog: CatalogBu
 def test_a_collection_keeps_its_id_in_every_language(catalog: CatalogBuilder) -> None:
     """core.md, Alternate-Language Trees: one object repeated across trees keeps one ID.
 
-    The shared ID is what lets a client match a collection to its translations,
-    so reporting it as a duplicate would push publishers into breaking the match.
+    The shared ID lets a client match a collection to its translations, so it is no duplicate.
     """
     report = validate(write_language_trees(catalog))
     assert findings_for(report, "PTL-COL-003") == []

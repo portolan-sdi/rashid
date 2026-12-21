@@ -43,11 +43,9 @@ _MARKDOWN = "text/markdown"
 
 @dataclass(frozen=True)
 class SidecarLinkGap:
-    """One reason a link to a sidecar Markdown file does not conform.
+    """One reason a link to a sidecar Markdown file does not conform, as finding fields.
 
-    The fields are the ones a finding carries. ``json_pointer`` names the
-    ``links`` array when no link has the relation, or else the field of the
-    link at fault.
+    ``json_pointer`` names the ``links`` array when no link has the relation, else the bad field.
     """
 
     message: str
@@ -110,18 +108,9 @@ def _points_at_sibling(node: Node, graph: CatalogGraph, link: dict[str, Any], ta
 def sidecar_link_gaps(
     graph: CatalogGraph, node: Node, *, rel: str, target: str
 ) -> tuple[SidecarLinkGap, ...]:
-    """Why the node's ``rel`` link to the sibling file ``target`` does not conform.
+    """Why the node's ``rel`` link to sibling ``target`` does not conform (PTL-FIL-002, PTL-FIL-003).
 
-    PTL-FIL-002 and PTL-FIL-003 report these gaps. The link conforms when it
-    is relative, has the type ``text/markdown``, and resolves to ``target`` in
-    the node's own directory, and that file exists. STAC allows several links
-    under one rel, and a collection can point ``describedby`` at a data
-    dictionary next to its README. So one conforming link is enough, and the
-    result is then empty.
-
-    When no link conforms, the gaps name one link: the link that comes
-    closest to the required one. A fixer must not rewrite a foreign link, so
-    the other candidates get no blame.
+    One relative ``text/markdown`` link to the existing sibling passes; else the closest is blamed.
     """
     matches = [(index, link) for index, link in indexed_links_of(node) if link.get("rel") == rel]
     if not matches:
@@ -197,10 +186,9 @@ def https_alternate(asset: dict[str, Any]) -> str | None:
 
 
 def read_target(asset: dict[str, Any]) -> str | None:
-    """The href a client reads the asset through.
+    """The href a client reads the asset through, or None.
 
-    A relative or https href as declared; for another scheme, such as ``s3``,
-    the https alternate that PORTO-CORE-087 requires; None when there is none.
+    A relative or https href as declared; another scheme's https alternate (PORTO-CORE-087).
     """
     href = asset.get("href")
     if not isinstance(href, str) or not href:
@@ -262,7 +250,7 @@ def asset_refers_to_self(node: Node, href: str, graph: CatalogGraph | None = Non
 
 
 # Column names that identify geometry. ``shape`` is the Esri default and
-# ``wkb_*`` (for example ``wkb_geometry``) the GDAL/OGR default (#334).
+# ``wkb_*`` (for example ``wkb_geometry``) the GDAL/OGR default.
 _GEOMETRY_COLUMN_NAMES = frozenset({"geometry", "geom", "geography", "geog", "shape"})
 _GEOMETRY_COLUMN_PREFIX = "wkb_"
 
@@ -301,11 +289,9 @@ def binary_columns(columns: list[dict[str, Any]]) -> list[str]:
 
 
 def column_geometry(columns: list[dict[str, Any]]) -> bool | None:
-    """What a declared column list says about geometry.
+    """What a declared column list says about geometry: True, False if excluded, else None.
 
-    True when a column is positively geometry. False only when the list
-    excludes geometry. None when no column is named as geometry but a binary
-    column can hold WKB, because only the file's ``geo`` metadata can say.
+    None when only a binary column could hold WKB, which only the file's ``geo`` metadata settles.
     """
     if names_a_geometry_column(columns):
         return True
@@ -329,15 +315,9 @@ def declared_columns(
 def declares_geometry(
     node: Node, asset: dict[str, Any] | None = None, collection: Node | None = None
 ) -> bool | None:
-    """Read table geometry evidence from the node, its properties, and its assets.
+    """Read table geometry evidence from the node, its properties, and its assets (not ``source``).
 
-    With an asset, read only that asset and its owner/collection declarations;
-    otherwise read all non-source assets. Source columns describe upstream
-    data rather than what the collection publishes. A ``table:primary_geometry``
-    name or a geometry column takes precedence over a negative column list.
-    False means the declared columns exclude geometry. None means the metadata
-    cannot decide: no primary geometry and no column list was declared, or
-    the only possible geometry is a binary column (see :func:`column_geometry`).
+    Positive evidence beats a negative column list; None means the metadata cannot decide.
     """
     for holder in table_declarations(node, asset, collection):
         primary = holder.get("table:primary_geometry")
@@ -350,11 +330,9 @@ def declares_geometry(
 def table_declarations(
     node: Node, asset: dict[str, Any] | None = None, collection: Node | None = None
 ) -> Iterator[dict[str, Any]]:
-    """Table metadata holders; no asset means all non-source assets.
+    """Table metadata holders: the asset and its object, or all non-source assets when none given.
 
-    An explicit asset limits the declarations to that asset and its object.
-    Geometry applicability also accepts empty column lists as negative evidence;
-    column documentation requires a nonempty list instead.
+    Geometry treats an empty column list as negative evidence; column docs need a nonempty one.
     """
     holders: list[dict[str, Any]] = [node.data]
     properties = node.data.get("properties")
@@ -402,9 +380,7 @@ def column_names(columns: list[dict[str, Any]]) -> set[str]:
 def is_stac_item_schema(columns: list[dict[str, Any]]) -> bool:
     """Whether a column list is the stac-geoparquet item schema.
 
-    The list must name every column in :data:`STAC_ITEM_COLUMNS` and at least
-    one in :data:`STAC_ONLY_COLUMNS`. A spatial table of features meets
-    neither half, so the pair separates an item index from ordinary data.
+    It names all of :data:`STAC_ITEM_COLUMNS` and one of :data:`STAC_ONLY_COLUMNS`.
     """
     names = column_names(columns)
     return names >= STAC_ITEM_COLUMNS and bool(STAC_ONLY_COLUMNS & names)
@@ -413,21 +389,15 @@ def is_stac_item_schema(columns: list[dict[str, Any]]) -> bool:
 def marks_stac_items(columns: list[dict[str, Any]]) -> bool:
     """Whether a column list carries ``assets`` or ``stac_version``.
 
-    Weaker than :func:`is_stac_item_schema`, and useful only beside another
-    signal. A publisher who writes one of these two names describes STAC rows.
+    Weaker than :func:`is_stac_item_schema`, so useful only beside another signal.
     """
     return bool(STAC_ITEM_MARKER_COLUMNS & column_names(columns))
 
 
 def stac_item_columns(node: Node, asset: dict[str, Any]) -> tuple[ColumnScope, bool] | None:
-    """Where the asset's column list comes from, and whether it holds STAC rows.
+    """``(scope, full item schema?)`` for the asset's column list, or None without STAC rows.
 
-    Returns ``("asset", ...)`` when the asset declares its own list, and
-    ``("object", ...)`` when the list comes from the object or its properties.
-    An asset-local list wins: one list on a collection applies to every
-    Parquet asset of that collection, so it cannot say which file holds the
-    items. The second value is True for the full item schema and False when
-    only ``assets`` or ``stac_version`` appears. None means neither.
+    An asset-local list wins: an object-level list covers every Parquet asset and names no file.
     """
     own = asset.get("table:columns")
     if isinstance(own, list) and own:
@@ -446,13 +416,9 @@ def _item_column_verdict(
 
 
 def mirror_assets(node: Node) -> list[tuple[str, str, dict[str, object]]]:
-    """The node's item-mirror assets, found by role or href.
+    """The node's item-mirror assets, found by role or by filename, never by key.
 
-    Role is the normative signal, but a producer that gets the role wrong
-    still means the asset as a mirror, and PTL-MIR-002 should say so rather
-    than treat it as an unrelated Parquet file. The filename is the other way
-    the same intent shows up. The asset key has no signal: the
-    stac-geoparquet spec names none, so the producer chooses it.
+    A wrong role still means a mirror, so PTL-MIR-002 reports it; stac-geoparquet names no key.
     """
     return [entry for entry in assets_of(node) if is_mirror_asset(entry[2])]
 
@@ -460,9 +426,7 @@ def mirror_assets(node: Node) -> list[tuple[str, str, dict[str, object]]]:
 def is_mirror_asset(asset: dict[str, object]) -> bool:
     """Whether one asset is an item mirror rather than collection data.
 
-    The data pass uses this to route a mirror through its agreement check
-    (``PORTO-FMT-042``) on top of the GeoParquet requirements that bind it
-    like any other spatial table (``PORTO-FMT-043``).
+    The data pass routes a mirror through ``PORTO-FMT-042`` on top of ``PORTO-FMT-043``.
     """
     href = asset.get("href")
     return MIRROR_ROLE in roles_of(asset) or (
@@ -532,12 +496,7 @@ ABSENT = object()
 class ClassList:
     """One ``classification:classes`` array and the band facts that bind it.
 
-    ``nodata`` is the band's own value, or the enclosing asset's when the
-    band leaves it out, as STAC 1.1 inherits it. ``ABSENT`` marks a value
-    declared at neither level. ``band_field`` and
-    ``band_index`` locate the band in its asset's band list, so the data pass
-    can pair it with the band of the same position in the file; both are None
-    for a list declared outside a band list.
+    ``nodata`` inherits the asset's (STAC 1.1) or is ``ABSENT``; band locators are None off-band.
     """
 
     pointer: str
@@ -561,8 +520,7 @@ class ClassList:
 def asset_class_lists(pointer: str, asset: dict[str, Any]) -> list[ClassList]:
     """Every class list on one asset: its own, and each band's.
 
-    A legacy ``raster:bands`` list is left out where it mirrors a list in
-    ``bands`` or, for the asset's only band, on the asset.
+    A legacy ``raster:bands`` list is skipped where it mirrors ``bands`` or a one-band asset.
     """
     nodata = asset.get("nodata", ABSENT)
     found: list[ClassList] = []

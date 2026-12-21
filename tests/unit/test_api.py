@@ -1,8 +1,6 @@
-"""Tests for the rashid_core.api surface.
+"""Tests for the rashid_core.api surface: what it exports and where each export resolves.
 
-These tests check what the module exports and that each export still
-resolves to its implementation. The behaviour of each helper is tested in
-the module that defines it.
+Each helper's behaviour is tested in the module that defines it.
 """
 
 from __future__ import annotations
@@ -27,8 +25,8 @@ from tests.conftest import CatalogBuilder
 
 pytestmark = pytest.mark.unit
 
-# Every exported name, paired with the module that defines it. This catches
-# a re-export that no longer resolves to its implementation.
+# Every exported name, paired with the module that defines it, so a stale
+# re-export fails here.
 EXPORTS = {
     "CatalogGraph": "rashid_core.catalog",
     "ExpectedLink": "rashid_core.catalog",

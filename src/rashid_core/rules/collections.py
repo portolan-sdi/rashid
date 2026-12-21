@@ -1,19 +1,6 @@
-"""Collection-modeling rules (spec: core.md, Core Structure / Collections /
-Single-File Collections / Raster Collections).
+"""Collection-modeling rules (spec: core.md, Core Structure, Collections, Raster Collections).
 
-A collection holding one data file MUST expose that file as a collection-level
-asset, with no item directory and no item JSON (core.md:139-141). The tabular
-section restates the same requirement for Parquet (formats.md:163-166). The
-check is structural: one item wrapping the collection's only data asset is the
-shape the spec rules out.
-
-Raster Collections turns the same structural question the other way round: a
-collection of several scenes MUST carry each scene's COG on an item rather than
-on the collection.
-
-Collections are also leaves: "collections MUST be one level deep, containing
-only items or assets, never nested collections" (core.md, Core Structure), and
-their IDs follow naming conventions (core.md, Collections).
+One data file sits at collection level, several scenes sit on items, and collections never nest.
 """
 
 from __future__ import annotations
@@ -31,37 +18,22 @@ _HAS_DATA_ASSET = "has-data-asset"
 _NO_DATA_ASSET = "no-data-asset"
 _UNKNOWN = "unknown"
 
-# core.md, Collections: "Collection IDs SHOULD contain only lowercase letters,
-# numbers, hyphens, and underscores, start with a letter". A nested collection's
-# ID is a POSIX path (e.g. environment/air-quality), so each path segment is
-# held to the convention.
+# core.md, Collections: IDs SHOULD use lowercase letters, digits, hyphens, and underscores, and
+# start with a letter. A nested collection's ID is a POSIX path, so each segment is checked.
 _ID_SEGMENT = re.compile(r"^[a-z][a-z0-9_-]*$")
 
-# PORTO-CORE-071 binds a collection "holding multiple raster scenes". One
-# stray file is a leftover, not a scene-modeling violation, and a lone COG is
-# a collection-level asset by PORTO-CORE-072.
+# PORTO-CORE-071 binds a collection "holding multiple raster scenes": one stray file is a
+# leftover, and a lone COG is a collection-level asset by PORTO-CORE-072.
 _MIN_SCENES = 2
 
-# Scene counting uses raster intent rather than an already-correct COG type.
-# Portolan requires primary raster data to be COG, but a bad declaration must
-# not hide the scene-modeling defect. PTL-AST-006 owns the media-type finding.
+# Scenes count by raster intent, not a correct COG type, so a bad type cannot hide the defect.
+# PTL-AST-006 owns the media-type finding.
 
 
 class SingleFileCollectionRule(Rule):
     """A collection's only data file belongs at collection level, not in an item.
 
-    Fires on the narrow shape the spec names: one item, one data asset on it,
-    and nothing carrying the ``data`` role on the collection itself. Anything
-    wider — several items, several data assets, a collection that already
-    exposes its data — is a legitimate multi-file collection and is left alone,
-    so multi-scene raster collections stay clean whichever way
-    portolan-sdi/portolan-spec#73 settles item-level raster modeling.
-
-    Partitioned collections are exempt: they MAY represent each partition as an
-    item (core.md:187-189), so a one-partition collection is a modeling choice
-    the spec permits rather than a violation. A collection whose own assets are
-    missing ``roles`` is also skipped, since roles are what identify the data
-    asset and ``PTL-AST-001`` already reports the gap.
+    Fires on one item with one data asset; partitioned and roleless collections are exempt.
     """
 
     id = "PTL-COL-001"
@@ -96,31 +68,9 @@ class SingleFileCollectionRule(Rule):
 
 
 class RasterSceneItemRule(Rule):
-    """Scene COGs belong on items; only a lone COG sits at collection level.
+    """Scene COGs belong on items; only a lone COG sits at collection level (PORTO-CORE-071/072).
 
-    core.md, Raster Collections: "A collection holding multiple raster scenes
-    MUST model each scene as an item carrying its COG as an item-level asset;
-    scene COGs MUST NOT be listed as collection-level assets"
-    (``PORTO-CORE-071``), and "A collection holding a single COG follows the
-    single-file rule above: it MUST expose that COG as a collection-level asset
-    with no item directory" (``PORTO-CORE-072``).
-
-    Two shapes are wrong, and both put a scene COG on the collection:
-
-    - two or more COG data assets on the collection — a multi-scene collection
-      flattened into one asset list, where per-scene footprints and acquisition
-      times have nowhere to live;
-    - one COG on the collection alongside items that carry COGs of their own —
-      a multi-scene collection with one scene left behind at collection level,
-      which is also the item directory ``PORTO-CORE-072`` rules out for the
-      single-COG case.
-
-    The complementary shape — a lone COG wrapped in the collection's only item,
-    with nothing at collection level — is ``PTL-COL-001``'s, which fires for any
-    data format; this rule stays off it so the two never double-report. A
-    collection whose only COG sits at collection level with no raster items is
-    exactly what ``PORTO-CORE-072`` prescribes, and a collection whose scenes
-    all live on items carries no collection-level COG at all: both stay clean.
+    Fires on 2+ collection COGs, or one beside COG items; a COG in a lone item is PTL-COL-001's.
     """
 
     id = "PTL-COL-004"
@@ -161,40 +111,9 @@ class RasterSceneItemRule(Rule):
 
 
 class MissingItemTreeRule(Rule):
-    """A collection whose scenes or mirror imply items must publish them.
+    """A collection whose undeclared scene files or item mirror imply items must publish them.
 
-    core.md, Raster Collections: "A collection holding multiple raster scenes
-    MUST model each scene as an item carrying its COG as an item-level asset"
-    (``PORTO-CORE-071``). core.md, Core Structure: a collection directory
-    "holds one subdirectory per item" (``PORTO-CORE-015``), and Links requires
-    "a `child` or `item` link for every object it contains"
-    (``PORTO-CORE-032``). formats.md, Raster: "The item JSON remains the
-    normative representation", so an ``items.parquet`` mirror is a derived
-    copy that "MUST exactly reproduce the collection's items"
-    (``PORTO-FMT-042``), never a replacement for them.
-
-    Two independent signals say a collection owes items it never published:
-
-    - scene files sit in the collection directory that no asset declares. The
-      directory listing is the only witness, since nothing in the metadata
-      mentions them;
-    - the collection registers an item mirror. That registration is itself a
-      claim that items exist, and it stands whether or not the Parquet bytes
-      can be read.
-
-    The disk signal wins when both hold, so one collection yields one finding
-    and the more specific repair is the one reported.
-
-    Every other rule in this area keys off something this shape lacks:
-    ``PTL-COL-004`` reads declared collection-level assets, ``PTL-COL-001``
-    needs exactly one item, ``PTL-MIR-001`` needs scene items, and
-    ``PTL-LNK-002`` can only miss a link to an object that exists. That last
-    one is the hand-off: the moment a publisher writes item JSON without
-    links, ``PTL-LNK-002`` takes over and this rule stands down.
-
-    Alternate-language trees need no carve-out. The listing is read per
-    directory and containment resolves within one tree, so each translation is
-    judged against its own directory and its own items.
+    Undeclared scenes on disk outrank a mirror; once item JSON exists, PTL-LNK-002 takes over.
     """
 
     id = "PTL-COL-005"
@@ -243,12 +162,7 @@ class MissingItemTreeRule(Rule):
 class NestedCollectionRule(Rule):
     """Collections are leaves; a collection inside a collection is forbidden.
 
-    core.md, Core Structure: "collections MUST be one level deep, containing
-    only items or assets, never nested collections", restated under Nested
-    Catalogs, Flat Collections as "A collection MUST NOT contain a child
-    collection." A catalog below a collection is legitimate (the spec allows
-    one to organize many items), so the check walks the containment chain
-    looking for a collection ancestor, whatever sits in between.
+    A catalog may sit below a collection, so the check walks the whole containment chain.
     """
 
     id = "PTL-COL-002"
@@ -270,18 +184,9 @@ class NestedCollectionRule(Rule):
 
 
 class CollectionIdRule(Rule):
-    """Collection IDs follow the naming convention and are unique.
+    """Collection IDs follow the naming convention and are unique (SHOULD, so a WARNING).
 
-    core.md, Collections: "Collection IDs SHOULD contain only lowercase
-    letters, numbers, hyphens, and underscores, start with a letter, and be
-    unique within the catalog." A nested collection's ID is a POSIX path from
-    the catalog root (core.md, Nested Catalogs, Flat Collections), so the
-    convention applies per path segment. SHOULD-level, so a WARNING.
-
-    Uniqueness is judged inside one language tree. core.md,
-    Alternate-Language Trees: an object repeated across trees keeps one ID,
-    because that ID is what lets a client match the translations of one
-    collection to each other, and a validator does not report the repeat.
+    Uniqueness is per language tree: translations of one collection share its ID.
     """
 
     id = "PTL-COL-003"
@@ -334,10 +239,7 @@ def _name_some(names: list[str], limit: int = 3) -> str:
 def _declared_filenames(node: Node) -> set[str]:
     """Basenames of every href the collection's own assets declare.
 
-    Role is deliberately ignored. The defect this serves is an undeclared
-    scene, so any declaration exempts a file: a retained upstream GeoTIFF
-    (PORTO-FMT-035) and an alternate representation (PORTO-CORE-031) are both
-    legitimate, and a wrong role is PTL-AST-001's finding, not this one.
+    Role is ignored: a kept GeoTIFF (PORTO-FMT-035) or an alternate (PORTO-CORE-031) is declared too.
     """
     declared: set[str] = set()
     for _pointer, _key, asset in assets_of(node):

@@ -18,8 +18,8 @@ Commit messages must follow [Conventional Commits](https://www.conventionalcommi
 Hooks run checks at commit and push time. CI runs both sets.
 
 ```bash
-# On commit: ruff, ruff-format, codespell,
-# actionlint, zizmor, jscpd, and file hygiene checks
+# On commit: ruff, ruff-format, codespell, actionlint,
+# zizmor, jscpd, check-comments, and file hygiene
 uv run prek run --all-files
 
 # On push: deptry, vulture, import-linter, and strict mypy
@@ -28,6 +28,22 @@ uv run prek run --all-files --stage pre-push
 ```
 
 [prek](https://github.com/j178/prek) reads `.pre-commit-config.yaml`. CI runs the same commands, so these checks apply even if you haven't installed the local hooks.
+
+### Docstrings and comments
+
+A docstring has at most 2 non-blank lines. A run of comment-only lines has at most 2 lines. Docstrings and comments hold no history: no issue numbers, dates, "used to", "no longer", "previously", or "formerly". Write the rationale and the history of a change in its commit and pull request bodies instead.
+
+`scripts/check_comments.py` enforces these rules on Python files, `pyproject.toml`, `.pre-commit-config.yaml`, and the workflows. These exceptions apply:
+
+- A line with a URL can name an issue. Record an upstream bug as a one-line comment with its URL.
+- Click command and group docstrings are the `--help` text. They have no length cap and can show example dates.
+- The `rashid_core.api` module docstring documents the public API and has no length cap.
+- Pragma comments such as `# noqa` and `# nosec` do not count toward a comment block.
+- The check skips the files that portolan-ops syncs.
+
+```bash
+uv run python scripts/check_comments.py src/rashid_core/api.py
+```
 
 ## Tests
 
@@ -53,6 +69,22 @@ The `HYPOTHESIS_PROFILE` environment variable selects a profile from `tests/conf
 ```bash
 HYPOTHESIS_PROFILE=ci uv run pytest -n 8 tests/property
 ```
+
+### Spec coverage
+
+`tests/unit/test_spec_coverage.py` compares rashid's checks with the spec's requirements manifest. `scripts/vendor_spec_fixtures.py` copies the manifest from `specs/portolan/requirements.yaml` in portolan-spec to `tests/fixtures/requirements.yaml`. Each entry has a stable ID, an RFC 2119 severity, and an enforcement class. The class `validator` means that rashid must cite the requirement. The class `process` means that no tool can check it.
+
+Metadata rules declare the IDs they enforce in `Rule.spec_ids`. The other passes declare them in `rashid_core.registry`. `rashid_core.registry.CHECKS` holds both, with the strongest severity that each check can emit. The gate requires that:
+
+- At least one check cites each `validator` MUST and SHOULD.
+- A check cites each `validator` MAY, or a permission test in `tests/unit/test_may_permissions.py` shows an empty report for the permitted form. The forms live in `tests/property/permitted.py`.
+- Each cited ID exists in the manifest.
+- Each MUST has at least one ERROR check, and each SHOULD has at least one WARNING or ERROR check. `_SEVERITY_EXCEPTIONS` lists the MUSTs whose finding the spec itself sets to a warning.
+- At least one test runs each check that cites a spec ID.
+
+A requirement with `status: incubating` comes from `specs/incubating/`, and its findings are warnings at most. The registry refuses an ERROR declaration for such a check, and `rashid_core.runner.cap_incubating` also caps its findings.
+
+The test reads the manifest with a regular expression. The spec repo enforces the field order of each entry, so rashid needs no YAML parser for it.
 
 ## Consolidation guardrails
 
@@ -157,6 +189,8 @@ Counters are always enabled. `tests/integration/test_operation_counts.py` checks
 - The exact requests each asset in `remote-data` costs, and that the data pass sends them in parallel.
 - A memory ceiling for the large `metadata` scenario.
 
+The memory limits leave about 40% headroom over the peaks measured after a warm-up run: 16.2 MiB for the large scenario, 0.8 MiB for the small one, and 8.2 KiB for each extra object. The limit per object guards the slope, which a fixed ceiling hides on a small input.
+
 If your change reduces the work performed, update the expected counts in the same pull request.
 
 `tests/unit/test_import_budget.py` checks that `import rashid_core`, `rashid --help`, and `python -m rashid_core --help` do not load the geospatial stack, jsonschema, the network stack, or a profiler. Keep heavy imports inside the functions that need them.
@@ -206,6 +240,30 @@ For a `perf:` pull request, include before-and-after measurements under `## Veri
 - Operation counts from `--mode counts`, with updated expectations in `tests/integration/test_operation_counts.py`.
 - A timing block from `--mode counts` or `--mode time`.
 - An instruction count from `--mode instr`.
+
+## Design notes
+
+These facts explain code that looks simpler to write another way. Read the section before you change that code.
+
+### Remote reads
+
+`rashid_core._store` reads https objects through obstore. obstore builds each request URL from an object path, so it cannot request a URL with a query string, an encoded `/` (`%2F`), or an empty, `.`, or `..` segment. It also refuses a body response with no `Content-Length`. Those requests go through urllib, with the same user agent, https-only redirects, retries, and errors. Unlike obstore, urllib does not retry a body that breaks off part-way. A HEAD for an object's size still requires `Content-Length`, over either transport.
+
+`read_timeout` limits each wait for bytes to 30 seconds. A stalled server fails, and a large asset that keeps arriving downloads in full. obstore also requires an overall timeout, which is set far past any download that a check makes.
+
+GDAL raster reads send GDAL's own user agent. To send rashid's agent, pass `GDAL_HTTP_USERAGENT` to every `rasterio.Env` block and to the `config` of `cog_validate`.
+
+### Live pass
+
+Servers omit every `Access-Control-*` header unless the request has an `Origin` header, so each ranged GET sends one. Only a file with a partial-read media type gets an OPTIONS preflight, because a browser reads a whole file with a plain GET or HEAD and sends no preflight. GET and HEAD are CORS-safelisted methods, so the pass does not check `Access-Control-Allow-Methods`.
+
+A Zarr store href is a key prefix, which returns 404. The pass probes the store's `zarr.json` instead, once for each store, because CORS rules apply to each bucket.
+
+### Data pass
+
+The first object whose validator raises ends the pass. The pass keeps the findings of the objects before it, cancels the objects not yet started, and reports nothing after it. The pass skips an asset that its reader declines, so `LocalOnlyReader` gives a subset of the findings and never new ones.
+
+The GeoParquet row-ordering check exists because the reference stac-geoparquet writer, given no schema, puts all items in one row group. The footer cannot judge one row group, so the row check decides. The check does not use the overlap statistic of `spatial-order.md`. Row groups from a space-filling-curve sort touch each other, so that statistic is near 1.0 for perfectly tiled data.
 
 ## CI
 
@@ -265,6 +323,22 @@ Use a pull request for releases. Branch protection blocks direct pushes to `main
 ```bash
 uv run python scripts/vendor_spec_fixtures.py --spec ../portolan-spec
 ```
+
+The script writes these files:
+
+| Output | Use |
+|---|---|
+| `tests/fixtures/reference-catalog/` | The JSON and Markdown of the spec's reference catalog, which rashid must accept |
+| `src/rashid_core/_schemas/portolan/<vX.Y.Z>/schema.json` | Each released profile schema, which ships in the wheel |
+| `tests/fixtures/draft-profile-schema.json` | The profile schema on spec main, for tests only |
+| `tests/fixtures/profile-examples/` | The profile's own example objects |
+| `src/rashid_core/_schemas/extension-registry.json` | The profile's extension registry, as a name-to-URI map for `PTL-CNF-004` |
+| `tests/fixtures/requirements.yaml` | The requirements manifest for the spec-coverage gate |
+| `tests/fixtures/spatial-metric-vectors.json` | Test vectors for the spatial-order method of `PTL-DAT-006` |
+| `SPEC_REF` | The spec commit that the fixtures came from |
+| `src/rashid_core/_schemas/spec-ref.json` | The same commit, in the wheel for `rashid --version` and the JSON report |
+
+`scripts/vendor_stac_schemas.py` vendors the STAC schemas. `rashid_core._jsonschema` normalizes each `$id` when it loads a schema, and never on disk, so `--check` compares the files with upstream byte for byte.
 
 Released schemas come from final `vX.Y.Z` tags. The vendor stores the test-only draft in `tests/fixtures/draft-profile-schema.json`. The vendor reads the single schema on spec main, or the newest version folder in the old layout. The reference-catalog test maps an unreleased URI to this fixture. The wheel contains only tagged profile schemas.
 

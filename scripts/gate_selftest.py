@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
-"""Prove the #266 gates on clean and faulty git-archive copies of HEAD.
+"""Prove the consolidation gates on clean and faulty git-archive copies of HEAD.
 
-Run after committing: uv run python scripts/gate_selftest.py [--fault NAME].
-The copies use the caller's environment, with their own src first on PYTHONPATH.
-No files in the working tree are changed. Exit 1 means a broken or missed gate.
+Run after committing: uv run python scripts/gate_selftest.py [--fault NAME]. Exit 1 means a broken or missed gate.
 """
 
 from __future__ import annotations
@@ -339,6 +337,14 @@ FAULTS = (
         "baseline fingerprints differ from current clones",
     ),
     Fault(
+        "long-comment",
+        "src/rashid_core/_gate_fault.py",
+        "x = 1\n# one\n# two\n",
+        "x = 1\n# one\n# two\n# three\n",
+        ("uv", "run", "python", "scripts/check_comments.py", "src/rashid_core/_gate_fault.py"),
+        "COM-LEN comment block over 2 lines",
+    ),
+    Fault(
         "ci-selftest-wiring",
         ".github/workflows/ci.yml",
         "run: uv run python scripts/gate_selftest.py",
@@ -352,7 +358,7 @@ FAULTS = (
         "def _copy_" + "head(repo:",
         "FAULTS = FAULTS[1:]\n\ndef _copy_" + "head(repo:",
         ("uv", "run", "python", "scripts/gate_selftest.py", "--help"),
-        "expected 49 faults",
+        "expected 50 faults",
     ),
 )
 
@@ -465,8 +471,8 @@ def exercise(repo: Path, fault: Fault) -> bool:
 
 
 def main() -> int:
-    assert len(FAULTS) == 49, f"expected 49 faults, found {len(FAULTS)}"
-    assert len({fault.name for fault in FAULTS}) == 49, "fault names must be unique"
+    assert len(FAULTS) == 50, f"expected 50 faults, found {len(FAULTS)}"
+    assert len({fault.name for fault in FAULTS}) == 50, "fault names must be unique"
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fault", choices=[fault.name for fault in FAULTS])
     parser.add_argument(

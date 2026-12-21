@@ -27,14 +27,9 @@ _T = TypeVar("_T")
 
 
 def partition_files(node: Node) -> list[tuple[str, Path]]:
-    """Local files the collection's ``partition:glob`` matches, sorted.
+    """Local files the collection's relative ``partition:glob`` matches, sorted, as (match, path).
 
-    Only a relative glob is expanded, against the collection's own directory.
-    A conformant glob is an absolute bucket URL (``s3://``), which rashid does
-    not list, so it yields nothing, as does any other absolute pattern or one
-    that normalizes outside the catalog. PTL-PRT-002 reports the relative glob.
-    Each entry pairs the relative match, which names the file in a message,
-    with its path on disk.
+    Absolute and escaping patterns yield nothing; PTL-PRT-002 reports the relative glob.
     """
     pattern = node.data.get("partition:glob")
     if not isinstance(pattern, str) or not pattern.strip():
@@ -53,15 +48,7 @@ def check_partitions(
 ) -> tuple[list[DataDefect], list[tuple[list[DataDefect], int]]]:
     """Read each partition's schema and GeoParquet checks through one handle.
 
-    Returns the collection-level findings, and groups of per-file findings
-    with the number of files each group covers, which the report folds into
-    one finding per rule. A relative glob is expanded on disk and every file
-    it matches is read. A bucket glob is listed and sampled
-    (:func:`_check_bucket_glob`).
-
-    Only the column maps survive each file, so an arbitrarily large glob does
-    not retain an open descriptor per partition. Declared assets are compared
-    for schema here; their format findings come from the asset pass alone.
+    Returns collection findings and (findings, file count) groups; a bucket glob is sampled.
     """
     glob = node.data.get("partition:glob")
     target = bucket_glob(glob) if isinstance(glob, str) else None
@@ -84,10 +71,7 @@ def _read_partitions(
 ) -> tuple[list[DataDefect], list[DataDefect]]:
     """Collection-level findings and per-file findings for ``sources``.
 
-    Each source is ``(name, locator, declared)``; a declared file is an asset
-    the asset pass already checks, so only its schema is compared here.
-    ``rows`` names the files whose rows the ordering check may read; None
-    means every file.
+    A source is ``(name, locator, declared)``; ``rows`` limits ordering-check reads (None: all).
     """
     schemas: list[tuple[str, dict[str, str]]] = []
     found: list[DataDefect] = []
@@ -143,15 +127,9 @@ class _Bucket:
 def _check_bucket_glob(
     node: Node, reader: AssetReader, graph: CatalogGraph | None, target: tuple[str, str, str]
 ) -> tuple[list[DataDefect], list[tuple[list[DataDefect], int]]]:
-    """List an ``s3://``, ``gs://``, or ``az://`` glob and check a sample of its files.
+    """List an ``s3://``, ``gs://``, or ``az://`` glob anonymously and check a sample of its files.
 
-    Clients read a partitioned dataset by listing its bucket (formats.md,
-    Partitioned Collections), so the listing is anonymous. The footers of up
-    to ``_FOOTER_SAMPLE`` evenly spaced files, always the first and the last,
-    are read for the schema and footer rules, and the rows of
-    ``_ROW_SAMPLE`` of them for the ordering check. A listing that is denied,
-    finds nothing, or matches nothing is a ``PTL-DAT-000`` warning. A sample
-    and a refusal by policy are ``PTL-DAT-000`` infos.
+    Footers of up to ``_FOOTER_SAMPLE`` files (first and last included), rows of ``_ROW_SAMPLE``.
     """
     scheme, bucket, pattern = target
     access = _bucket_access(node, graph, scheme, bucket, reader)
@@ -213,11 +191,7 @@ def _bucket_access(
 ) -> _Bucket | DataDefect | None:
     """How to list ``bucket``, from the ``storage:schemes`` entry that names it.
 
-    The entry may sit on the collection or on any ancestor. Without one, an
-    ``s3`` bucket is Amazon S3 and a ``gs`` bucket is Google Cloud Storage.
-    A refusal by policy (requester pays, no Azure account, a template field
-    with no value, an unsupported type) is an info. None when ``reader`` reads
-    no remote file, such as with ``--data-scope local``; then no request goes out.
+    Default ``s3`` is S3, ``gs`` is GCS. A policy refusal is an info; None if nothing remote is read.
     """
     if reader.locate(node, BUCKET_PROBE) is None:
         return None
@@ -297,9 +271,7 @@ def _storage_scheme(
 ) -> dict[str, Any] | None:
     """The ``storage:schemes`` entry for ``bucket``, on ``node`` or an ancestor.
 
-    An entry that names the bucket (or Azure container) wins. A Storage
-    v2.0.0 ``ms-azure`` entry names only its account, so for an ``az`` glob
-    the first such entry without a bucket is the fallback.
+    A named bucket wins; for ``az``, a Storage v2 ``ms-azure`` entry with no bucket is the fallback.
     """
     fallback = None
     current: Node | None = node
@@ -360,11 +332,7 @@ def _partition_schema_defects(schemas: list[tuple[str, dict[str, str]]]) -> list
 
 
 def _asset_paths(node: Node, reader: AssetReader) -> set[str]:
-    """Local paths the per-asset loop already reads on this node.
-
-    A glob wide enough to match a declared asset would otherwise fault the same
-    file twice, once per pass.
-    """
+    """Local paths the per-asset loop already reads, so a wide glob does not fault a file twice."""
     paths: set[str] = set()
     for _pointer, _key, asset in assets_of(node):
         href = asset.get("href")

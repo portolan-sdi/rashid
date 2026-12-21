@@ -1,7 +1,6 @@
 """scripts/profile.py: its parsers, its profiler commands, and its refusals.
 
-The time and mem modes download a pinned profiler through ``uv run --with``,
-so these tests check the command they build instead of running it.
+The time and mem modes download a profiler, so these check the built command, not a run.
 """
 
 from __future__ import annotations

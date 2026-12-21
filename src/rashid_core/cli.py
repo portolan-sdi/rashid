@@ -1,7 +1,6 @@
 """Thin Click CLI over the rashid validation library.
 
-Exit codes: 0 when validation passed, 1 when errors were found,
-2 on usage errors (Click's default).
+Exit codes: 0 when validation passed, 1 when errors were found, 2 on usage errors.
 """
 
 from __future__ import annotations
@@ -26,9 +25,7 @@ _SEVERITY_TAGS = {
     Severity.INFO: "info",
 }
 
-#: Findings listed one per line before the per-rule summary takes over. Set to
-#: roughly a screenful: past this, a listing costs the reader the top of its
-#: own output.
+#: Findings listed one per line before the per-rule summary takes over: about a screenful.
 _SUMMARY_THRESHOLD = 50
 
 #: Findings quoted verbatim under each rule in the summary. Enough to show
@@ -39,10 +36,7 @@ _EXAMPLES_PER_RULE = 3
 class CatalogLocation(click.ParamType[Path | str]):
     """An existing local path, or the https URL a catalog is published under.
 
-    A path is checked for existence here so a typo fails as a usage error, the
-    way ``click.Path(exists=True)`` failed it before URLs were accepted. A URL
-    is passed through as a string; whether it answers is the runner's to
-    report (``PTL-GEN-000``), since that takes the network.
+    A missing path is a usage error; a URL passes through for the runner (``PTL-GEN-000``).
     """
 
     name = "catalog"
@@ -310,11 +304,7 @@ def check(  # noqa: PLR0913, PLR0917 - Click passes one argument per CLI option
 def _print_human(report: Report, *, list_all: bool = False, force_summary: bool = False) -> None:
     """Render ``report`` for a person, listing or summarizing its findings.
 
-    A rule broken once per asset produces one finding per asset, so a large
-    catalog can push tens of thousands of lines past the scrollback. Above
-    ``_SUMMARY_THRESHOLD`` findings the per-rule summary replaces the listing
-    unless ``--all`` asked for every line; ``--summary`` requests it at any
-    size.
+    Above ``_SUMMARY_THRESHOLD`` findings the per-rule summary replaces the list unless ``--all``.
     """
     if not report.findings:
         click.echo(f"OK: {report.files_checked} files checked, no findings.")
@@ -343,8 +333,7 @@ def _print_listing(report: Report) -> None:
 def _print_summary(report: Report, *, note: bool) -> None:
     """One block per rule: how often it fired, and a few examples.
 
-    ``note`` explains the collapse when it was rashid's decision rather than
-    the caller's.
+    ``note`` explains the collapse when rashid chose it rather than the caller.
     """
     _print_counts(report)
     if note:

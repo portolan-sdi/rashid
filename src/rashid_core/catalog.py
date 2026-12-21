@@ -1,8 +1,6 @@
-"""In-memory model of a Portolan catalog's file tree.
+"""In-memory model of a Portolan catalog's file tree; the graph owns catalog I/O.
 
-The graph owns catalog I/O; rules query its nodes and file helpers.
-STAC objects are raw JSON dicts, not pystac objects, so validation
-observes exactly what is on disk.
+STAC objects stay raw JSON dicts, not pystac objects, so validation sees exactly what is on disk.
 """
 
 from __future__ import annotations
@@ -33,15 +31,9 @@ ROOT_CATALOG = PurePosixPath("catalog.json")
 
 @dataclass
 class Node:
-    """One STAC object file inside the catalog tree.
+    """One STAC object file; ``path`` is POSIX, relative to the catalog root.
 
-    Attributes:
-        path: POSIX path of the JSON file, relative to the catalog root.
-        abs_path: Absolute path on disk.
-        kind: Detected object kind; ``unknown`` when the file cannot be parsed.
-        id: The object's STAC ``id``, when present.
-        data: Raw parsed JSON (empty dict when parsing failed).
-        parse_error: JSON decode failure message, when parsing failed.
+    A file that fails to parse has kind ``unknown``, empty ``data``, and a ``parse_error``.
     """
 
     path: PurePosixPath
@@ -79,12 +71,9 @@ def required_link_targets(graph: CatalogGraph, node: Node) -> dict[str, Node | N
 
 
 def expected_links(graph: CatalogGraph, node: Node) -> tuple[ExpectedLink, ...]:
-    """Required links, in root, parent, collection, then contained-object order.
+    """Required links, in root, parent, collection, then contained-object order, in URI spelling.
 
-    Hrefs use the graph's URI spelling, including percent-encoded local names.
-    Translation trees have their own root and no containment links between
-    languages. Missing ancestor targets are omitted; validation reports the
-    incomplete tree separately. Unknown objects have no required links.
+    Translation trees have their own root; missing ancestors and unknown objects add no links.
     """
     if node.kind == "unknown":
         return ()
@@ -133,11 +122,7 @@ def _tree_paths(
 ) -> dict[PurePosixPath, str]:
     """Map each key to its normal path, or raise ValueError for a bad key.
 
-    Every check reads the normal path, because the node path is built from
-    it. ``seen`` maps each host path to the first key that names it, and
-    ``directories`` maps each host directory to its first spelling. The
-    caller shares both maps across all keys of the tree.
-    :meth:`CatalogGraph.from_documents` lists the rules.
+    ``seen`` and ``directories`` map host spellings to their first key, shared across the tree.
     """
     paths: dict[PurePosixPath, str] = {}
     for key in keys:
@@ -167,31 +152,16 @@ def _tree_paths(
 def _is_within(path: PurePosixPath, prefix: PurePosixPath) -> bool:
     """True when ``path`` sits at or below the directory ``prefix``.
 
-    Only ever asked about a translation root's directory, which is a real
-    subdirectory: the one file that could make ``prefix`` the catalog root is
-    the root ``catalog.json``, and that is not a translation of itself.
+    ``prefix`` is always a translation root's real subdirectory, never the catalog root.
     """
     return path.parts[: len(prefix.parts)] == prefix.parts
 
 
 @dataclass
 class CatalogGraph:
-    """The catalog file tree loaded into memory.
+    """The catalog file tree in memory; ``base_url`` is the https URL it was read from, if any.
 
-    ``nodes`` maps relative POSIX file paths to STAC object nodes.
-    ``dir_listing`` maps every scanned directory (relative POSIX path, ``.``
-    for the root) to the set of filenames it contains, so required-file rules
-    can check existence without touching disk again.
-
-    ``base_url`` is the https URL the tree is published under when the tree
-    was read from there — the URL ``rashid check`` was given. None for a tree
-    read from disk; ``--live-base-url`` reaches the live pass directly.
-
-    :meth:`iter` and the containment queries (:meth:`parent_of`,
-    :meth:`children_of`, :meth:`items_of`) are answered from indexes built on
-    first use, so the graph must not change after :meth:`load`. Without them, each call scans
-    every node, and a catalog of 100,000 items under 100 collections costs
-    tens of millions of path lookups.
+    Containment queries use indexes built on first use, so the graph must not change after load.
     """
 
     root_path: Path
@@ -221,27 +191,14 @@ class CatalogGraph:
     def published_base(self) -> str | None:
         """The URL prefix the root catalog's ``self`` link says the tree is served under.
 
-        See :func:`self_link_base`. This is the catalog's own claim about its
-        location; ``base_url`` is the caller's. A live pass that is given no
-        base falls back to this one, and one given both compares them.
+        This is the catalog's own claim; ``base_url`` is the caller's. See :func:`self_link_base`.
         """
         return self_link_base(self.root)
 
     def translation_roots(self) -> list[Node]:
-        """The root catalogs of the catalog's alternate-language trees.
+        """The root catalogs of the alternate-language trees (core.md, Alternate-Language Trees).
 
-        core.md, Alternate-Language Trees: a catalog may carry its metadata in
-        more than one language, as one tree of STAC objects per language joined
-        by ``alternate`` links. Such a tree translates the catalog rather than
-        extending it, so it hangs off the root catalog's ``alternate`` links
-        and never off its ``child`` links. Following those links is the only
-        way to find it, since the walk that builds the graph sees a translation
-        as an ordinary directory of STAC files.
-
-        Only the root catalog's own ``alternate`` links count, and only those
-        declaring ``application/json``. ``alternate`` also covers other media
-        types, so the type is what separates a translation from an HTML
-        rendering of the same object.
+        Only the root catalog's own ``alternate`` links of type ``application/json`` count.
         """
         if self._translation_roots is None:
             self._translation_roots = self._find_translation_roots()
@@ -269,10 +226,7 @@ class CatalogGraph:
     def language_root_of(self, node: Node) -> Node | None:
         """The root catalog of the language tree ``node`` sits in.
 
-        A node inside an alternate-language tree answers with that tree's root
-        catalog. Every other node answers with the catalog's own root, so a
-        caller can compare two nodes' answers to tell whether they share a
-        language tree.
+        A node outside any translation tree answers with the catalog's own root.
         """
         best: Node | None = None
         for translation in self.translation_roots():
@@ -285,13 +239,9 @@ class CatalogGraph:
 
     @classmethod
     def load(cls, root_path: Path) -> CatalogGraph:
-        """Walk ``root_path`` and load every STAC object file.
+        """Walk ``root_path`` and load every STAC object file, skipping hidden directories.
 
-        ``catalog.json`` and ``collection.json`` files are always loaded
-        (a parse failure becomes a ``parse_error`` node). Any other ``.json``
-        file is loaded and kept only if it is a STAC item; non-item JSON
-        (style files, arbitrary sidecars) is ignored. Hidden directories are
-        skipped.
+        Catalog and collection files always load; other ``.json`` files are kept only if items.
         """
         graph = cls(root_path=root_path.resolve())
         for dirpath, dirnames, filenames in os.walk(graph.root_path):
@@ -316,32 +266,9 @@ class CatalogGraph:
     def from_documents(
         cls, root_path: Path, documents: Mapping[str, object], files: Iterable[str] = ()
     ) -> CatalogGraph:
-        """Build the graph from parsed JSON documents instead of a walk of the disk.
+        """Build the graph from parsed documents keyed by root-relative POSIX path; reads no disk.
 
-        A writer uses this to plan links for documents that are not on disk
-        yet. Each key of ``documents`` is a root-relative POSIX path, and each
-        value is the parsed JSON. ``files`` names the other files in the tree,
-        such as ``README.md``. ``root_path`` is where the tree is or will be,
-        and no file is read from it. The keys go through the same filters as
-        :meth:`load`, so a key under a hidden directory is skipped. The graph
-        keeps the given dicts without a copy, so do not change them after the
-        call.
-
-        Raises:
-            ValueError: A key is not a relative POSIX path inside the tree.
-                That is a key that is empty or absolute, a key that contains
-                ``..`` or a backslash, and on Windows a key with a drive
-                (``C:/x`` or ``C:x``). These checks read the normal form of
-                the key, so ``./C:/x`` is also refused on Windows. Also
-                raised when two keys with different spellings name the same
-                path on the host, such as ``c//i.json`` and ``c/i.json``. On
-                Windows, ``c/i.json`` and ``c/I.json`` name the same path. On
-                POSIX they name two paths. This rule applies to all keys in
-                ``documents`` and ``files`` together, and to their
-                directories, so on Windows ``c/collection.json`` and
-                ``C/i.json`` raise. A key with the same spelling in both
-                mappings is allowed. It gets one listing entry, and its
-                document gives the node.
+        Dicts are not copied. ValueError: a key leaves the tree, or two keys name one host path.
         """
         seen: dict[PurePath, str] = {}
         directories: dict[PurePath, PurePosixPath] = {}
@@ -416,10 +343,9 @@ class CatalogGraph:
             return None
 
     def resolve_link(self, from_node: Node, href: str) -> Node | None:
-        """Resolve a relative href against the file tree.
+        """Resolve a relative href against the file tree to its STAC object node.
 
-        Returns the target node, or None when the href is absolute, escapes
-        the catalog root, or does not land on a known STAC object file.
+        None when the href is absolute, escapes the root, or lands on no known STAC file.
         """
         resolved = self.local_path(from_node, href)
         return self.nodes.get(resolved) if resolved is not None else None
@@ -457,10 +383,7 @@ class CatalogGraph:
     def parent_of(self, node: Node) -> Node | None:
         """The object containing ``node``: the nearest ancestor-directory object.
 
-        For a catalog or collection the search starts at the directory above
-        its own; for an item it starts at its own directory (item JSON may sit
-        directly in the collection directory or in a per-item subdirectory).
-        The root catalog has no parent.
+        An item's search starts at its own directory, a catalog's or collection's one above.
         """
         key = (node.path, node.kind)
         if key not in self._parents:
@@ -486,13 +409,9 @@ class CatalogGraph:
             current = current.parent
 
     def enclosing_collection_of(self, node: Node) -> Node | None:
-        """The nearest collection above ``node`` in the containment chain.
+        """The nearest collection above ``node``, past any organizing catalogs, or None.
 
-        core.md, Core Structure permits a catalog below a collection to
-        organize its items, so the object containing an item is not always
-        the collection the item belongs to. This walks the parent chain past
-        any intermediate catalogs and returns the first collection it finds,
-        or None when no collection encloses ``node``.
+        core.md, Core Structure permits a catalog below a collection to organize its items.
         """
         current = self.parent_of(node)
         while current is not None:
@@ -515,14 +434,9 @@ class CatalogGraph:
         return list(self._children.get(node.path, [])) if self._owns(node) else []
 
     def items_of(self, node: Node) -> list[Node]:
-        """The items ``node`` owns, across any catalogs organizing them.
+        """The items ``node`` owns, across any catalogs organizing them (core.md, Core Structure).
 
-        The containment child of a collection is not always its item:
-        core.md, Core Structure permits a catalog below a collection to group
-        items, so an item can sit any number of levels down. Ownership follows
-        :meth:`enclosing_collection_of`, which stops at the nearest collection,
-        so a nested collection keeps its own items rather than lending them
-        upward.
+        Ownership follows :meth:`enclosing_collection_of`, so a nested collection keeps its items.
         """
         if self._items is None:
             # Built aside and assigned whole, as in children_of.
@@ -537,7 +451,6 @@ class CatalogGraph:
     def _owns(self, node: Node) -> bool:
         """True when ``node`` is this graph's own node, not a copy with its path.
 
-        The indexes are keyed by path, but containment compares nodes by
-        identity, so a node from another graph has no children here.
+        Indexes key by path but containment compares identity: a foreign node has no children.
         """
         return self.nodes.get(node.path) is node

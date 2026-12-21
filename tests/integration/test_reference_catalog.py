@@ -1,16 +1,6 @@
-"""The spec's reference catalog, vendored, must pass rashid with zero errors.
+"""The spec's vendored reference catalog must pass rashid with zero errors.
 
-This is the dogfood guard. ``portolan-spec``'s
-``examples/catalog/portolan-reference`` is
-the canonical example of a valid Portolan catalog; it is vendored here (JSON and
-Markdown only) by ``scripts/vendor_spec_fixtures.py`` and validated by both the
-metadata pass and the profile schema pass. The only findings allowed are the two
-INFO mirror-canonical nudges. A regression here means rashid has diverged from the
-spec it validates — exactly the schema-URI drift these guards exist to catch.
-
-The schema pass uses a bundled release when available. An unreleased catalog
-URI uses the test-only draft fixture from spec main through ``schema_map``.
-Both paths are offline.
+Dogfood guard: only the two INFO mirror-canonical nudges may appear; both schema paths are offline.
 """
 
 from __future__ import annotations
@@ -90,10 +80,7 @@ def test_reference_catalog_schema_pass_is_clean() -> None:
 def test_reference_catalog_passes_against_the_draft_profile(tmp_path: Path) -> None:
     """Rehearse the next profile release on the reference catalog.
 
-    The tree is rewritten to declare the draft's URI, and the schema pass
-    validates it against the draft from spec main. The metadata pass must stay
-    free of errors, and the schema pass free of findings, before that draft
-    is released and bundled.
+    Rewritten to the draft URI, the tree must stay error-free and schema-clean against spec main.
     """
     draft = json.loads(DRAFT_SCHEMA.read_bytes())
     draft_uri = str(draft["$id"]).rstrip("#")

@@ -1,13 +1,6 @@
 """Invariance: a valid catalog stays valid under changes the spec says do not matter.
 
-A generated catalog validates clean. It still does after any composition of
-the forms a ``MAY`` permits (``tests/property/permitted.py``) followed by a
-re-serialization of every JSON file that RFC 8259 says changes nothing.
-
-Not transformed, for want of a sentence that permits it: the order of a
-``links`` array. Neither the Portolan spec nor STAC 1.1.0
-(``commons/links.md``) says link order carries no meaning. Provider order does
-carry meaning: PORTO-CORE-047 puts the host last.
+No list is shuffled: provider order carries meaning (PORTO-CORE-047), and no spec sentence frees ``links``.
 """
 
 from __future__ import annotations
@@ -49,10 +42,8 @@ def _shuffled(value: Any, rng: random.Random) -> Any:
 
 
 def _rename_asset_keys(data: dict[str, Any], rng: random.Random) -> None:
-    """STAC 1.1.0 commons/assets.md: "In general, the keys don't have any
-    meaning and are considered to be non-descriptive unique identifiers." core.md,
-    Visualization Styles, repeats it: STAC assets are an unordered JSON object
-    whose keys carry no meaning a client is expected to understand."""
+    """STAC 1.1.0 commons/assets.md: asset keys "are considered to be non-descriptive unique
+    identifiers", as core.md, Visualization Styles repeats."""
     assets = data.get("assets")
     if isinstance(assets, dict):
         data["assets"] = {
@@ -62,9 +53,10 @@ def _rename_asset_keys(data: dict[str, Any], rng: random.Random) -> None:
 
 @st.composite
 def _formats(draw: st.DrawFn) -> dict[str, Any]:
-    """RFC 8259, section 2: insignificant whitespace is allowed before or after
-    any of the six structural characters, and around the JSON text. Section 7:
-    any character may be escaped, so non-ASCII text may be written as \\u escapes."""
+    """RFC 8259, section 2: whitespace may surround the structural characters and the text.
+
+    Section 7: any character may be escaped, so non-ASCII text may be written as \\u escapes.
+    """
     space = st.sampled_from(["", " ", "\n", "\t", "\r\n  "])
     return {
         "indent": draw(st.sampled_from([None, 0, 1, 2, 4, "\t"])),

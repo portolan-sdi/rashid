@@ -11,15 +11,13 @@ from rashid_core.catalog import Node
 PMTILES_MEDIA_TYPE = "application/vnd.pmtiles"
 PARQUET_MEDIA_TYPE = "application/vnd.apache.parquet"
 COPC_MEDIA_TYPE = "application/vnd.laszip+copc"
-# incubating/zarr.md, Access: a Zarr store asset has the Zarr media type
-# with a version parameter, and MAY include more parameters such as
-# `profile=multiscales`. PTL-ZAR-004 judges the whole declaration.
+# incubating/zarr.md, Access: a Zarr store asset has this media type with a version parameter,
+# and MAY add more such as `profile=multiscales`. PTL-ZAR-004 judges the whole declaration.
 ZARR_MEDIA_TYPE = "application/vnd.zarr"
 # The filename suffix a Zarr store has, with or without a trailing slash.
 ZARR_SUFFIX = ".zarr"
-# Icechunk is its own format. Its media type is not a Zarr media type, and a
-# repository is not a Zarr store unless it is served as plain Zarr v3 under a
-# Zarr media type, so the word is refused wherever "zarr" is matched loosely.
+# Icechunk is its own format, not a Zarr store unless served as plain Zarr v3 under a Zarr media
+# type, so the word is refused wherever "zarr" is matched loosely.
 _ICECHUNK_MARKER = "icechunk"
 # Media types that say nothing about the format, so an href may speak instead.
 _UNTYPED = frozenset({"", "application/octet-stream", "binary/octet-stream"})
@@ -28,9 +26,8 @@ _UNTYPED = frozenset({"", "application/octet-stream", "binary/octet-stream"})
 COG_MEDIA_TYPE = "image/tiff; application=geotiff; profile=cloud-optimized"
 _TIFF_MEDIA_TYPE = "image/tiff"
 _COG_PARAMETERS = {"application=geotiff", "profile=cloud-optimized"}
-# The filename suffixes a raster scene has. Public because scene files
-# are also counted straight off the directory listing, where no asset
-# declares a media type to read.
+# Filename suffixes of a raster scene; public because scene files are also counted off the
+# directory listing, where no asset declares a media type.
 TIFF_SUFFIXES = (".tif", ".tiff")
 
 
@@ -46,9 +43,7 @@ def is_tiff_media_type(
 ) -> bool:
     """TIFF intent under the metadata, byte-probe, or spatial-media policy.
 
-    Primary raster intent matches the normalized base type. Byte probing
-    retains its case-insensitive prefix match; spatial-media evidence retains
-    its literal prefix match, independently of roles and hrefs.
+    Metadata: normalized base type. Byte probe: case-blind prefix. Spatial media: literal prefix.
     """
     if not isinstance(value, str):
         return False
@@ -77,28 +72,18 @@ def media_base_type(value: object) -> str:
 
 
 def names_a_zarr_store(value: object) -> bool:
-    """Whether a media type names a Zarr store, however it is spelled.
+    """Whether a media type names a Zarr store, however it is spelled (Icechunk excluded).
 
-    The profile requires ``application/vnd.zarr``, and catalogs in the wild
-    write ``application/vnd+zarr``, ``application/x-zarr`` and
-    ``application/zarr`` for the same thing. Reading the loose spellings as a
-    store is what lets ``PTL-ZAR-004`` report the media type that is wrong; a
-    strict match would make the misspelling hide the rule that governs it.
-    Icechunk is excluded: its media type names a different format.
+    Loose spellings such as ``application/x-zarr`` count, so ``PTL-ZAR-004`` can report them.
     """
     base = media_base_type(value)
     return "zarr" in base and _ICECHUNK_MARKER not in base
 
 
 def is_zarr_store_asset(asset: dict[str, Any]) -> bool:
-    """Whether an asset publishes a Zarr store, so the profile's rules bind it.
+    """Whether a non-``source`` asset publishes a Zarr store, so the profile's rules bind it.
 
-    The media type decides whenever it names a format at all. An asset that
-    declares none, or declares only that it is bytes, falls back to its href:
-    a ``data`` asset at a ``.zarr`` prefix is a store whatever it forgot to
-    say. A media type that names some other format is believed rather than
-    second-guessed, so a COG or a ``.zarr.zip`` archive is never read as a
-    store. An upstream ``source`` asset is out of scope either way.
+    A named format decides; with no type or only bytes, a ``data`` asset at a ``.zarr`` href is one.
     """
     media_type = asset.get("type")
     if names_a_zarr_store(media_type):
@@ -115,9 +100,7 @@ def is_zarr_store_asset(asset: dict[str, Any]) -> bool:
 def is_cog_media_type(value: object) -> bool:
     """True when a media type names a cloud-optimized GeoTIFF.
 
-    The TIFF base type and both required parameters matter. Parameter order,
-    case, and surrounding whitespace do not; a missing parameter means the
-    declaration does not name the COG media type Portolan requires.
+    Needs the TIFF base type and both required parameters, in any order, case, or spacing.
     """
     if not isinstance(value, str):
         return False
@@ -138,13 +121,9 @@ def is_partial_read_media_type(value: object) -> bool:
 
 
 def is_raster_data_asset(asset: dict[str, Any]) -> bool:
-    """Whether an asset declares primary raster-data intent.
+    """Whether an asset declares primary raster intent: the data role plus a TIFF type or href.
 
-    Applicability cannot depend on a correct COG declaration: doing that lets
-    a bad media type hide the COG media-type, scene-modeling, and item-mirror
-    findings it should trigger. The data role plus either a TIFF type or TIFF
-    href establishes raster intent. Upstream source assets are deliberately
-    excluded because the spec permits them to remain ordinary GeoTIFFs.
+    It ignores COG correctness, so a bad media type cannot hide the findings it should trigger.
     """
     if "data" not in roles_of(asset) or is_source_asset(asset):
         return False

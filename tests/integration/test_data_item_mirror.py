@@ -1,12 +1,6 @@
-"""Data pass over an item mirror: it must reproduce the items, storage rules bind.
+"""Data pass over an item mirror: it must reproduce the items, and the storage rules bind.
 
-A mirror is a GeoParquet file like any other, so the storage rules apply to it
-(PORTO-FMT-043) on top of the agreement check that is its own (PORTO-FMT-042).
-These tests cover both halves: a conformant mirror is clean, one that diverges
-in row count, ids, geometry, datetime, or bbox earns ``PTL-DAT-016``, and an
-unordered or statistics-less one earns the findings a vector asset would.
-
-Needs the ``rashid-core[data]`` extra; skips without it. Fully local — no network.
+A diverging mirror earns PTL-DAT-016 (PORTO-FMT-042); storage rules bind it (PORTO-FMT-043).
 """
 
 from __future__ import annotations
@@ -68,8 +62,7 @@ def _item_fields(item_id: str) -> dict[str, Any]:
 def _rows_for(ids: list[str], *, ordered: bool = True) -> dict[str, Any]:
     """Mirror columns that agree with every id that names a real item.
 
-    An id with no item is filled from the ordering source, since nothing
-    compares it; that is what lets the storage-rule tests scatter rows.
+    An id with no item takes the ordering source's values, which lets storage tests scatter rows.
     """
     source = assets.ordered_points(max(len(ids), 2)) if ordered else assets.interleaved_points()
     points = []
@@ -159,8 +152,7 @@ def test_matching_mirror_is_clean(catalog_root: Path) -> None:
 def test_matching_mirror_in_fresh_interpreter(catalog_root: Path, tmp_path: Path) -> None:
     """Windows needs the runtime tzdata dependency to decode mirror timestamps.
 
-    Disable the system database on Windows even if the host has one installed.
-    On Linux, PYTHONTZPATH=/nonexistent reproduces the same missing database.
+    Hides the system database on Windows; on Linux, PYTHONTZPATH=/nonexistent does the same.
     """
     env = os.environ.copy()
     if sys.platform == "win32":
@@ -189,10 +181,7 @@ def test_matching_mirror_in_fresh_interpreter(catalog_root: Path, tmp_path: Path
 def test_unordered_mirror_is_flagged(catalog_root: Path) -> None:
     """PORTO-FMT-043: an item index is queried by extent like any other table.
 
-    Sixteen interleaved rows across eight row groups, the count at which
-    PORTO-FMT-006's row-group check starts judging. The row count no longer
-    matches the collection's two items, which ``PTL-DAT-016`` reports
-    separately; this test reads the storage rules only.
+    Sixteen interleaved rows in eight row groups; PTL-DAT-016's row-count finding is ignored here.
     """
     scattered = [f"scene-{n}" for n in range(16)]
     _rewrite_mirror(catalog_root, scattered, ordered=False, row_group_size=2)
@@ -300,10 +289,7 @@ def test_mirror_without_an_id_column_is_flagged(catalog_root: Path) -> None:
 def _nested_layout(catalog: CatalogBuilder, stamp: str) -> Path:
     """The catalog-under-collection tree, with a mirror over its one item.
 
-    core.md, Core Structure allows a catalog below a collection to organize
-    its items, which puts the item two levels under the collection that owns
-    it. ``write_organizing_catalog_layout`` leaves that item at the builder's
-    defaults, so the mirror reproduces those.
+    The item sits two levels under its collection, at builder defaults that the mirror reproduces.
     """
     root = write_organizing_catalog_layout(catalog)
     mutate_json(
@@ -340,9 +326,7 @@ def test_drift_under_an_organizing_catalog_is_flagged(catalog: CatalogBuilder) -
 def test_itemless_collection_is_left_to_the_metadata_pass(tmp_path: Path) -> None:
     """A mirror over zero items is a structural defect, so PTL-COL-005 owns it.
 
-    The data pass stands down rather than report the same fault a second time
-    in row-level terms. PTL-COL-005 reports it from metadata alone, which is
-    what makes the case survive a missing ``data`` extra.
+    The data pass stands down; PTL-COL-005 reports it from metadata, so it works without ``data``.
     """
     root = _build(tmp_path / "catalog", list(_ITEM_IDS))
     for item_id in _ITEM_IDS:

@@ -1,18 +1,7 @@
 name: Spec Sync
 
-# Canary for spec drift. rashid is pinned to a portolan-spec commit (SPEC_REF) and
-# its fixtures are vendored from it. This job re-vendors from spec `main` daily;
-# if the reference catalog or any published schema changed, it opens (or updates)
-# a pull request with the refreshed fixtures. That PR's own test run is the
-# verdict: a pure-data change stays green and is mergeable, while a schema-URI or
-# rule change trips the keystone guard (tests/unit/test_schema_uri_invariant.py)
-# and lands as a red PR that forces a matching code fix in rashid.
-#
-# The PR comes from the org sync app, not GITHUB_TOKEN. GitHub starts no
-# workflow for a PR that GITHUB_TOKEN opens, so the verdict run never ran.
-# Auto-merge is armed, so a green PR lands on its own and a red one waits.
-# A sync that bundles a new profile version is a feature: it changes the
-# requirements rashid applies. It gets a feat: title and no auto-merge.
+# Daily spec-drift canary: re-vendor from spec main and open a PR whose CI is the verdict.
+# The org sync app opens it, as GITHUB_TOKEN PRs run no CI; a new profile version gets feat:.
 
 on:
   schedule:
@@ -49,10 +38,8 @@ jobs:
         with:
           enable-cache: true
 
-      # Fixtures first: this writes _schemas/extension-registry.json, and the
-      # schema vendoring below reads it to learn which extension schemas to
-      # fetch. Run in the other order and a spec release that repins an
-      # extension vendors against the previous registry.
+      # Fixtures first: they write _schemas/extension-registry.json, which the schema step
+      # reads; the other order vendors extensions against the previous registry.
       - name: Re-vendor fixtures from spec main
         run: |
           uv run python scripts/vendor_spec_fixtures.py \
@@ -61,10 +48,8 @@ jobs:
       - name: Re-vendor the STAC and extension schema closures
         run: uv run python scripts/vendor_stac_schemas.py
 
-      # A published schema is immutable per version in principle. A new file
-      # is a routine consequence of the spec pinning a new version; an edit to
-      # a file already vendored means upstream changed a published schema
-      # under us, which can change verdicts between rashid releases.
+      # A new schema file is routine; an edit to a vendored one means upstream changed a
+      # published schema, which can change verdicts between rashid releases.
       - name: Flag edits to already-vendored schemas
         run: |
           edited=$(git diff --name-only -- src/rashid_core/_schemas)

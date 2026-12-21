@@ -1,11 +1,6 @@
-"""Data pass over a real remote ``https`` asset — the only networked test.
+"""Data pass over a real remote ``https`` asset, the only networked data test.
 
-Proves the remote fetch-and-hash path end to end against a live server: a small
-immutable file (a pinned commit of this repo's README, served by GitHub with
-range support). The expected checksum is computed from the fetch itself, so
-nothing is pinned to content that could change; the test asserts the pass
-verifies a correct checksum and flags a corrupted one. Marked ``network`` and
-excluded from the default run; skips gracefully when the host is unreachable.
+Hashes a pinned README commit on GitHub: a correct checksum passes and a corrupt one fails.
 """
 
 from __future__ import annotations

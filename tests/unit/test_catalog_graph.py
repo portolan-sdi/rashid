@@ -144,9 +144,7 @@ def test_index_built_by_one_thread_is_whole_for_another(
 ) -> None:
     """The data pass reads these indexes from many threads at once.
 
-    A slow parent lookup holds the first build open. A second thread that
-    arrives meanwhile must build or wait for the whole index, never read a
-    half-filled one.
+    A second thread during a slow first build must get the whole index, never a half-filled one.
     """
     roads = catalog.collection("roads")
     for i in range(30):
@@ -196,8 +194,7 @@ def test_containment_indexes_match_a_scan_of_every_node(
 ) -> None:
     """children_of and items_of answer from indexes; a full scan must agree.
 
-    The scan is the definition the indexes replaced, so any node whose
-    answer differs is a node the index puts under the wrong parent.
+    The scan is the reference definition, so a differing node sits under the wrong parent.
     """
     nested = catalog.collection("rivers")
     nested.item("rivers-2024")

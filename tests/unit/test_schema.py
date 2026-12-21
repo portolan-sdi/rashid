@@ -1,9 +1,6 @@
-"""Schema pass tests.
+"""Schema pass tests, with a fake ``Validator`` because the default one reaches the network.
 
-The default validator reaches the network, so every deterministic test injects
-a fake ``Validator`` (or monkeypatches ``default_validator``); one self-skipping
-test exercises the real published schema when schemas.portolan-sdi.org is
-reachable.
+One self-skipping test uses the real schema when schemas.portolan-sdi.org is reachable.
 """
 
 from __future__ import annotations
@@ -219,9 +216,7 @@ def test_non_https_schema_uri_is_rejected() -> None:
 def test_remote_schema_fetch_sends_a_named_user_agent(https_server: HttpsServer) -> None:
     """The schema URI can come from the catalog, so it can sit behind a CDN.
 
-    Cloudflare answers the default ``Python-urllib`` agent with a 403, which
-    would fail the schema pass on a healthy catalog exactly as it failed the
-    live pass (#64).
+    Cloudflare answers the default ``Python-urllib`` agent with a 403.
     """
     from importlib.metadata import version
 
@@ -348,11 +343,7 @@ def test_unbundled_version_fetches_when_allowed(
 def test_root_self_link_passes_both_passes(catalog: CatalogBuilder) -> None:
     """Both passes accept a root self link.
 
-    portolan-sdi/portolan-spec#160 retires PORTO-CORE-034 and recommends an
-    absolute self link on a published root catalog (PORTO-CORE-081). The
-    metadata pass dropped the matching rules first, and the v0.2.0 profile
-    schema drops them too. The two passes agreed to disagree until that
-    version landed, and this test replaces the one that pinned the split.
+    PORTO-CORE-081 recommends an absolute self link on a published root catalog.
     """
     root = catalog.write()
     mutate_json(

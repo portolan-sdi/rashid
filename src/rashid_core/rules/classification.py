@@ -1,31 +1,6 @@
-"""Classification rules (STAC classification extension, categorical rasters).
+"""Classification rules (STAC classification extension, categorical rasters; PORTO-FMT-050).
 
-A categorical raster names what each pixel value means with
-``classification:classes``. A single-band raster puts its class list on the
-data asset; a multi-band raster puts it on the band it describes, in the STAC
-1.1 ``bands`` array. Either way the list is next to the ``nodata`` it is read
-against (PORTO-FMT-050).
-
-The classification extension's own schema (v2.0.0) applies its class object
-only to an object's top level, to ``raster:bands``, and to ``mlm:output``, and
-``PTL-EXT-001`` validates those places. A class list inside core ``bands`` is
-never reached, so ``PTL-CLS-002`` applies the class object there. A legacy
-``raster:bands`` list that mirrors a list in ``bands`` or on the asset is left
-to the list it mirrors, so one mistake earns one finding.
-
-- ``PTL-CLS-001`` the object declares the classification extension.
-- ``PTL-CLS-002`` every class has a ``title``; under core ``bands``, each
-  class also follows the extension's class object.
-- ``PTL-CLS-003`` a class is marked ``nodata`` if and only if its value is
-  the band's ``nodata``.
-- ``PTL-CLS-005`` the list is on a single-band data asset, or on its band in
-  STAC 1.1 ``bands`` for a multi-band asset.
-- ``PTL-CLS-006`` a collection of scene items has its items' class lists in
-  the same place in ``item_assets``.
-
-Whether a ``color_hint`` agrees with the colour table embedded in the COG
-(``PTL-DAT-021``) is a bytes question, so it lives in the data pass, which
-reads the lists through :func:`asset_class_lists`.
+A legacy ``raster:bands`` list mirroring ``bands`` or the asset is skipped; PTL-DAT-021 reads the lists too.
 """
 
 from __future__ import annotations
@@ -70,10 +45,8 @@ def _list_schema() -> dict[str, Any]:
     return listed
 
 
-# shortcut: reads only the keywords the v2.0.0 class list uses (type,
-# required, pattern, minimum, maximum, minItems); extend it if a later schema
-# adds others. The jsonschema validator PTL-EXT-001 uses is not loaded in the
-# metadata pass.
+# shortcut: reads only the keywords the v2.0.0 class list uses; extend it if a later schema
+# adds others. The metadata pass does not load PTL-EXT-001's jsonschema validator.
 _JSON_TYPES: dict[str, type | tuple[type, ...]] = {
     "string": str,
     "number": (int, float),
@@ -127,8 +100,7 @@ def class_object_errors(entry: Any) -> Iterator[tuple[str | None, str]]:
 def _containers(node: Node) -> Iterator[tuple[str, dict[str, Any]]]:
     """(pointer, object) for every place a class list can sit on a node.
 
-    The object's own fields (an item's ``properties``), each asset, and each
-    ``item_assets`` template, whose classes items inherit.
+    These are the object's own fields, each asset, and each ``item_assets`` template.
     """
     if node.kind == "item" and isinstance(node.data.get("properties"), dict):
         yield "/properties", node.data["properties"]
@@ -173,11 +145,9 @@ def _title_problem(entry: dict[str, Any]) -> bool:
 
 
 class ClassificationExtensionRule(Rule):
-    """An object with class lists declares the classification extension.
+    """An object with class lists declares the classification extension (SHOULD).
 
-    The profile's extension registry (``stac/README.md``) lists the
-    extension's schema URI for classified rasters with
-    ``classification:classes``, at SHOULD.
+    The profile's extension registry (``stac/README.md``) lists it for classified rasters.
     """
 
     id = "PTL-CLS-001"
@@ -201,9 +171,7 @@ class ClassificationExtensionRule(Rule):
 class ClassListRule(Rule):
     """Every class has a title, and a list in core ``bands`` follows the class object.
 
-    The title is Portolan's (PORTO-FMT-052). The extension's own rules are
-    reported here only for a list in core ``bands``, which its schema never
-    reaches; ``PTL-EXT-001`` reports them everywhere else.
+    The title is PORTO-FMT-052; the extension schema never reaches ``bands``, so it is checked here.
     """
 
     id = "PTL-CLS-002"
@@ -277,10 +245,7 @@ def _same_number(nodata: Any, value: int) -> bool:
 class NodataClassRule(Rule):
     """A class is marked ``nodata`` if and only if its value is the band's nodata.
 
-    A viewer draws nodata pixels as empty and leaves them out of the legend.
-    A nodata class whose value is not the band's nodata contradicts the band,
-    and so does a class at the band's nodata that is not marked, which the
-    legend lists but the map never draws.
+    A viewer draws nodata pixels as empty, so an unmarked class there shows in the legend only.
     """
 
     id = "PTL-CLS-003"
@@ -333,9 +298,7 @@ class NodataClassRule(Rule):
 def _misplaced(asset: dict[str, Any], found: ClassList) -> str | None:
     """Where a class list on an asset belongs, or None when it is already there.
 
-    A single-band asset has the list itself; a multi-band asset has it on the
-    band it describes in ``bands``. A legacy ``raster:bands`` list passes when
-    that place has classes too.
+    A legacy ``raster:bands`` list passes when the asset or ``bands`` place has classes too.
     """
     multi = band_count(asset) > 1
     if multi and found.band_index is None:
@@ -350,11 +313,7 @@ def _misplaced(asset: dict[str, Any], found: ClassList) -> str | None:
 class BandPlacementRule(Rule):
     """A class list sits on a single-band data asset, or on its band in ``bands``.
 
-    The list is read against the ``nodata`` and ``data_type`` of the object
-    it sits on. A single-band asset states them once, on the asset; a
-    multi-band asset states them per band and has to say which band is
-    classified. A list on the object itself rather than on an asset describes
-    no file.
+    It is read against its holder's ``nodata`` and ``data_type``; on the object it fits no file.
     """
 
     id = "PTL-CLS-005"
@@ -388,12 +347,9 @@ def _same_place(template: ClassList, found: ClassList) -> bool:
 
 
 class ItemAssetClassesRule(Rule):
-    """A collection of scene items has its items' class lists in ``item_assets``.
+    """A collection of scene items has its items' class lists in ``item_assets`` (PORTO-FMT-051).
 
-    A client builds a legend from the collection alone, without opening an
-    item, only when the collection's ``item_assets`` template has a class list
-    in the same place as its items' assets (PORTO-FMT-051). An item list in
-    the wrong place is ``PTL-CLS-005``'s.
+    That lets a client build a legend without opening an item; misplaced lists are PTL-CLS-005's.
     """
 
     id = "PTL-CLS-006"

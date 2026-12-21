@@ -1,10 +1,6 @@
-"""Byte-check logic — fake readers with in-memory bytes, no network.
+"""Byte-check logic over fake readers with in-memory bytes, no network.
 
-Needs the ``rashid-core[data]`` extra (importing :mod:`rashid_core.data.formats.checks` pulls the
-geospatial stack), so it lives under integration and skips when the extra is
-absent. Covers the checksum, size, and format checks with synthetic bytes plus
-the PMTiles header parse and the reprojection helper; the parquet-geo and COG
-checks are exercised end-to-end in ``test_data_catalog``.
+Needs the ``[data]`` extra; the parquet-geo and COG checks run in ``test_data_catalog``.
 """
 
 from __future__ import annotations
@@ -178,11 +174,8 @@ def test_pmtiles_header_bbox(tmp_path: Path) -> None:
     assert geo.bbox == pytest.approx([4.0, 50.0, 6.0, 52.0])
 
 
-# The netherlands-provinces GeoParquet of the spec's reference catalog: a native
-# EPSG:28992 (RD New) bbox and the exact WGS84 envelope of its geometries, taken
-# by reprojecting every geometry. RD New is oblique stereographic, so a constant
-# northing bows north toward the projection origin and the corners of the native
-# rectangle are the *lowest* points on its north edge.
+# netherlands-provinces from the spec's reference catalog: EPSG:28992 bbox, exact WGS84 envelope.
+# RD New bows a constant northing north, so the native corners are its north edge's lowest points.
 _RD_NEW_BBOX = [10425.156, 306846.198, 278026.09, 621876.3]
 _RD_NEW_ENVELOPE = [3.307938, 50.750367, 7.227498, 53.576423]
 
@@ -234,7 +227,7 @@ def test_wgs84_bounds_bracket_the_true_envelope() -> None:
 
 
 def test_projected_bbox_accepts_its_true_envelope() -> None:
-    """Reprojecting only the corners under-claims the north edge here (#26)."""
+    """Reprojecting only the corners under-claims the north edge here."""
     bounds = spatial.wgs84_bounds(_rd_new_geo())
 
     assert bounds is not None
@@ -521,8 +514,7 @@ class _LocalReader(_FakeReader):
 def test_unreadable_parquet_opens_once_and_reports_as_before(tmp_path: Path) -> None:
     """A footer that will not parse is opened once, and only the consistency check reports it.
 
-    The GeoParquet and vector-column checks stay silent on an unreadable file,
-    as they did when each opened it for itself; the byte checks own it.
+    The GeoParquet and vector-column checks stay silent; the byte checks own it.
     """
     path = tmp_path / "data.parquet"
     path.write_bytes(b"PAR1" + b"\x00" * 64 + b"PAR1")
@@ -556,9 +548,8 @@ def test_spatial_ordering_high_locality_despite_overlap() -> None:
 
 
 def test_spatial_ordering_needs_a_skippable_layout() -> None:
-    # Row groups that all but span the extent. Every consecutive pair overlaps,
-    # and each box covers nearly the whole extent, so a reader skips none of
-    # them.
+    # Row groups that all but span the extent: each box covers nearly all of it, so a reader
+    # skips none of them.
     spanning = [(0.0, 0.0, 10.0, 10.0)] + [(0.05 * i, 0.05 * i, 10.0, 10.0) for i in range(1, 5)]
     assert geoparquet._pruning_score(spanning).below_bar
 
@@ -581,8 +572,7 @@ def _assert_expected(score: geoparquet._PruningScore, expected: dict) -> None:
 def test_an_unboxed_chunk_shrinks_the_reference() -> None:
     """n is the number of chunks that carry a box (PORTO-FMT-006's test, spec 2555a86).
 
-    Twenty-three rows whose chunks 2 and 5 hold only null boxes: eight chunk
-    boxes are scored against the eight-cell grid, not the ten-cell one.
+    Chunks 2 and 5 of 23 rows hold only null boxes, so eight boxes meet the eight-cell grid.
     """
     rows: list = [(float(i), 0.0, float(i) + 1.0, 1.0) for i in range(23)]
     for i in (4, 5, 11, 12):
@@ -606,11 +596,7 @@ def test_area_sum_is_the_zero_window_expectation() -> None:
 def test_closed_form_matches_the_sampled_mean() -> None:
     """Cross-check 3: the expectation is the quantity a window sample estimates.
 
-    Draw a box by its rows, a centre uniform in it, a window at 10% of that
-    box, and count the bytes of the boxes it misses: the mean over many draws
-    converges to the closed form, on both the actual boxes and the reference.
-    A sampled rule moved its verdict with the seed on real files, which is why
-    the spec states the limit instead.
+    The mean missed bytes over many random 10% windows converge to the closed form, on both boxes.
     """
     import random
 
@@ -696,11 +682,8 @@ def test_every_box_spanning_the_extent_scores_zero() -> None:
 
 
 def test_overlapping_strips_prune_and_are_ordered() -> None:
-    # Five overlapping vertical strips, each 35% of the extent: an x-sorted
-    # layout. The old flat 30% area limit failed it, but a reader querying a
-    # window can still skip most of the strips, which is what formats.md:38 now
-    # measures. Ordering that prunes is ordering. Against the full-tiling
-    # reference the strips sit close to the bar: skip 0.544 of 0.741 achievable.
+    # Five overlapping x-sorted strips, each 35% of the extent: a window still skips most of them
+    # (formats.md:38). Against the full tiling they sit near the bar: 0.544 of 0.741 achievable.
     wide = [(1.625 * i, 0.0, 1.625 * i + 3.5, 10.0) for i in range(5)]
     score = geoparquet._pruning_score(wide)
     assert score.achieved == pytest.approx(0.583, abs=0.001)
@@ -720,11 +703,7 @@ def test_perfect_tiling_scores_exactly_one(count: int) -> None:
 def test_reference_tiling_covers_the_extent() -> None:
     """Cross-check 4: the reference is the full tiling, every cell filled.
 
-    The incubating spatial-order method (specs/incubating/spatial-order.md,
-    Method) pins one construction so every validator divides by the same
-    number. The grid with an empty cell is a different number (0.644 against
-    0.638 at n = 3 under the box-scaled window), and the last row of the
-    pinned tiling stretches to the full width.
+    spatial-order.md, Method pins it, last row stretched; a gap gives 0.644, not 0.638 (n=3).
     """
     tiling = geoparquet._ideal_grid_boxes(_UNIT, 3)
     assert tiling == [(0.0, 0.0, 0.5, 0.5), (0.5, 0.0, 1.0, 0.5), (0.0, 0.5, 1.0, 1.0)]
@@ -784,23 +763,20 @@ def test_spatial_ordering_fails_below_the_bar() -> None:
 
 def test_spatial_ordering_ignores_consecutive_overlap() -> None:
     # specs/incubating/spatial-order.md: a perfect grid tiling padded so neighbours touch. Every
-    # consecutive pair overlaps, which the retired criterion faulted, but the
-    # layout prunes as well as nine row groups allow.
+    # consecutive pair overlaps, yet the layout prunes as well as nine row groups allow.
     grid = geoparquet._ideal_grid_boxes((0.0, 0.0, 9.0, 9.0), 9)
     touching = [(a - 0.05, b - 0.05, c + 0.05, d + 0.05) for a, b, c, d in grid]
     pairs = len(touching) - 1
     overlaps = sum(geoparquet._bbox_overlaps(touching[i], touching[i + 1]) for i in range(pairs))
-    # Well over the 30% the retired criterion allowed; not all 8, because the
-    # pair that wraps from the end of one grid row to the start of the next are
-    # diagonal neighbours rather than adjacent.
+    # Well over 30%, but not all 8: the pair wrapping from one grid row to the next is diagonal
+    # neighbours, not adjacent ones.
     assert overlaps / pairs > 0.30, "fixture must trip the retired overlap criterion"
     assert not geoparquet._pruning_score(touching).below_bar
 
 
 def test_spatial_ordering_zero_extent_is_not_judged() -> None:
-    # Both axes degenerate: every window hits every box, nothing could be
-    # skipped by any layout, so the efficiency is undefined and there is no
-    # verdict rather than a failure.
+    # Both axes degenerate: every window hits every box, so efficiency is undefined and there is
+    # no verdict rather than a failure.
     score = geoparquet._pruning_score([(1.0, 1.0, 1.0, 1.0), (1.0, 1.0, 1.0, 1.0)])
     assert score.efficiency is None
     assert score.area_sum is None
@@ -813,9 +789,8 @@ def test_spatial_ordering_zero_extent_is_not_judged() -> None:
         (["data"], False),
         (["source"], True),
         (["data", "source"], True),
-        # Not a role: the Alternate Assets extension defines an `alternate`
-        # field, and core.md uses the word as prose for a non-primary
-        # representation. Neither exempts an asset from the format MUSTs.
+        # Not a role: `alternate` is an Alternate Assets field and core.md prose for a
+        # non-primary representation; neither exempts an asset from the format MUSTs.
         (["visual", "alternate"], False),
         (None, False),
         ("data", False),
@@ -838,12 +813,7 @@ def test_bbox_helpers() -> None:
 
 
 # --- item-mirror fidelity ---------------------------------------------------
-#
-# PTL-DAT-016 compares each mirror row against the item it names. The geometry
-# side builds both sides as shapely geometries, the datetime side reads RFC
-# 3339, and both compare within a tolerance, so the encodings shapely is handed
-# and the tolerance boundaries are exercised here rather than through a written
-# file.
+# PTL-DAT-016's shapely geometry and RFC 3339 datetime comparisons, at their tolerance edges.
 
 
 def _wkb_point(x: float, y: float) -> bytes:
@@ -1095,10 +1065,7 @@ def test_geometry_agreement_counts_vertices() -> None:
 def test_geometry_agreement_reads_structure_not_only_vertices() -> None:
     """Two parts against one part with a hole, over the same vertices.
 
-    A comparison that flattened both sides to a vertex list would call these
-    equal: same type name, same points, same order. They are different
-    footprints, and a mirror carrying one for an item declaring the other has
-    drifted.
+    A vertex-list comparison would call these equal, but they are different footprints.
     """
     item = _mirror_item(
         geometry={"type": "MultiPolygon", "coordinates": [[_SQUARE_JSON], [_INNER_JSON]]}

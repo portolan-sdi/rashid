@@ -1,31 +1,6 @@
 """Seeded catalogs at two sizes, for counter tests, memory ceilings, and profiling.
 
-The fixtures in ``conftest.py`` are sized to prove a rule right. They are too
-small to show how a cost grows. Each scenario here builds the same bytes for
-the same name, size, and seed, so a counter or a timing taken today compares
-with one taken next month. Two sizes show whether a cost grows with the
-catalog or stays flat.
-
-``metadata``
-    A catalog of collections and items. Every item has a small data asset
-    whose size and checksum match its bytes. Validated with ``data=False``,
-    it exercises the graph load, the rules, and the structural and extension
-    passes.
-``data``
-    A collection whose items carry real GeoParquet and COG files. It
-    exercises the data pass: hashing, the parquet footers, and the rasters.
-``remote``
-    The ``metadata`` tree served over a local HTTPS server, validated by URL.
-    It exercises the crawl pool, the live HEAD pool, and ``rashid_core._store``.
-``remote-data``
-    The ``data`` tree served over a local HTTPS server, validated by URL with
-    the data pass on. Every asset is remote, as on a published catalog, and
-    each asset request waits ``REMOTE_LATENCY`` before the server answers.
-    It exercises the remote reads of the data pass: obstore for the bytes
-    and the Parquet footers, GDAL ``/vsicurl`` for the rasters.
-
-``scripts/profile.py`` runs these. Built trees are cached under
-``.cache/scenarios``; bump ``GENERATOR_VERSION`` when the output changes.
+Same name, size, and seed give the same bytes; bump ``GENERATOR_VERSION`` when output changes.
 """
 
 from __future__ import annotations
@@ -50,9 +25,8 @@ GENERATOR_VERSION = 1
 
 NAMES = ("metadata", "data", "remote", "remote-data")
 
-#: Seconds each asset request in ``remote-data`` waits before the answer. A
-#: published host takes 0.3 to 0.9 s to a first byte (#219); this keeps the
-#: shape of that cost at a scale a test run can afford.
+#: Seconds each ``remote-data`` asset request waits. A published host takes 0.3 to 0.9 s to a
+#: first byte; this keeps the shape of that cost at a scale a test run affords.
 REMOTE_LATENCY = 0.02
 
 #: Which tree each scenario builds. The remote scenarios serve a local tree.
@@ -78,8 +52,7 @@ _TABLE_COLUMNS = [
 class Target:
     """What to validate: a path or URL, and the options for ``validate``.
 
-    ``server`` is the local HTTPS server of a remote scenario, whose ``seen``
-    and ``peak_in_flight`` a test reads after the run.
+    ``server`` is a remote scenario's HTTPS server; tests read its ``seen`` and ``peak_in_flight``.
     """
 
     location: Path | str
@@ -222,12 +195,7 @@ def tree_digest(root: Path) -> str:
 def target(name: str, size: str, seed: int = 0, cache_dir: Path | None = None) -> Iterator[Target]:
     """Build or reuse the scenario, and yield what to pass to ``rashid_core.validate``.
 
-    For ``remote`` the tree is served over a local HTTPS server until the
-    block ends. Every transport, the live probes included, reads
-    ``rashid_core._store``'s certificate option, which the server sets.
-
-    ``remote-data`` serves its tree the same way, with the data pass on and
-    the live pass off, so the server sees the data pass's requests alone.
+    Remote scenarios serve the tree over local HTTPS; ``remote-data`` turns the live pass off.
     """
     root = cached(name, size, seed, cache_dir)
     if name == "metadata":
@@ -252,11 +220,7 @@ def target(name: str, size: str, seed: int = 0, cache_dir: Path | None = None) -
 def _remote_data(root: Path) -> Iterator[Target]:
     """Serve the ``data`` tree from a child process, ``REMOTE_LATENCY`` on each asset.
 
-    GDAL reads a ``/vsicurl`` URL through libcurl, which does not read
-    ``rashid_core._store``'s certificate option. rasterio points libcurl at certifi
-    through ``GDAL_CURL_CA_BUNDLE`` on import, and that option outranks
-    ``CURL_CA_BUNDLE``. So the variable names the server's CA for the
-    duration, and TLS verification stays on.
+    GDAL's libcurl ignores ``_store``'s cert option, so ``GDAL_CURL_CA_BUNDLE`` names the server CA; TLS stays verified.
     """
     from tests._https import serving_tree
 

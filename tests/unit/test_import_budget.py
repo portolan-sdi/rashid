@@ -1,10 +1,6 @@
 """What ``import rashid_core`` and ``rashid --help`` load, checked in a fresh interpreter.
 
-import-linter proves that no rashid module imports the geospatial stack at
-module level. It cannot see an import that a third-party package makes, or
-one that a module-level call triggers. This test reads ``sys.modules`` after
-the import, so it catches both. The pytest process has already imported
-everything, so each case runs in a subprocess.
+``sys.modules`` catches third-party and call-triggered imports that import-linter cannot see.
 """
 
 from __future__ import annotations

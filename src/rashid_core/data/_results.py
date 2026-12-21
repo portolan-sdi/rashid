@@ -10,15 +10,9 @@ from rashid_core.model import Severity, json_pointer
 
 @dataclass(frozen=True)
 class DataDefect:
-    """One byte-vs-metadata mismatch for a single asset.
+    """One byte-vs-metadata mismatch for one asset; :func:`validate_data` makes it a Finding.
 
-    A lightweight seed that :func:`validate_data` turns into a :class:`Finding`,
-    filling in the object's path and id. ``asset_key`` and ``field`` locate the
-    asset within the object (``/assets/<key>[/<field>]``); a node-level defect
-    sets ``json_pointer`` directly instead. Two checks do that: the partition
-    check, which binds to no single asset, and the consistency check when the
-    contradicted ``proj:epsg`` is inherited from the enclosing object rather
-    than declared on the asset.
+    ``asset_key`` and ``field`` locate it; a node-level defect sets ``json_pointer`` instead.
     """
 
     rule_id: str

@@ -1,9 +1,6 @@
 """Breakers for every check outside the data and live passes.
 
-Each breaker edits a valid generated tree (``strategies.catalogs(min_items=1)``)
-so that its rule is violated, and returns the options to validate with. Other
-rules may fire too; the property only asks that this one does. The recipes
-follow the unit tests named in each docstring.
+Each edits a valid ``strategies.catalogs(min_items=1)`` tree to violate its rule; others may fire.
 """
 
 from __future__ import annotations

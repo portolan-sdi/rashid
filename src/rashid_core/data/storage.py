@@ -42,25 +42,7 @@ def check_bytes(
 ) -> list[DataDefect]:
     """Verify checksum, size, and format magic, reading only what they need.
 
-    The three findings do not cost the same. A recomputed digest and a byte
-    counter each need every byte; the format magic needs ``_HEAD_BYTES``. So the
-    metadata decides how much of the object is read, and an asset that declares
-    none of the three is never fetched — for a catalog of remote COGs that is
-    the difference between a full download per asset and no request at all
-    (#86). What is reported does not change: the same three verifications run on
-    the same bytes they always looked at.
-
-    Two absences are what they look like elsewhere in this module. A
-    ``file:checksum`` naming a hash function rashid cannot compute yields no
-    hasher, and :func:`_verify_checksum` answers it with an INFO drawn from the
-    declaration alone, so those bytes would settle nothing. A ``file:size``
-    that is not an integer is absent to :func:`_verify_size`, and the guard here
-    is that same test so the two cannot disagree.
-
-    The stream is still requested up front, and ``None`` still means silence:
-    both readers build it lazily (``_http_stream`` is a generator, so no request
-    leaves until it is iterated), which makes asking for one the cheapest
-    fetchability test available through the ``AssetReader`` protocol.
+    Checksum and size read every byte, magic only ``_HEAD_BYTES``; declaring none means no fetch.
     """
     # An s3 href is read through its https alternate (PORTO-CORE-087).
     stream = reader.stream(node, read_target(asset) or asset["href"])
@@ -97,8 +79,7 @@ def check_bytes(
 def _hasher_for(decoded: tuple[int, bytes] | None) -> tuple[str | None, Any]:
     """The hashlib name and hasher for a decoded multihash, or ``(None, None)``.
 
-    A code outside ``_HASH_ALGOS`` leaves both None: the digest cannot be
-    recomputed, and :func:`_verify_checksum` reports that from the code alone.
+    For a code outside ``_HASH_ALGOS``, :func:`_verify_checksum` reports from the code alone.
     """
     if decoded is None:
         return None, None
@@ -123,8 +104,7 @@ def _consume(stream: Iterator[bytes], hasher: Any) -> tuple[bytes, int]:
 def _read_head(stream: Iterator[bytes]) -> bytes:
     """The object's first ``_HEAD_BYTES``, then stop pulling.
 
-    Every probe in :func:`_detect_format` reads within that prefix, so the rest
-    of the object cannot change the answer. A short object simply ends first.
+    Every probe in :func:`_detect_format` reads within that prefix.
     """
     head = b""
     try:
@@ -140,10 +120,7 @@ def _read_head(stream: Iterator[bytes]) -> bytes:
 def _close(stream: Iterator[bytes]) -> None:
     """Release a stream this check is done with, rather than leave it to the collector.
 
-    ``_http_stream`` is a generator holding an open obstore response, so a
-    stream dropped part-way keeps a connection until it is reclaimed.
-    ``AssetReader.stream`` promises only an ``Iterator[bytes]``, which need not
-    be closeable, hence the guard.
+    ``_http_stream`` holds an open obstore response; the guard is there as streams may not close.
     """
     close = getattr(stream, "close", None)
     if callable(close):

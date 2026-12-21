@@ -1,12 +1,5 @@
-# Two-stage strategy:
-#   commit stage  — fast, file-scoped checks (formatting, hygiene, spelling,
-#                   workflow lint, duplicate code).
-#   pre-push stage — whole-project gates (types, dead code,
-#                   dependency hygiene, import contracts). CI runs both
-#                   stages via `prek run --all-files [--hook-stage pre-push]`
-#                   through the shared portolan-ops workflow, so nothing here
-#                   is skippable by accident.
-# A bare `prek install` installs all three hook types.
+# Commit stage: fast file-scoped checks. Pre-push stage: whole-project gates.
+# CI runs both stages, and a bare `prek install` installs all three hook types.
 default_install_hook_types: [pre-commit, commit-msg, pre-push]
 repos:
   - repo: https://github.com/commitizen-tools/commitizen
@@ -39,10 +32,8 @@ repos:
     hooks:
       - id: codespell
         additional_dependencies: [tomli]
-        # Everything vendored from portolan-spec must stay byte-identical (its
-        # typos included) so the vendoring scripts' --check stays an honest
-        # diff. The catalog fixtures also carry real place names that read as
-        # misspellings, San Francisco's neighborhood names among them.
+        # Vendored spec files stay byte-identical, typos included, for the vendor --check.
+        # The catalog fixtures hold real place names that read as misspellings.
         exclude: >
           (?x)^(
             src/rashid_core/_schemas/
@@ -71,6 +62,14 @@ repos:
         language: system
         files: '^(src/rashid_core/.*\.py|tests/.*\.py|\.jscpd(-baseline)?\.json)$'
         pass_filenames: false
+        stages: [pre-commit]
+
+      - id: check-comments
+        name: docstring and comment length and history
+        entry: uv run python scripts/check_comments.py
+        language: system
+        files: '(^|/)(pyproject\.toml|\.pre-commit-config\.yaml|[^/]+\.py)$|^\.github/workflows/[^/]+\.yml$'
+        exclude: '^(tests/fixtures|src/rashid_core/_schemas)/'
         stages: [pre-commit]
 
       - id: deptry

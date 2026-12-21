@@ -1,11 +1,6 @@
-"""Live pass prober against a real server — networked, self-skipping.
+"""Live pass prober against a real server, networked and self-skipping.
 
-Exercises the default prober's three request shapes end to end against
-a small immutable blob (a pinned commit of this repo's README on GitHub, which
-serves ranges). It asserts the transport facts the prober must extract —
-status, lowercased headers — NOT GitHub's CORS policy: that is the hosting
-provider's configuration, not this codebase's behavior, and pinning it would
-make the test flake on their config changes.
+Checks status and lowercased headers on a pinned GitHub blob, not GitHub's CORS config.
 """
 
 from __future__ import annotations

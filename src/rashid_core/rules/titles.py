@@ -47,9 +47,7 @@ class TitleDescriptionRule(Rule):
 class HumanReadableTitleRule(Rule):
     """Titles look human-readable, not like slugs or namespaced layer names.
 
-    The spec makes human-readable titles a MUST, but readability is checked
-    heuristically and heuristics misfire, so this defaults to WARNING; use a
-    severity override to promote it to ERROR.
+    The spec's MUST is checked by heuristic, which can misfire, so this defaults to WARNING.
     """
 
     id = "PTL-TTL-002"

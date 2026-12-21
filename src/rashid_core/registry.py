@@ -1,8 +1,6 @@
-"""Check identity and pass membership.
+"""Check identity and pass membership: the one owner runners and reporting read.
 
-Metadata rules declare their identity on the Rule type; this module registers
-those implementations once. Other passes declare their IDs, citations, strongest
-severity, and skip-gate policy here. Runners and reporting read this owner.
+Metadata rules declare identity on Rule; other passes declare IDs, citations, and gates here.
 """
 
 from __future__ import annotations
@@ -104,14 +102,8 @@ __all__ = ["CHECKS", "CheckInfo", "RegistryError", "describe"]
 
 PassName = Literal["metadata", "runner", "structural", "extensions", "schema", "data", "live"]
 
-#: Check families that enforce an incubating part of the spec. The spec marks
-#: such a requirement ``status: incubating`` and states that it is outside the
-#: conformance surface of the current Portolan version, so a store that breaks
-#: one is not nonconformant. These checks therefore cap at WARNING, however
-#: strong the requirement's own RFC 2119 keyword is. :func:`_build` refuses an
-#: ERROR declaration here, and :func:`rashid_core.runner.cap_incubating` caps the
-#: findings themselves, so neither a new check nor a severity override can
-#: turn an incubating requirement into a conformance failure.
+#: Check families for incubating spec text, which is outside the conformance surface, so they cap at
+#: WARNING. :func:`_build` refuses an ERROR declaration, and ``runner.cap_incubating`` caps findings.
 INCUBATING_FAMILIES = frozenset({"ZAR"})
 # A check ID is PTL-<family>-<number>.
 _ID_PARTS = 3
@@ -125,12 +117,9 @@ def is_incubating(check_id: str) -> bool:
 
 @dataclass(frozen=True)
 class CheckInfo:
-    """A check's identity and the pass that can emit it.
+    """A check's identity and the pass that can emit it; ``severity`` is its strongest finding.
 
-    severity is the strongest finding the check can emit. spec_note explains
-    an intentional lack of manifest citations. enables_pass selects the checks
-    whose disabling skips the entire pass; diagnostics never enable it, and
-    extension information alone does not enable extension schema validation.
+    Disabling every ``enables_pass`` check skips the pass; diagnostics and extension info never do.
     """
 
     id: str
@@ -729,9 +718,7 @@ def check_ids(stage: PassName, *, enables_pass_only: bool = False) -> frozenset[
 def describe(rule_id: str) -> str:
     """The one-line description of ``rule_id``, or ``""`` when unknown.
 
-    Reporting code renders whatever ids a report carries, including ids from a
-    future version or a caller's own rule, so an unknown id yields an empty
-    column rather than raising.
+    Reports can carry future or caller-defined ids, so an unknown id yields an empty column.
     """
     info = CHECKS.get(rule_id)
     return info.description if info is not None else ""

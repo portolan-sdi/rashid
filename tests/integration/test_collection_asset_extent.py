@@ -1,4 +1,4 @@
-"""Public CLI regressions for the GeoParquet and file owner track (#266)."""
+"""Public CLI regressions for the GeoParquet and file-owner checks."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ pytestmark = pytest.mark.integration
 
 
 def test_collection_extent_contains_partial_assets(tmp_path: Path) -> None:
-    """#248: a collection extent contains each asset, and still detects overflow."""
+    """A collection extent contains each asset, and still detects overflow."""
     directory = _catalog(tmp_path)
     paths = [directory / name for name in ("west.parquet", "east.parquet")]
     for path, points in zip(

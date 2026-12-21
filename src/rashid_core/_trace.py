@@ -1,34 +1,6 @@
 """Counters, stage spans, and logging setup, from the standard library alone.
 
-This module imports nothing from its own package. The logger root follows
-the import package. Public environment variables retain the rashid command's name:
-
-``RASHID_LOG``
-    ``debug``, ``info``, ``warning``, or ``error``. Log records at that level
-    and above go to stderr. stdout never receives a log record.
-``RASHID_LOG_FILE``
-    A path. Every record at DEBUG and above is appended to it as one JSON
-    object per line, with the run id.
-``RASHID_TIMINGS``
-    ``1`` turns spans on. ``mem`` also starts :mod:`tracemalloc` and records
-    its high-water mark at the end of each span. ``0``, ``false``, ``no``,
-    and ``off`` leave spans off.
-``RASHID_TRACE``
-    A path. Spans are turned on, and a Chrome trace is written there at exit.
-    https://ui.perfetto.dev opens it.
-
-Counters are always on. :func:`count` takes one lock and one dict update, so
-a call on every request or every parsed document costs well under a
-microsecond. Tests read counters through :func:`counting` and assert exact
-values, which turns a claim that a change does less work into pass or fail.
-
-Spans are off by default. Then :func:`span` returns one shared
-``nullcontext`` and costs one flag check. When on, each span records wall
-time, CPU time, and the process RSS high-water mark at its end. A span on the
-main thread counts the CPU of every thread, so a stage includes the work of
-its pool. A span on another thread counts that thread's CPU only. A span nests under the span that is open in the same
-:mod:`contextvars` context. A thread pool worker starts in an empty context,
-so work goes through :func:`submit` or :func:`pool_map` to keep its parent.
+Env vars: see docs/development.md. Pool work goes through :func:`submit` or :func:`pool_map`.
 """
 
 from __future__ import annotations
@@ -236,11 +208,9 @@ def spans() -> list[Span]:
 
 
 def submit(pool: Executor, fn: Callable[..., _R], /, *args: Any) -> Future[_R]:
-    """``pool.submit(fn, *args)``, run in a copy of the caller's context.
+    """``pool.submit(fn, *args)``, run in a copy of the caller's context so spans nest.
 
-    A span opened inside ``fn`` then nests under the span open at the call.
-    Each call copies the context once, because one context cannot be entered
-    by two threads at the same time.
+    Each call copies the context, since one context cannot be entered by two threads at once.
     """
     return pool.submit(contextvars.copy_context().run, fn, *args)
 
@@ -281,10 +251,7 @@ def _path(record: Span, by_id: Mapping[int, Span]) -> tuple[str, ...]:
 def timings() -> list[dict[str, Any]]:
     """The span tree, with sibling spans of one name merged into one node.
 
-    A node holds the number of ``calls``, the summed ``wall_ms`` and ``cpu_ms``,
-    and the largest ``peak_rss_mb`` (and ``traced_peak_mb`` under ``mem``).
-    Ten thousand ``http.get`` spans under ``crawl`` become one node. A node
-    with one call keeps that call's ``attrs``.
+    A node sums ``calls``, ``wall_ms`` and ``cpu_ms``, keeps peak memory, and one call's ``attrs``.
     """
     records = sorted(spans(), key=lambda s: (s.start_ns, s.id))
     by_id = {record.id: record for record in records}
@@ -392,8 +359,7 @@ _trace_paths: list[str] = []
 def trace_to(path: str) -> None:
     """Turn spans on, and write the Chrome trace to ``path`` when the process exits.
 
-    Raises :class:`FileNotFoundError` when the directory of ``path`` does not
-    exist, so a typo fails before the run rather than after it.
+    A missing directory raises :class:`FileNotFoundError` now, so a typo fails before the run.
     """
     parent = Path(path).parent
     if not parent.is_dir():
@@ -458,8 +424,7 @@ class _JsonLines(logging.Formatter):
 class _Stderr(logging.StreamHandler):  # type: ignore[type-arg]
     """A stream handler that looks up ``sys.stderr`` at each write.
 
-    A test runner, or Click's ``CliRunner``, swaps ``sys.stderr`` after the
-    handler exists. A handler bound at creation would write to the old stream.
+    Test runners and Click's ``CliRunner`` swap ``sys.stderr`` after the handler exists.
     """
 
     @property
@@ -483,8 +448,7 @@ _warned: set[str] = set()
 def warn_once(message: str) -> None:
     """Print ``message`` to stderr, prefixed with the command name, once per process.
 
-    The import and a CLI can both find the same bad variable. The user then
-    reads one line, not two.
+    The import and the CLI can both find the same bad variable; the user reads one line.
     """
     if message not in _warned:
         _warned.add(message)
@@ -502,12 +466,7 @@ def parse_level(name: str) -> int:
 def configure_logging(level: str | None, log_file: str | None = None) -> None:
     """Send the package's log records to stderr at ``level``, and all of them to ``log_file``.
 
-    Calling it again replaces the handlers the last call installed. With both
-    arguments None it removes them, and the package logger falls back to its
-    ``NullHandler``. stderr gets WARNING and above when only ``log_file`` is set.
-
-    At DEBUG, or with ``log_file``, Python warnings are logged too. They go
-    through the ``py.warnings`` logger, which gets the same handlers.
+    Each call replaces the last call's handlers; at DEBUG or with a file, Python warnings log too.
     """
     logger = logging.getLogger(_PACKAGE)
     warnings_logger = logging.getLogger("py.warnings")
@@ -553,8 +512,7 @@ def env_timings(environ: Mapping[str, str] = os.environ) -> str | None:
 def configure_from_env(environ: Mapping[str, str] = os.environ) -> None:
     """Apply the ``*_LOG``, ``*_LOG_FILE``, ``*_TIMINGS``, and ``*_TRACE`` variables.
 
-    An unset or empty variable changes nothing. An invalid value prints one
-    line to stderr and is ignored, so a typo never stops an import.
+    Unset or empty changes nothing; an invalid value warns once on stderr and never stops an import.
     """
     level = environ.get(ENV_LOG) or None
     log_file = environ.get(ENV_LOG_FILE) or None

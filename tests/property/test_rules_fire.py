@@ -1,11 +1,6 @@
 """Each rule fires on a catalog built to break it.
 
-Every check ID in ``rashid_core.registry.CHECKS`` has a breaker in
-``tests/property/registry.BREAKERS`` (``breakers_core.py`` for the metadata,
-runner, structural, extension and schema stages; ``data_live.py`` for the data
-and live stages) or a reason in ``UNBREAKABLE``. The breaker edits a generated
-valid catalog, and the property asserts its ID is reported. The data and live
-breakers run in ``test_rules_fire_data_live.py`` on data-bearing catalogs.
+Breakers live in ``breakers_core.py``; data and live ones run in ``test_rules_fire_data_live.py``.
 """
 
 from __future__ import annotations
