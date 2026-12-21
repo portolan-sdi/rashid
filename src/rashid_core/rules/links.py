@@ -393,9 +393,10 @@ class ContainmentStaysInLanguageRule(Rule):
     child instead of an alternate gets two catalogs of the same data in a
     client's tree, one of them in a language the reader did not ask for.
 
-    The constraint runs one way. A translated collection reaching back into
-    the source tree for the items it did not translate is the shallow layout
-    the best-practices page recommends, and is not reported here.
+    This rule covers links into a translated tree only. A translated
+    collection that links back to an item in the source tree is not reported
+    here. PTL-LNK-006 reports it, because the link must point to an item the
+    collection contains.
     """
 
     id = "PTL-LNK-010"
