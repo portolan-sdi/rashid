@@ -247,7 +247,7 @@ These facts explain code that looks simpler to write another way. Read the secti
 
 ### Remote reads
 
-`rashid_core._store` reads https objects through obstore. obstore builds each request URL from an object path, so it cannot request a URL with a query string, an encoded `/` (`%2F`), or an empty, `.`, or `..` segment. It also refuses a response with no `Content-Length`. Those requests go through urllib, with the same user agent, https-only redirects, retries, and errors. Unlike obstore, urllib does not retry a body that breaks off part-way.
+`rashid_core._store` reads https objects through obstore. obstore builds each request URL from an object path, so it cannot request a URL with a query string, an encoded `/` (`%2F`), or an empty, `.`, or `..` segment. It also refuses a body response with no `Content-Length`. Those requests go through urllib, with the same user agent, https-only redirects, retries, and errors. Unlike obstore, urllib does not retry a body that breaks off part-way. A HEAD for an object's size has no fallback and requires `Content-Length`.
 
 `read_timeout` limits each wait for bytes to 30 seconds. A stalled server fails, and a large asset that keeps arriving downloads in full. obstore also requires an overall timeout, which is set far past any download that a check makes.
 
@@ -263,7 +263,7 @@ A Zarr store href is a key prefix, which returns 404. The pass probes the store'
 
 The first object whose validator raises ends the pass. The pass keeps the findings of the objects before it, cancels the objects not yet started, and reports nothing after it. The pass skips an asset that its reader declines, so `LocalOnlyReader` gives a subset of the findings and never new ones.
 
-The GeoParquet row-ordering check exists because the reference stac-geoparquet writer, given no schema, puts all items in one row group. The row-group check then sees one box and accepts any row order. The check does not use the overlap statistic of `spatial-order.md`. Row groups from a space-filling-curve sort touch each other, so that statistic is near 1.0 for perfectly tiled data.
+The GeoParquet row-ordering check exists because the reference stac-geoparquet writer, given no schema, puts all items in one row group. The footer cannot judge one row group, so the row check decides. The check does not use the overlap statistic of `spatial-order.md`. Row groups from a space-filling-curve sort touch each other, so that statistic is near 1.0 for perfectly tiled data.
 
 ## CI
 
