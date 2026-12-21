@@ -335,6 +335,8 @@ The script writes these files:
 | `src/rashid_core/_schemas/extension-registry.json` | The profile's extension registry, as a name-to-URI map for `PTL-CNF-004` |
 | `tests/fixtures/requirements.yaml` | The requirements manifest for the spec-coverage gate |
 | `tests/fixtures/spatial-metric-vectors.json` | Test vectors for the spatial-order method of `PTL-DAT-006` |
+| `SPEC_REF` | The spec commit that the fixtures came from |
+| `src/rashid_core/_schemas/spec-ref.json` | The same commit, in the wheel for `rashid --version` and the JSON report |
 
 `scripts/vendor_stac_schemas.py` vendors the STAC schemas. `rashid_core._jsonschema` normalizes each `$id` when it loads a schema, and never on disk, so `--check` compares the files with upstream byte for byte.
 

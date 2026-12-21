@@ -256,7 +256,7 @@ def specifications_rust_registry() -> Any:
 def compile_rust(schema: dict[str, Any], registry: Any, *, draft7: bool = False) -> Any | None:
     """Compile ``schema`` with ``jsonschema-rs`` to judge as ``jsonschema`` does, or None.
 
-    None when jsonschema-rs cannot compile it (an up-front ``$ref``, say), so ``jsonschema`` runs alone.
+    None when jsonschema-rs cannot compile it, e.g. a ``$ref`` it cannot resolve eagerly; ``jsonschema`` runs alone.
     """
     import jsonschema_rs
 

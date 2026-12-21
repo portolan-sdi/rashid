@@ -309,7 +309,7 @@ def _check_tile_size(key: str, files: AssetFiles) -> list[DataDefect]:
 
 
 def _check_cog_stats(key: str, files: AssetFiles) -> list[DataDefect]:
-    """Every COG band MUST embed min/max/mean/stddev and SHOULD embed valid percent (formats.md:95).
+    """Every COG band MUST embed min/max/mean/stddev and SHOULD embed valid percent (formats.md:95, formats.md:121).
 
     Valid percent is a MUST with nodata. Only GDAL_METADATA stats count, so read with PAM off.
     """

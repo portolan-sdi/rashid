@@ -50,22 +50,35 @@ class ValidationOptions:
     ``rules=None`` selects default rules (empty skips them); ``live=None`` means on for URLs only.
     """
 
+    #: Disabled rule ids. PTL-STR-001, PTL-EXT-001, PTL-SCH-001, or all PTL-DAT or PTL-LIV ids skip a pass.
     config: RulesConfig | None = None
     rules: Sequence[Rule] | None = None
+    #: The offline STAC 1.1.0 core-schema pass.
     structural: bool = True
     structural_validator: _Validator | None = None
+    #: Validate each declared extension against its registry-pinned schema; unlisted ones warn.
     extensions: bool = True
+    #: The Portolan profile schema pass; off by default because it overlaps the metadata pass.
     schema: bool = False
     schema_validator: _Validator | None = None
+    #: Fetch a profile schema the wheel lacks, or an unlisted extension's schema, over https.
     schema_allow_network: bool = False
+    #: Profile URI to parsed schema; these take precedence over bundled and fetched copies.
     schema_map: Mapping[str, dict[str, Any]] | None = None
+    #: Read asset bytes to check checksum, size, format, and spatial metadata.
     data: bool = True
     data_validator: DataValidator | None = None
+    #: Which assets the data pass may read; ``LocalOnlyReader`` keeps it to files in the tree.
     data_reader_factory: DataReaderFactory | None = None
+    #: Probe hosting for range and CORS; ``None`` means on for a catalog URL, off on disk.
     live: bool | None = None
+    #: A replacement prober; its ``head`` must be thread-safe.
     live_prober: LiveProber | None = None
+    #: The https URL the root is published under; else the catalog URL, else the root ``self`` link.
     live_base_url: str | None = None
+    #: A replacement document fetcher for a catalog URL, chiefly for tests.
     fetcher: Fetcher | None = None
+    #: The most documents a crawl of a catalog URL fetches.
     max_documents: int = DEFAULT_MAX_DOCUMENTS
 
 

@@ -53,7 +53,7 @@ class _MirrorRows:
     bboxes: list[Any] | None
 
 
-def check_mirror(  # noqa: PLR0911 - guard clauses follow the documented skip conditions
+def check_mirror(  # noqa: PLR0911 - one guard per skip condition
     node: Node, key: str, files: AssetFiles, graph: CatalogGraph | None
 ) -> list[DataDefect]:
     """A mirror MUST reproduce the collection's items (PORTO-FMT-042).
