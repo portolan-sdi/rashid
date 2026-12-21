@@ -42,6 +42,7 @@ def test_native_geometry_is_accepted_and_still_checks_groups(
     path = directory / "native.parquet"
     assets.write_geoparquet(path, points=assets.interleaved_points(), covering=False)
     table = pq.read_table(path)
+    assert table.schema.metadata is not None
     geo = json.loads(table.schema.metadata[b"geo"])
     geo["version"] = "2.0.0"
     geometry = pa.ExtensionArray.from_storage(

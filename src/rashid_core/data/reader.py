@@ -37,7 +37,7 @@ class Locator:
         """The path GDAL/rasterio opens: a local path, or a ``/vsicurl/`` URL."""
         return f"/vsicurl/{self.source}" if self.is_remote else self.source
 
-    def open_binary(self) -> io.IOBase:
+    def open_binary(self) -> io.RawIOBase | io.BufferedIOBase:
         """A seekable binary handle: a local file, or an HTTP-range reader."""
         if self.is_remote:
             return _HttpRangeFile(self.source, self.size)
