@@ -328,6 +328,32 @@ def test_class_at_band_nodata_must_be_marked(catalog: CatalogBuilder) -> None:
     assert findings[0].expected is True
 
 
+@pytest.mark.parametrize("nodata", ["nan", "-inf", 0.5])
+def test_a_nodata_that_no_class_can_have_asks_to_drop_the_flag(
+    catalog: CatalogBuilder, nodata: Any
+) -> None:
+    """Class values are integers, so an example with the class's value would change the band."""
+
+    def set_nodata(data: dict[str, Any]) -> None:
+        data["assets"]["data"]["bands"][0]["nodata"] = nodata
+
+    (finding,) = findings_for(validate(_built(catalog, set_nodata)), "PTL-CLS-003")
+    assert finding.fix_hint.startswith("drop the class's nodata flag")
+    assert '"nodata": 0' not in finding.fix_hint
+    assert finding.json_pointer == f"{_POINTER}/0/value"
+    assert (finding.expected, finding.actual) == (nodata, 0)
+
+
+def test_a_null_nodata_offers_a_value(catalog: CatalogBuilder) -> None:
+    def set_null(data: dict[str, Any]) -> None:
+        data["assets"]["data"]["bands"][0]["nodata"] = None
+
+    (finding,) = findings_for(validate(_built(catalog, set_null)), "PTL-CLS-003")
+    assert finding.fix_hint.startswith('set "nodata": 0 in place of null, or drop')
+    assert finding.json_pointer == f"{_POINTER}/0/value"
+    assert (finding.expected, finding.actual) == (None, 0)
+
+
 @pytest.mark.parametrize("nodata", [0.0, "nan"])
 def test_band_nodata_compares_as_a_number(catalog: CatalogBuilder, nodata: Any) -> None:
     def set_nodata(data: dict[str, Any]) -> None:
@@ -335,6 +361,96 @@ def test_band_nodata_compares_as_a_number(catalog: CatalogBuilder, nodata: Any) 
 
     findings = findings_for(validate(_built(catalog, set_nodata)), "PTL-CLS-003")
     assert len(findings) == (0 if nodata == 0.0 else 1)
+
+
+_SPEC_SECTION = "specs/portolan/formats.md#classified-rasters"
+
+
+def _unmark(data: dict[str, Any]) -> None:
+    del _classes(data)[0]["nodata"]
+
+
+def _drop_nodata(data: dict[str, Any]) -> None:
+    del data["assets"]["data"]["bands"][0]["nodata"]
+
+
+def _change_nodata(data: dict[str, Any]) -> None:
+    data["assets"]["data"]["bands"][0]["nodata"] = 255
+
+
+@pytest.mark.parametrize(
+    ("mutate", "nodata"), [(_unmark, 0), (_drop_nodata, 0), (_change_nodata, 255)]
+)
+def test_nodata_hint_shows_the_shape_and_the_spec_section(
+    catalog: CatalogBuilder, mutate: Any, nodata: int
+) -> None:
+    (finding,) = findings_for(validate(_built(catalog, mutate)), "PTL-CLS-003")
+    marked = f'{{"value": {nodata}, "name": "no-data", "title": "No data", "nodata": true}}'
+    assert f'{{"nodata": {nodata}, "classification:classes": [{marked}]}}' in finding.fix_hint
+    assert _SPEC_SECTION in finding.fix_hint
+
+
+def test_nodata_in_raster_bands_does_not_reach_the_asset_list(catalog: CatalogBuilder) -> None:
+    """PORTO-FMT-057 reads the nodata of the object that has the list, so the hint names it."""
+
+    def split(data: dict[str, Any]) -> None:
+        asset = data["assets"]["data"]
+        band = asset.pop("bands")[0]
+        asset["classification:classes"] = band["classification:classes"]
+        asset["raster:bands"] = [{"nodata": 0}]
+
+    (finding,) = findings_for(validate(_built(catalog, split)), "PTL-CLS-003")
+    assert "/assets/data declares no nodata" in finding.message
+    assert 'set "nodata": 0 on /assets/data' in finding.fix_hint
+
+
+def _on_the_object(data: dict[str, Any]) -> None:
+    data["classification:classes"] = _classes(data)
+    del data["assets"]["data"]["bands"][0]["classification:classes"]
+
+
+def _on_a_multi_band_asset(data: dict[str, Any]) -> None:
+    asset = data["assets"]["data"]
+    asset["classification:classes"] = asset["bands"][0].pop("classification:classes")
+
+
+def _on_a_legacy_band(data: dict[str, Any]) -> None:
+    asset = data["assets"]["data"]
+    asset["raster:bands"] = [{"classification:classes": _classes(data)}, {}]
+    del asset["bands"]
+
+
+@pytest.mark.parametrize("move", [_on_the_object, _on_a_multi_band_asset, _on_a_legacy_band])
+def test_a_misplaced_list_is_left_to_placement(catalog: CatalogBuilder, move: Any) -> None:
+    """The wrong object has no nodata, so PTL-CLS-003 would ask for a value that is there."""
+    report = validate(_built(catalog, move))
+    assert findings_for(report, "PTL-CLS-003") == []
+    assert len(findings_for(report, "PTL-CLS-005")) == 1
+
+
+def test_a_list_in_item_properties_is_left_to_placement(catalog: CatalogBuilder) -> None:
+    """The data asset already has the nodata that PTL-CLS-003 would ask for."""
+    raster = _raster_asset()
+    classes = raster["bands"][0].pop("classification:classes")
+    catalog.collection("flood").item(
+        "scene", assets={"data": raster}, properties={"classification:classes": classes}
+    )
+    report = validate(catalog.write())
+    assert findings_for(report, "PTL-CLS-003") == []
+    (finding,) = findings_for(report, "PTL-CLS-005")
+    assert "onto its bands entry if it has more bands" in finding.fix_hint
+    assert '{"nodata": 0, "classification:classes": [{"value": 0,' in finding.fix_hint
+    assert _SPEC_SECTION in finding.fix_hint
+
+
+def test_the_placement_hint_adds_no_nodata_to_a_list_without_one(catalog: CatalogBuilder) -> None:
+    def move(data: dict[str, Any]) -> None:
+        _on_the_object(data)
+        del data["classification:classes"][0]
+
+    (finding,) = findings_for(validate(_built(catalog, move)), "PTL-CLS-005")
+    assert 'Expected shape: {"classification:classes": [{"value": 1,' in finding.fix_hint
+    assert '"nodata"' not in finding.fix_hint
 
 
 # --- PTL-CLS-005 -------------------------------------------------------------
