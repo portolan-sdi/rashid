@@ -46,10 +46,6 @@ from rashid_core.model import Severity, json_pointer
 # formats.md:75 — a GeoParquet row group MUST hold no more than this many rows.
 _MAX_ROW_GROUP_ROWS = 150_000
 
-
-# formats.md:75 — a GeoParquet row group MUST hold no more than this many rows.
-_MAX_ROW_GROUP_ROWS = 150_000
-
 # spatial-order.md: expected share of bytes a row-weighted query window skips, versus an ideal
 # tiling with as many row groups. Closed form, O(n^2), footer only, no seed, so reproducible.
 _QUERY_FRACTION = 0.10
