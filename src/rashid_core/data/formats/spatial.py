@@ -10,6 +10,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from pyproj import CRS, Transformer
+from pyproj.exceptions import ProjError
 
 from rashid_core._media import is_overview_asset
 from rashid_core._stac import is_integer, is_mirror_asset, roles_of
@@ -293,7 +294,14 @@ def as_bbox(bbox: Any) -> list[float] | None:
 
 
 def wgs84_bounds(geo: Geo) -> Wgs84Bounds | None:
-    """Bracket the WGS84 envelope of the data behind a native bbox."""
+    """Bracket the WGS84 envelope of the data; None if its bounds have no place in WGS84."""
+    try:
+        return _wgs84_bounds(geo)
+    except ProjError:  # the surface of another planet, or a bbox that the projection cannot hold
+        return None
+
+
+def _wgs84_bounds(geo: Geo) -> Wgs84Bounds | None:
     if geo.bbox is None:
         return None
     transformer = None

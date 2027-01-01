@@ -15,7 +15,7 @@ from pyproj import CRS
 
 from rashid_core import validate
 from rashid_core._media import COG_MEDIA_TYPE, PARQUET_MEDIA_TYPE, PMTILES_MEDIA_TYPE
-from rashid_core.ids import DAT_CONSISTENCY
+from rashid_core.ids import DAT_CONSISTENCY, DAT_UNAVAILABLE
 from rashid_core.model import Finding, Severity
 from tests.conftest import CatalogBuilder, findings_for, mutate_json
 from tests.integration import _data_assets as assets
@@ -233,3 +233,22 @@ def test_an_item_mirror_does_not_inherit_the_crs_of_the_data(tmp_path: Path) -> 
     )
     (finding,) = _consistency(tmp_path)
     assert finding.json_pointer == "/assets/items"
+
+
+# --- bounds that have no place in WGS84 -------------------------------------------
+
+
+def test_a_crs_of_another_planet_does_not_stop_the_data_pass(tmp_path: Path) -> None:
+    """PROJ refuses a transformation from Mars to Earth."""
+    mars = CRS.from_user_input("IAU_2015:49900").to_json_dict()
+    report = validate(parquet_item(tmp_path, geo_column={"crs": mars}))
+    assert findings_for(report, DAT_CONSISTENCY) == findings_for(report, DAT_UNAVAILABLE) == []
+
+
+def test_a_raster_without_a_crs_is_not_compared_in_degrees(tmp_path: Path) -> None:
+    catalog = CatalogBuilder(tmp_path)
+    asset = {"href": "./d.tif", "type": COG_MEDIA_TYPE, "roles": ["data"]}
+    catalog.collection("roads", assets={}).item("part", assets={"data": asset})
+    catalog.write()
+    assets.write_cog(tmp_path / "roads" / "part" / "d.tif", size=256, west=136000.0, crs=None)
+    assert _consistency(tmp_path) == []

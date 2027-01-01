@@ -276,6 +276,7 @@ def write_cog(  # noqa: PLR0913 - keyword-only fixture settings vary independent
     mask: bool = False,
     colormap: dict[int, tuple[int, int, int, int]] | None = None,
     west: float = BBOX[0],
+    crs: str | None = "EPSG:4326",
 ) -> None:
     """A valid COG; by default it has internal overviews and statistics on band 1 only.
 
@@ -293,7 +294,7 @@ def write_cog(  # noqa: PLR0913 - keyword-only fixture settings vary independent
             width=size,
             count=count,
             dtype=dtype,
-            crs="EPSG:4326",
+            crs=crs,
             transform=from_bounds(west, BBOX[1], west + 2, BBOX[3], size, size),
             compress="deflate",
             blocksize=blocksize if blocksize is not None else min(512, size),

@@ -13,9 +13,11 @@ pytest.importorskip("rasterio")
 
 from hypothesis import given
 from hypothesis import strategies as st
+from pyproj import CRS
 
 from rashid_core import ValidationOptions, validate
 from rashid_core._media import PMTILES_MEDIA_TYPE
+from rashid_core.data.formats.spatial import Geo, wgs84_bounds
 from rashid_core.ids import DAT_CONSISTENCY
 from rashid_core.model import Finding, Severity
 from tests.conftest import PORTOLAN_URI, CatalogBuilder, findings_for
@@ -93,3 +95,20 @@ def test_proj_epsg_is_removed_only_for_a_collection_on_v2_or_later(
         found = findings_for(report, "PTL-DAT-029")
     on_v1 = bool(versions & {"v1.0.0", "v1.2.0"})
     assert bool(found) == ("proj:epsg" in fields and bool(versions) and not on_v1)
+
+
+@given(
+    body=st.sampled_from(["IAU_2015:49900", "IAU_2015:30100", "IAU_2015:19900"]),
+    west=st.floats(-180, 170),
+    south=st.floats(-90, 80),
+)
+def test_bounds_on_another_body_are_no_wgs84_bounds(body: str, west: float, south: float) -> None:
+    crs = CRS.from_user_input(body)
+    geo = Geo(bbox=[west, south, west + 10, south + 10], epsg=crs.to_epsg(), crs=crs)
+    assert wgs84_bounds(geo) is None
+
+
+def test_a_bbox_that_proj_cannot_transform_has_no_bounds() -> None:
+    """South and north are swapped, in a CRS that turns the pole."""
+    rotated = CRS.from_proj4("+proj=ob_tran +o_proj=longlat +o_lon_p=0 +o_lat_p=40 +lon_0=10")
+    assert wgs84_bounds(Geo(bbox=[0, 60, 10, -60], epsg=None, crs=rotated)) is None

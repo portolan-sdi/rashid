@@ -416,7 +416,8 @@ def geo_from_raster(files: AssetFiles) -> Geo | None:
         bounds = src.bounds
         crs = CRS.from_wkt(src.crs.to_wkt()) if src.crs else None
         return Geo(
-            bbox=[bounds.left, bounds.bottom, bounds.right, bounds.top],
+            # Without a CRS the bounds have no unit, so they are no footprint.
+            bbox=[bounds.left, bounds.bottom, bounds.right, bounds.top] if crs else None,
             epsg=crs.to_epsg() if crs else None,
             crs=crs,
             # the grid extent, which a nodata collar can hold well inside it
