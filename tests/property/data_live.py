@@ -320,6 +320,12 @@ def _undocumented_vector(root: Path) -> ValidationOptions:
     return _LEAN
 
 
+@breaks(ids.DAT_COLUMN_SCHEMA)
+def _stale_column(root: Path) -> ValidationOptions:
+    mutate_json(_vector(root), lambda d: d["table:columns"][1].update(name="stale"))
+    return _LEAN
+
+
 @breaks(ids.DAT_OVERVIEW_FORMAT)
 def _single_band_overview(root: Path) -> ValidationOptions:
     directory = collection_of(root, "raster")

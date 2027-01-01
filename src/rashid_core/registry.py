@@ -475,6 +475,13 @@ _PASS_CHECKS: tuple[CheckInfo, ...] = (
         stage="data",
     ),
     CheckInfo(
+        ids.DAT_COLUMN_SCHEMA,
+        "the declared columns of a data asset are the columns of its Parquet file",
+        Severity.WARNING,
+        ("PORTO-FMT-046", "PORTO-FMT-047", "PORTO-FMT-037"),
+        stage="data",
+    ),
+    CheckInfo(
         ids.DAT_GEO_BBOX,
         "the bbox in the geo metadata matches the row-group statistics of the file",
         Severity.WARNING,

@@ -16,6 +16,7 @@ from rashid_core.catalog import CatalogGraph, Node
 from rashid_core.data._results import DataDefect
 from rashid_core.data.formats import _files
 from rashid_core.data.formats._files import AssetFiles
+from rashid_core.data.formats.columns import partition_columns
 from rashid_core.data.formats.geoparquet import check_geoparquet, partitioned_vector_columns
 from rashid_core.data.reader import BUCKET_PROBE, AssetReader, Locator
 from rashid_core.ids import DAT_ORDERING, DAT_PARTITION_SCHEMA, DAT_UNAVAILABLE
@@ -92,6 +93,7 @@ def _read_partitions(
                 continue
             if not schemas:
                 collection.extend(partitioned_vector_columns(node, parquet))
+                collection.extend(partition_columns(node, parquet, match))
             schemas.append((match, {field.name: str(field.type) for field in parquet.schema_arrow}))
             if not declared:
                 found.extend(
