@@ -2107,7 +2107,7 @@ def test_every_native_geometry_column_needs_statistics(monkeypatch: pytest.Monke
     ]
     monkeypatch.setattr(geoparquet, "_native_geo_columns", lambda _p: ["geometry", "footprint"])
     boxes, defects = geoparquet._rowgroup_stat_defects("data", _FakeParquet(groups), _GEO_2X)
-    assert boxes is None
+    assert boxes == ([box, box], [0, 1])  # of the primary column, which has them all
     assert [(d.rule_id, d.severity) for d in defects] == [(DAT_ROWGROUP_STATS, Severity.ERROR)]
     assert "footprint" in defects[0].message
 
@@ -2195,15 +2195,15 @@ def test_empty_native_statistics_on_a_chunk_with_rows_are_missing(
 ) -> None:
     path = tmp_path / "two.parquet"
     _two_native_columns(path, "g2")
-    monkeypatch.setattr(geoparquet, "_all_null", lambda *_args: False)
+    monkeypatch.setattr(geoparquet, "_holds_no_geometry", lambda *_args: False)
     defects = [d for d in _gpq(path) if d.rule_id == DAT_ROWGROUP_STATS]
     assert [d.severity for d in defects] == [Severity.ERROR]
     assert "g2" in defects[0].message
 
 
-def test_an_unreadable_chunk_does_not_prove_all_null() -> None:
+def test_an_unreadable_chunk_does_not_prove_it_empty() -> None:
     class Broken:
         def read_row_group(self, *_args: object, **_kwargs: object) -> object:
             raise OSError("gone")
 
-    assert geoparquet._all_null(Broken(), 0, "g2") is False
+    assert geoparquet._holds_no_geometry(Broken(), 0, "g2") is False

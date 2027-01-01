@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 import numpy as np
 import pyarrow as pa
+import shapely
 from pyproj import CRS
 
 from rashid_core import _json
@@ -143,8 +144,7 @@ def _check_structure(
         key, parquet, geo, recommend_covering=has_geo_key, subject=subject
     )
     defects.extend(stat_defects)
-    # None can also mean that another geometry column has no statistics.
-    files.row_boxes = bboxes or _native_bboxes(parquet, geo)
+    files.row_boxes = bboxes
     defects.extend(_stated_extent_defects(key, parquet, geo, files.row_boxes, subject=subject))
     if rows:
         defects.extend(_order_defects(key, parquet, geo, bboxes, subject=subject))
@@ -166,9 +166,11 @@ def _order_defects(
         # row check judges the file (formats.md, Row check).
         return _row_ordering_defects(key, parquet, geo, shape, subject=subject)
     boxes, kept = bboxes
+    if not boxes:
+        return []  # no row has a position, so the rows have no spatial order
     row_counts = [meta.row_group(i).num_rows for i in kept]
     sizes = _rowgroup_compressed_sizes(meta)
-    layout = _RowGroupLayout(boxes, row_counts, [sizes[i] for i in kept], shape)
+    layout = _RowGroupLayout(boxes, kept, row_counts, [sizes[i] for i in kept], shape)
     return _ordering_defects(key, parquet, geo, layout, subject=subject)
 
 
@@ -602,11 +604,11 @@ def _rowgroup_stat_defects(
     Covering or native stats satisfy the MUST (PORTO-FMT-007); native alone warns on 2.x (PORTO-FMT-008).
     """
     subject = subject or f"asset '{key}'"
-    boxes = _covering_bboxes(parquet, geo)
-    if boxes is not None:
-        return boxes, []
+    covering = _covering_bboxes(parquet, geo)
+    if covering is not None:
+        return covering, []
     native = _native_bboxes(parquet, geo)
-    if native is None or not native[0]:
+    if native is None:
         return None, [
             DataDefect(
                 DAT_ROWGROUP_STATS,
@@ -616,7 +618,6 @@ def _rowgroup_stat_defects(
                 key,
             )
         ]
-    boxes = native
     bare = [
         name
         for name in _native_geo_columns(parquet)
@@ -624,7 +625,7 @@ def _rowgroup_stat_defects(
         and _native_bboxes(parquet, {"primary_column": name}) is None
     ]
     if bare:
-        return None, [
+        return native, [
             DataDefect(
                 DAT_ROWGROUP_STATS,
                 Severity.ERROR,
@@ -634,8 +635,8 @@ def _rowgroup_stat_defects(
             )
         ]
     if not recommend_covering:
-        return boxes, []
-    return boxes, [
+        return native, []
+    return native, [
         DataDefect(
             DAT_ROWGROUP_STATS,
             Severity.WARNING,
@@ -650,7 +651,7 @@ def _rowgroup_stat_defects(
 def _native_bboxes(parquet: Any, geo: dict[str, Any]) -> _Boxes | None:
     """Per-row-group boxes, with row-group indexes, from native ``GeospatialStatistics``.
 
-    An all-null chunk is skipped as prunable; returns None when a chunk lacks statistics.
+    A chunk of null and empty geometries is skipped as prunable; returns None when a chunk lacks statistics.
     """
     primary = geo.get("primary_column")
     if not isinstance(primary, str):
@@ -668,7 +669,7 @@ def _native_bboxes(parquet: Any, geo: dict[str, Any]) -> _Boxes | None:
             return None
         corners = (stats.xmin, stats.ymin, stats.xmax, stats.ymax)
         if None in corners:
-            if stats.geospatial_types or not _all_null(parquet, i, primary):
+            if not _holds_no_geometry(parquet, i, primary):
                 return None
             continue
         boxes.append(tuple(float(c) for c in corners))  # type: ignore[arg-type]
@@ -676,16 +677,29 @@ def _native_bboxes(parquet: Any, geo: dict[str, Any]) -> _Boxes | None:
     return boxes, kept
 
 
-def _all_null(parquet: Any, group: int, column: str) -> bool:
-    """Whether every row of ``column`` in row group ``group`` is null.
+def _holds_no_geometry(parquet: Any, group: int, column: str) -> bool:
+    """Whether every geometry of ``column`` in row group ``group`` is null or empty.
 
-    Geometry chunks carry no null count, so this reads the chunk; only when geo stats are empty.
+    The footer counts neither, so this reads the chunk; only when its geo statistics are empty.
     """
     try:
         chunk = parquet.read_row_group(group, columns=[column]).column(0)
+        geometries = _wkb_geometries(chunk, on_invalid="raise")
     except Exception:  # an unreadable chunk does not prove the statistics
         return False
-    return bool(chunk.null_count == len(chunk))
+    if geometries is None:
+        return False
+    return bool(np.all(shapely.is_missing(geometries) | shapely.is_empty(geometries)))
+
+
+def _wkb_geometries(column: Any, *, on_invalid: Literal["raise", "ignore"]) -> Any:
+    """The geometries of a WKB column; None for another encoding, such as native GeoArrow."""
+    column = column.combine_chunks()
+    if isinstance(column, pa.ExtensionArray):
+        column = column.storage
+    if not (pa.types.is_binary(column.type) or pa.types.is_large_binary(column.type)):
+        return None
+    return shapely.from_wkb(column.to_numpy(zero_copy_only=False), on_invalid=on_invalid)
 
 
 def _covering_leaf_indices(parquet: Any, geo: dict[str, Any]) -> dict[str, int] | None:
@@ -805,10 +819,11 @@ def _rowgroup_compressed_sizes(meta: Any) -> list[float]:
 class _RowGroupLayout:
     """The footer facts the ordering verdict reads: boxes, rows, bytes.
 
-    ``row_counts`` and ``sizes`` cover boxed row groups only; ``shape`` is (rows, row groups).
+    All cover boxed row groups only, which ``kept`` numbers; ``shape`` is (rows, row groups).
     """
 
     bboxes: list[tuple[float, float, float, float]]
+    kept: list[int]
     row_counts: list[int]
     sizes: list[float]
     shape: tuple[int, int]
@@ -833,6 +848,7 @@ def _ordering_defects(
     if verdict == "pass":
         return []
     if verdict == "fail":
+        score = replace(score, largest=tuple(layout.kept[i] for i in score.largest))
         summary = _pruning_summary(score, "row group", judged=True)
         return [
             DataDefect(
@@ -1039,19 +1055,15 @@ def _geometry_row_bboxes(
 
     Coordinate min/max, approximate for ``GEOGRAPHY`` as the spec accepts; no antimeridian handling.
     """
-    import shapely
-
     primary = geo.get("primary_column")
     if not isinstance(primary, str):
         return None
     try:
-        column = parquet.read(columns=[primary]).column(0).combine_chunks()
-        if isinstance(column, pa.ExtensionArray):
-            column = column.storage
-        if not (pa.types.is_binary(column.type) or pa.types.is_large_binary(column.type)):
-            return None  # a GeoArrow native encoding, not WKB
-        geometries = shapely.from_wkb(column.to_numpy(zero_copy_only=False), on_invalid="ignore")
+        column = parquet.read(columns=[primary]).column(0)
+        geometries = _wkb_geometries(column, on_invalid="ignore")
     except Exception:
+        return None
+    if geometries is None:
         return None
     bounds = shapely.bounds(geometries)
     missing = np.any(np.isnan(bounds), axis=1)
