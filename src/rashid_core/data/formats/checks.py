@@ -43,6 +43,7 @@ from rashid_core.data.formats.spatial import (
     declared_epsg,
     epsg_defect,
     geo_from_pmtiles,
+    horizontal_code,
     unreadable_spatial_metadata,
     wgs84_bounds,
 )
@@ -172,9 +173,11 @@ def _check_consistency(
 
     defects: list[DataDefect] = []
     # A PMTiles header gives its bounds in degrees, not the CRS of the tiles.
-    epsg_claim = declared_epsg(node, asset) if expected != "pmtiles" else None
-    if epsg_claim is not None and geo.epsg is not None and epsg_claim.value != geo.epsg:
-        defects.append(epsg_defect(node, key, epsg_claim, geo.epsg))
+    if expected != "pmtiles" and geo.epsg is not None:
+        for claim in declared_epsg(node, asset):
+            if claim.value != geo.epsg and claim.value != horizontal_code(geo):
+                defects.append(epsg_defect(node, key, claim, geo.epsg))
+                break
 
     bbox_claim = declared_bbox(node)
     bounds = wgs84_bounds(geo)

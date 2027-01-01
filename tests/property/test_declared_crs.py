@@ -20,9 +20,11 @@ from rashid_core.ids import DAT_CONSISTENCY
 from rashid_core.model import Finding, Severity
 from tests.conftest import CatalogBuilder, findings_for
 from tests.integration import _data_assets as assets
-from tests.integration.test_declared_crs import parquet_item, write_pmtiles
+from tests.integration.test_declared_crs import declared_as, parquet_item, write_pmtiles
 
 _CODES = st.sampled_from([4326, 3857, 28992, 32631, 2056])
+
+_FIELDS = st.sampled_from(["proj:epsg", "proj:code", "proj:wkt2", "proj:projjson"])
 
 
 def _consistency(root: Path) -> list[Finding]:
@@ -62,3 +64,13 @@ def test_an_unknown_crs_never_contradicts_the_metadata(
             Path(tmp), claim, points=points, covering=covering, geo_column={"crs": None}
         )
         assert [finding.severity for finding in _consistency(root)] == [Severity.INFO]
+
+
+@given(field=_FIELDS, declared=_CODES, actual=_CODES)
+def test_each_field_is_right_exactly_when_it_names_the_crs_of_the_file(
+    field: str, declared: int, actual: int
+) -> None:
+    with TemporaryDirectory() as tmp:
+        root = parquet_item(Path(tmp), {field: declared_as(field, declared)}, epsg=actual)
+        found = [f for f in _consistency(root) if f.json_pointer == f"/properties/{field}"]
+        assert len(found) == (declared != actual)

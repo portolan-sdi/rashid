@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 import struct
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
@@ -10,6 +11,8 @@ from typing import Any
 
 from pyproj import CRS, Transformer
 
+from rashid_core._media import is_overview_asset
+from rashid_core._stac import is_integer, is_mirror_asset, roles_of
 from rashid_core.catalog import Node
 from rashid_core.data._results import DataDefect
 from rashid_core.data.reader import Locator
@@ -44,13 +47,24 @@ _TURN = 360.0
 
 @dataclass(frozen=True)
 class _EpsgDeclaration:
-    """A ``proj:epsg`` value and the document node that declares it.
+    """The EPSG code of a declared CRS and the document node that declares it.
 
     ``pointer`` is ``None`` when the asset declares it; else it locates the inherited field.
     """
 
     value: int
     pointer: str | None
+    field: str = "proj:epsg"
+
+    def __str__(self) -> str:
+        """The declaration as a message names it: ``proj:code EPSG:3857``."""
+        return f"{self.field} {self.as_written(self.value) or f'EPSG:{self.value}'}"
+
+    def as_written(self, code: int) -> int | str | None:
+        """``code`` as the value of the field; None if the field holds a whole CRS definition."""
+        if self.field == "proj:epsg":
+            return code
+        return f"EPSG:{code}" if self.field == "proj:code" else None
 
 
 @dataclass(frozen=True)
@@ -126,10 +140,10 @@ def epsg_defect(node: Node, key: str, declared: _EpsgDeclaration, actual: int) -
         return DataDefect(
             DAT_CONSISTENCY,
             Severity.WARNING,
-            f"asset '{key}' declares proj:epsg {declared.value} but its data is EPSG:{actual}",
+            f"asset '{key}' declares {declared} but its data is EPSG:{actual}",
             key,
-            expected=actual,
-            actual=declared.value,
+            expected=declared.as_written(actual),
+            actual=declared.as_written(declared.value),
         )
     where = (
         "in its properties"
@@ -139,12 +153,12 @@ def epsg_defect(node: Node, key: str, declared: _EpsgDeclaration, actual: int) -
     return DataDefect(
         DAT_CONSISTENCY,
         Severity.WARNING,
-        f"{node.kind} '{node.id}' declares proj:epsg {declared.value} {where}, which its "
+        f"{node.kind} '{node.id}' declares {declared} {where}, which its "
         f"assets inherit, but the asset data is EPSG:{actual}",
         key,
         json_pointer=declared.pointer,
-        expected=actual,
-        actual=declared.value,
+        expected=declared.as_written(actual),
+        actual=declared.as_written(declared.value),
     )
 
 
@@ -558,19 +572,54 @@ def declared_bbox(node: Node) -> list[float] | None:
         return None
 
 
-def declared_epsg(node: Node, asset: dict[str, Any]) -> _EpsgDeclaration | None:
-    """Find the ``proj:epsg`` an asset is governed by, and where it is written.
+#: The fields that state the CRS of the data; STAC Projection v2 replaced ``proj:epsg``.
+_CRS_FIELDS = ("proj:epsg", "proj:code", "proj:wkt2", "proj:projjson")
 
-    The asset's own value wins, then the object's ``properties``, then its document root.
+
+def declared_epsg(node: Node, asset: dict[str, Any]) -> list[_EpsgDeclaration]:
+    """The EPSG codes that the nearest CRS declaration of an asset resolves to, even when null.
+
+    The asset's own fields win; only a data asset inherits from ``properties``, then the root.
     """
-    sources: tuple[tuple[Any, str | None], ...] = (
-        (asset, None),
-        (node.data.get("properties", {}), json_pointer("properties", "proj:epsg")),
-        (node.data, json_pointer("proj:epsg")),
-    )
-    for source, pointer in sources:
-        if isinstance(source, dict):
-            value = source.get("proj:epsg")
-            if isinstance(value, int) and not isinstance(value, bool):
-                return _EpsgDeclaration(value, pointer)
-    return None
+    sources: list[tuple[Any, str | None]] = [(asset, None)]
+    derived = is_mirror_asset(asset) or is_overview_asset(asset)
+    if "data" in roles_of(asset) and not derived:
+        # An overview can be in Web Mercator, and an item mirror is in OGC:CRS84.
+        sources += [(node.data.get("properties"), json_pointer("properties")), (node.data, "")]
+    for source, prefix in sources:
+        if not isinstance(source, dict) or not any(field in source for field in _CRS_FIELDS):
+            continue
+        return [
+            _EpsgDeclaration(
+                code, None if prefix is None else json_pointer(field, prefix=prefix), field
+            )
+            for field in _CRS_FIELDS
+            if (code := _epsg_code(field, source.get(field))) is not None
+        ]
+    return []
+
+
+_CRS_CODE = re.compile(r"[A-Za-z][\w-]*:[\w.-]+")
+
+
+def _epsg_code(field: str, value: Any) -> int | None:
+    """The EPSG code of one CRS field, None when it is null, malformed, or has no code."""
+    if field == "proj:epsg":
+        return int(value) if is_integer(value) else None
+    try:
+        code: int | None = None
+        if field == "proj:projjson" and isinstance(value, dict):
+            # pyproj reads an object with either key as PROJ parameters, not as PROJJSON.
+            code = None if {"proj", "init"} & value.keys() else CRS.from_json_dict(value).to_epsg()
+        elif field == "proj:wkt2" and isinstance(value, str):
+            code = CRS.from_wkt(value).to_epsg()
+        elif field == "proj:code" and isinstance(value, str) and _CRS_CODE.fullmatch(value):
+            code = CRS.from_user_input(value).to_epsg()
+    except Exception:  # not a CRS that pyproj knows, so nothing to compare
+        return None
+    return code
+
+
+def horizontal_code(geo: Geo) -> int | None:
+    """The EPSG code of the horizontal part of the file's CRS: 28992 for EPSG:7415."""
+    return None if geo.crs is None else geo.crs.to_2d().to_epsg()

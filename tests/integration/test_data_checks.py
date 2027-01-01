@@ -406,10 +406,10 @@ def test_declared_epsg_from_properties() -> None:
         id="i",
         data={"properties": {"proj:epsg": 3857}},
     )
-    inherited = spatial.declared_epsg(node, {})
-    assert inherited == spatial._EpsgDeclaration(3857, "/properties/proj:epsg")
-    own = spatial.declared_epsg(node, {"proj:epsg": 32631})  # asset wins
-    assert own == spatial._EpsgDeclaration(32631, None)
+    inherited = spatial.declared_epsg(node, {"roles": ["data"]})
+    assert inherited == [spatial._EpsgDeclaration(3857, "/properties/proj:epsg")]
+    own = spatial.declared_epsg(node, {"roles": ["data"], "proj:epsg": 32631})  # asset wins
+    assert own == [spatial._EpsgDeclaration(32631, None)]
 
 
 def test_declared_epsg_from_document_root() -> None:
@@ -420,12 +420,13 @@ def test_declared_epsg_from_document_root() -> None:
         id="c",
         data={"proj:epsg": 3857},
     )
-    assert spatial.declared_epsg(node, {}) == spatial._EpsgDeclaration(3857, "/proj:epsg")
+    declared = spatial.declared_epsg(node, {"roles": ["data"]})
+    assert declared == [spatial._EpsgDeclaration(3857, "/proj:epsg")]
 
 
 def test_declared_epsg_absent() -> None:
     node = Node(path=PurePosixPath("c/i/i.json"), abs_path=Path("/x"), kind="item", id="i", data={})
-    assert spatial.declared_epsg(node, {}) is None
+    assert spatial.declared_epsg(node, {"roles": ["data"]}) == []
 
 
 def test_inherited_epsg_defect_points_at_the_declaration() -> None:
