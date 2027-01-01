@@ -19,7 +19,7 @@ from rashid_core.data import ReaderFactory as DataReaderFactory
 from rashid_core.data import Validator as DataValidator
 from rashid_core.data import validate_data
 from rashid_core.extensions import validate_extensions
-from rashid_core.ids import GEN_MISSING_ROOT, GEN_PARTIAL_TREE, GEN_UNPARSEABLE
+from rashid_core.ids import DAT_RASTER_BASE, GEN_MISSING_ROOT, GEN_PARTIAL_TREE, GEN_UNPARSEABLE
 from rashid_core.live import Prober as LiveProber
 from rashid_core.live import validate_live
 from rashid_core.model import Finding, Severity
@@ -71,6 +71,8 @@ class ValidationOptions:
     data_validator: DataValidator | None = None
     #: Which assets the data pass may read; ``LocalOnlyReader`` keeps it to files in the tree.
     data_reader_factory: DataReaderFactory | None = None
+    #: Decode every full-resolution COG block for ``PTL-DAT-024``; reads each raster in full.
+    deep_raster: bool = False
     #: Probe hosting for range and CORS; ``None`` means on for a catalog URL, off on disk.
     live: bool | None = None
     #: A replacement prober; its ``head`` must be thread-safe.
@@ -130,14 +132,20 @@ def _optional_passes(
             )
             if f.rule_id not in config.disabled
         )
-    if options.data and not config.disabled >= check_ids("data", enables_pass_only=True):
+    data_checks = check_ids("data", enables_pass_only=True)
+    if not options.deep_raster:
+        data_checks -= {DAT_RASTER_BASE}
+    if options.data and not config.disabled >= data_checks:
         ran.append("data")
         findings.extend(
             f
             for f in _stage(
                 "data",
                 lambda: validate_data(
-                    graph, options.data_validator, reader_factory=options.data_reader_factory
+                    graph,
+                    options.data_validator,
+                    reader_factory=options.data_reader_factory,
+                    deep_raster=options.deep_raster,
                 ),
             )
             if f.rule_id not in config.disabled

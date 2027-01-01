@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import logging
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 import rasterio
@@ -34,7 +35,12 @@ from rashid_core.data.formats.geoparquet import (
 )
 from rashid_core.data.formats.mirror import check_mirror
 from rashid_core.data.formats.partitions import check_partitions
-from rashid_core.data.formats.raster import check_display, check_raster, geo_from_raster
+from rashid_core.data.formats.raster import (
+    check_base_pixels,
+    check_display,
+    check_raster,
+    geo_from_raster,
+)
 from rashid_core.data.formats.spatial import (
     Geo,
     Wgs84Bounds,
@@ -49,7 +55,7 @@ from rashid_core.data.formats.spatial import (
     unreadable_spatial_metadata,
     wgs84_bounds,
 )
-from rashid_core.data.reader import AssetReader
+from rashid_core.data.reader import AssetReader, check_ended
 from rashid_core.data.storage import expected_format
 from rashid_core.ids import DAT_CONSISTENCY
 from rashid_core.model import Severity
@@ -73,16 +79,21 @@ class _Run:
 
     reader: AssetReader
     graph: CatalogGraph | None
+    deep_raster: bool
 
 
 def check_node(
-    node: Node, reader: AssetReader, graph: CatalogGraph | None = None
+    node: Node,
+    reader: AssetReader,
+    graph: CatalogGraph | None = None,
+    *,
+    deep_raster: bool = False,
 ) -> list[DataDefect]:
     """Verify every asset on ``node`` against its declared metadata.
 
     Without ``graph``, the item-mirror check, which needs the object's children, is skipped.
     """
-    run = _Run(reader, graph)
+    run = _Run(reader, graph, deep_raster)
     results = DataResults()
     bounds: list[Wgs84Bounds] = []
     extent_complete = True
@@ -164,6 +175,9 @@ def _check_asset(
         if expected == "tiff":
             defects.extend(check_raster(key, asset, located, files))
             defects.extend(check_display(node, key, asset, files))
+            if run.deep_raster:
+                ask = partial(check_ended, run.reader)
+                defects.extend(check_base_pixels(key, files, check_ended=ask))
         if expected == "parquet":
             defects.extend(check_geoparquet(key, files))
             defects.extend(check_tabular(node, key, asset, files))

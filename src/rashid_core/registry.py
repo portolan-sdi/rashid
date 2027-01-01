@@ -478,6 +478,14 @@ _PASS_CHECKS: tuple[CheckInfo, ...] = (
         stage="data",
     ),
     CheckInfo(
+        ids.DAT_RASTER_BASE,
+        "the full-resolution pixels of a COG decode and hold the data that its overviews show"
+        " (--deep-raster)",
+        Severity.ERROR,
+        ("PORTO-FMT-023", "PORTO-FMT-025"),
+        stage="data",
+    ),
+    CheckInfo(
         ids.DAT_COLUMN_SCHEMA,
         "the declared columns of a data asset are the columns of its Parquet file",
         Severity.WARNING,

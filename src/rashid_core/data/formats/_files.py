@@ -76,6 +76,10 @@ class AssetFiles:
                 raise
         return self._raster
 
+    def overview(self, level: int) -> Any:
+        """The dataset of one overview level, for the caller to close."""
+        return _raster_open(self.located.gdal_path(), overview_level=level)
+
     def overview_shapes(self) -> list[tuple[int, int]]:
         """Actual (height, width) of each level; Rasterio's width-based factors are rounded.
 
@@ -87,7 +91,7 @@ class AssetFiles:
             height, width = math.ceil(src.height / factor), math.ceil(src.width / factor)
             if factor == 1 or src.width % factor or src.height * width != src.width * height:
                 # Rounding, a saturated axis, or unequal pixel scales makes the factor ambiguous.
-                with _raster_open(self.located.gdal_path(), overview_level=level) as overview:
+                with self.overview(level) as overview:
                     height, width = overview.height, overview.width
             shapes.append((height, width))
         return shapes

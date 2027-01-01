@@ -13,8 +13,10 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
+import rasterio
 from hypothesis import strategies as st
 
 from rashid_core import ValidationOptions, ids
@@ -356,6 +358,16 @@ def _class_color_off_the_table(root: Path) -> ValidationOptions:
 @breaks(ids.DAT_NATIVE_CRS)
 def _registry_code_native_crs(root: Path) -> ValidationOptions:
     return _rewrite(_vector(root), lambda path: write_native_crs_geoparquet(path, "srid:3857"))
+
+
+@breaks(ids.DAT_RASTER_BASE)
+def _base_lost_under_its_overviews(root: Path) -> ValidationOptions:
+    def write(path: Path) -> None:
+        assets.write_cog(path, size=600)
+        with rasterio.open(path, "r+", IGNORE_COG_LAYOUT_BREAK="YES") as out:
+            out.write(np.zeros((1, out.height, out.width), dtype="uint8"))
+
+    return replace(_rewrite(_raster_item(root), write), deep_raster=True)
 
 
 # Byte rewrites that each break one storage rule, in the shapes the storage tests use.

@@ -6,7 +6,8 @@ import contextlib
 import itertools
 import math
 import re
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass, field
 from fractions import Fraction
 from typing import Any
 
@@ -14,6 +15,7 @@ import numpy as np
 import rasterio
 from pyproj import CRS
 from rasterio.enums import ColorInterp, MaskFlags
+from rasterio.errors import RasterioError
 from rasterio.windows import Window
 from rio_cogeo.cogeo import cog_validate
 
@@ -38,6 +40,7 @@ from rashid_core.ids import (
     DAT_COG_STATS,
     DAT_OVERVIEW_FORMAT,
     DAT_OVERVIEWS,
+    DAT_RASTER_BASE,
     DAT_SCENE_MASK,
     DAT_TILE_SIZE,
     DAT_VALID_PERCENT,
@@ -112,6 +115,9 @@ def _check_length(key: str, files: AssetFiles) -> list[DataDefect]:
         src = files.raster()
         if src.driver != "GTiff":
             return []  # not a TIFF: cog_validate reports it
+    except Exception:  # unreadable raster: the COG check owns reporting it
+        return []
+    try:
         partial = files.located.is_remote and _block_count(src) > _REMOTE_INDEX_ENTRIES
         entries = itertools.islice(_block_ends(src), _REMOTE_INDEX_ENTRIES if partial else None)
         end = _last_block_end(src, entries)
@@ -520,6 +526,215 @@ def _check_cog_stats(key: str, files: AssetFiles) -> list[DataDefect]:
             )
         )
     return defects
+
+
+def check_base_pixels(
+    key: str, files: AssetFiles, *, check_ended: Callable[[], object]
+) -> list[DataDefect]:
+    """A COG's full-resolution pixels MUST decode, and hold the data that its overviews show.
+
+    Reads every block. ``check_ended`` runs before each read, and raises once the pass has ended.
+    """
+    try:
+        src = files.raster()
+        levels = len(src.overviews(1))
+    except Exception:  # unreadable raster: the COG check owns reporting it
+        return []
+    if src.driver != "GTiff":
+        return []  # cog_validate reports it, and a VRT could read files outside the catalog
+    # A mask beside the file is no part of it, and it hides the pixels of the file.
+    sidecar = any(name.endswith(".msk") for name in src.files)
+    if _block_bytes(src) > _MAX_BLOCK_BYTES:
+        reason = f"was not checked for lost pixels, because of {_TOO_LARGE}"
+        return [DataDefect(DAT_RASTER_BASE, Severity.INFO, f"asset '{key}' {reason}", key)]
+    base = [_Pixels() for _ in range(src.count)]
+    for window in _pieces(src):
+        try:
+            for band, pixels in enumerate(base, 1):
+                check_ended()
+                pixels.add(src.read(band, window=window, masked=not sidecar))
+        except RasterioError as exc:
+            where = f"column {window.col_off}, row {window.row_off}"
+            # The network can fail a remote read, so only a local one proves the fault.
+            severity = Severity.INFO if files.located.is_remote else Severity.ERROR
+            reason = f"has a full-resolution block at {where} that could not be decoded"
+            return [
+                DataDefect(
+                    DAT_RASTER_BASE,
+                    severity,
+                    f"asset '{key}' {reason} ({_reason(exc, files)})",
+                    key,
+                )
+            ]
+    if not levels or all(pixels.varied for pixels in base):
+        return []
+    return _check_coarsest(key, files, src, base, check_ended)
+
+
+def _pieces(src: Any) -> Iterator[Window]:
+    """The blocks of band 1, each in parts of at most ``_PIECE_PIXELS``, in file order.
+
+    NumPy makes several copies of what it compares, so a whole large block would need many times its size.
+    """
+    for _, block in src.block_windows(1):
+        width = min(block.width, _PIECE_PIXELS)
+        height = max(1, _PIECE_PIXELS // width)
+        for row in range(0, block.height, height):
+            for column in range(0, block.width, width):
+                yield Window(
+                    block.col_off + column,
+                    block.row_off + row,
+                    min(width, block.width - column),
+                    min(height, block.height - row),
+                )
+
+
+def _check_coarsest(
+    key: str,
+    files: AssetFiles,
+    src: Any,
+    base: list[_Pixels],
+    check_ended: Callable[[], object],
+) -> list[DataDefect]:
+    """Overviews are made from the base, so an empty or constant base gives only the same."""
+    try:
+        coarsest = files.overview(len(src.overviews(1)) - 1)
+    except RasterioError as exc:
+        reason = f"has a coarsest overview that could not be read ({_reason(exc, files)})"
+        return [DataDefect(DAT_RASTER_BASE, Severity.INFO, f"asset '{key}' {reason}", key)]
+    empty: list[int] = []
+    constant: list[int] = []
+    unread: dict[int, str] = {}
+    with coarsest:
+        exact = all(
+            level.tags(ns="IMAGE_STRUCTURE").get("COMPRESSION") in _LOSSLESS
+            for level in (src, coarsest)
+        )
+        for band, pixels in enumerate(base, 1):
+            flags = src.mask_flag_enums[band - 1]
+            if pixels.varied or (pixels.first is not None and MaskFlags.all_valid not in flags):
+                continue
+            if not exact and flags != [MaskFlags.per_dataset]:
+                continue
+            try:
+                wraps = _can_wrap(pixels.first)
+                with files.overview(0) if wraps else contextlib.nullcontext(coarsest) as overview:
+                    shown = _shown(overview, band, pixels.first, check_ended)
+            except RasterioError as exc:
+                unread[band] = _reason(exc, files)
+                continue
+            if pixels.first is None and shown.first is not None:
+                empty.append(band)
+            elif shown.varied:
+                constant.append(band)
+    defects = [
+        DataDefect(
+            DAT_RASTER_BASE,
+            Severity.ERROR,
+            f"asset '{key}' band(s) {bands} hold {what} at full resolution, but an"
+            f" overview holds {shown_as}",
+            key,
+        )
+        for bands, what, shown_as in (
+            (empty, "no valid pixel", "valid pixels"),
+            (constant, "one constant value", "several"),
+        )
+        if bands
+    ]
+    if unread:
+        reason = f"overview of band(s) {list(unread)} could not be read"
+        message = f"asset '{key}' {reason} ({next(iter(unread.values()))})"
+        defects.append(DataDefect(DAT_RASTER_BASE, Severity.INFO, message, key))
+    return defects
+
+
+def _shown(overview: Any, band: int, near: Any, check_ended: Callable[[], object]) -> _Pixels:
+    """What one band of an overview shows."""
+    if _block_bytes(overview) > _MAX_BLOCK_BYTES:
+        raise RasterioError(_TOO_LARGE)
+    shown = _Pixels(near)
+    for window in _pieces(overview):
+        check_ended()
+        shown.add(overview.read(band, window=window, masked=True))
+        if shown.varied or (near is None and shown.first is not None):
+            break  # a later block that does not decode must not hide the proof
+    return shown
+
+
+# A lossy codec can erase a faint pixel from the base and keep it in an overview. An internal mask
+# has its own lossless codec, so it is compared under any codec.
+_LOSSLESS = {
+    *(None, "LZW", "DEFLATE", "ZSTD", "PACKBITS", "LZMA"),
+    *("CCITTRLE", "CCITTFAX3", "CCITTFAX4"),
+}
+
+# The largest block that the spec accepts, 512 by 512 pixels, is one piece.
+_PIECE_PIXELS = 2**18
+
+# How far resampling can move a constant, in units of the working float type's relative precision.
+_RESAMPLING_ROUNDING = 16
+
+# GDAL casts a resampled 2**64 to uint64, and each platform gives its own value for that. The first
+# overview then holds the constant and this one value. The ones made from it can hold any value.
+_UINT64_WRAPS = 2**64 - 2**17
+
+
+def _can_wrap(value: Any) -> bool:
+    return isinstance(value, np.uint64) and bool(value >= _UINT64_WRAPS)
+
+
+@dataclass
+class _Pixels:
+    """What the blocks of one band show so far: no valid pixel, one value, or several.
+
+    ``near`` is the constant that the values were resampled from, for a tolerance to rounding.
+    """
+
+    near: Any = None
+    first: Any = None
+    several: bool = False
+    anchors: list[Any] = field(init=False)
+    overflow: Any = None
+
+    def __post_init__(self) -> None:
+        if self.near is None:
+            self.anchors = []
+            return
+        # Resampling keeps the constant, except that RMS drops the sign of each part.
+        near = np.result_type(self.near, np.float64).type(self.near)
+        positive = abs(near.real) + 1j * abs(near.imag) if np.iscomplexobj(near) else abs(near)
+        self.anchors = [near, positive]
+
+    @property
+    def varied(self) -> bool:
+        """Whether the band has several values that rounding of one constant does not explain."""
+        return self.several and not self.anchors
+
+    def add(self, block: Any) -> None:
+        if self.varied:
+            return
+        values = np.ma.compressed(block)
+        values = values[np.isfinite(values)]
+        if not values.size:
+            return
+        if self.first is None:
+            self.first = values[0]
+        self.several = self.several or bool((values != self.first).any())
+        self.anchors = [anchor for anchor in self.anchors if self._explains(anchor, values)]
+
+    def _explains(self, anchor: Any, values: Any) -> bool:
+        # GDAL resamples integers as floats, and 64-bit ones do not all fit.
+        precision = float(np.finfo(np.result_type(values.dtype, np.float32)).eps)
+        wide = np.result_type(values.dtype, np.float64).type
+        explained = np.ones(values.shape, dtype=bool)
+        for part in (np.real, np.imag):
+            slack = _RESAMPLING_ROUNDING * precision * abs(float(part(anchor)))
+            explained &= np.abs(part(wide(values)) - part(anchor)) <= slack
+        if _can_wrap(self.near) and not explained.all():
+            if self.overflow is None:
+                self.overflow = values[~explained][0]
+            explained |= values == self.overflow
+        return bool(explained.all())
 
 
 def check_display(
