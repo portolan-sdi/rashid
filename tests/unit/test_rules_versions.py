@@ -259,11 +259,16 @@ def test_external_versions_need_network_evidence(catalog: CatalogBuilder, rel: s
     assert any("reciprocal successor-version" in f["message"] for f in _findings(root))
 
 
-@pytest.mark.parametrize("history", [None, "", "./absent.md"])
+@pytest.mark.parametrize("history", [None, "", "./absent.md", float("inf")])
 def test_history_links_resolve(catalog: CatalogBuilder, history: Any) -> None:
     root = _chain(catalog)
     _link(root, "new", "version-history", history)
-    assert any("version-history does not resolve" in f["message"] for f in _findings(root))
+    (finding,) = _findings(root)
+    assert finding["message"] == (
+        f"version-history href {history!r} does not resolve to an existing file"
+    )
+    # A number such as 1e400 has no JSON form, so ``actual`` holds text only.
+    assert finding.get("actual") == (history if isinstance(history, str) else None)
     _remove(root, "new", "version-history")
     _link(root, "new", "version-history", "../collection.json")
     assert _findings(root) == []
@@ -315,7 +320,8 @@ def test_unresolved_partner_does_not_add_reciprocal_warning(
     _link(root, name, broken, "./absent.json")
     findings = _findings(root)
     assert len(findings) == 1
-    assert findings[0]["message"] == f"{broken} does not resolve to a STAC resource"
+    message = f"{broken} href './absent.json' does not resolve to a STAC resource"
+    assert (findings[0]["message"], findings[0]["actual"]) == (message, "./absent.json")
     expected_path = path_type(_path(root, name)).relative_to(path_type(root))
     assert findings[0]["path"] == expected_path.as_posix()
 

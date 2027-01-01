@@ -16,8 +16,13 @@ def test_missing_agents_md(catalog: CatalogBuilder) -> None:
     root = catalog.write()
     (root / "AGENTS.md").unlink()
     findings = findings_for(validate(root), "PTL-FIL-001")
-    assert len(findings) == 1
-    assert "AGENTS.md" in findings[0].message
+    assert [(f.message, f.fix_hint) for f in findings] == [
+        (
+            "rashid did not find AGENTS.md in the catalog root directory;"
+            " every catalog and collection must have one",
+            "create AGENTS.md, or make sure that rashid can read it",
+        )
+    ]
 
 
 def test_missing_readme_in_nested_collection(catalog: CatalogBuilder) -> None:
@@ -28,7 +33,48 @@ def test_missing_readme_in_nested_collection(catalog: CatalogBuilder) -> None:
     findings = findings_for(validate(root), "PTL-FIL-001")
     assert len(findings) == 1
     assert findings[0].path == "environment/air-quality/collection.json"
-    assert "README.md" in findings[0].message
+    assert findings[0].message == (
+        "rashid did not find README.md in the collection directory 'environment/air-quality';"
+        " every catalog and collection must have one"
+    )
+    assert findings[0].fix_hint == (
+        "create environment/air-quality/README.md, or make sure that rashid can read it"
+    )
+
+
+def test_missing_readme_in_a_subcatalog_names_its_directory(catalog: CatalogBuilder) -> None:
+    catalog.subcatalog("environment")
+    root = catalog.write()
+    (root / "environment" / "README.md").unlink()
+    (finding,) = findings_for(validate(root), "PTL-FIL-001")
+    assert "README.md in the catalog directory 'environment';" in finding.message
+
+
+@pytest.mark.parametrize(
+    ("rule", "target"), [("PTL-FIL-002", "AGENTS.md"), ("PTL-FIL-003", "README.md")]
+)
+def test_a_correct_link_to_an_absent_file_asks_for_the_file(
+    catalog: CatalogBuilder, rule: str, target: str
+) -> None:
+    catalog.subcatalog("environment").collection("air-quality")
+    root = catalog.write()
+    (root / "environment" / "air-quality" / target).unlink()
+    report = validate(root)
+    (finding,) = findings_for(report, rule)
+    path = f"environment/air-quality/{target}"
+    assert finding.message.endswith(f"names {path}, which rashid did not find")
+    assert finding.fix_hint == f"create {path}, or make sure that rashid can read it"
+    assert len(findings_for(report, "PTL-FIL-001")) == 1
+
+
+def test_a_link_to_a_case_variant_asks_for_a_rename(catalog: CatalogBuilder) -> None:
+    catalog.collection("roads")
+    root = catalog.write()
+    (root / "roads" / "README.md").rename(root / "roads" / "readme.md")
+    report = validate(root)
+    for rule in ("PTL-FIL-001", "PTL-FIL-003"):
+        (finding,) = findings_for(report, rule)
+        assert finding.fix_hint == "rename 'roads/readme.md' to 'roads/README.md'"
 
 
 def test_wrong_case_filename_is_reported(catalog: CatalogBuilder) -> None:
@@ -264,7 +310,7 @@ def test_empty_readme_is_an_error(catalog: CatalogBuilder) -> None:
     _readme(root, "roads").write_text("   \n", encoding="utf-8")
     findings = findings_for(validate(root), "PTL-FIL-004")
     assert len(findings) == 1
-    assert "empty" in findings[0].message
+    assert findings[0].message.startswith("roads/README.md is empty")
     assert findings[0].path == "roads/collection.json"
 
 
@@ -276,7 +322,7 @@ def test_readme_without_heading_is_an_error(catalog: CatalogBuilder) -> None:
     )
     findings = findings_for(validate(root), "PTL-FIL-004")
     assert len(findings) == 1
-    assert "heading" in findings[0].message
+    assert findings[0].message.startswith("roads/README.md has no Markdown heading")
 
 
 def test_missing_readme_is_not_a_content_finding(catalog: CatalogBuilder) -> None:
@@ -297,7 +343,7 @@ def test_readme_without_license_mention_is_a_warning(catalog: CatalogBuilder) ->
     )
     findings = findings_for(validate(root), "PTL-FIL-005")
     assert len(findings) == 1
-    assert "license" in findings[0].message
+    assert findings[0].message == "roads/README.md does not appear to mention the license"
     assert findings[0].severity is Severity.WARNING
 
 
@@ -309,7 +355,9 @@ def test_readme_without_provenance_mention_is_a_warning(catalog: CatalogBuilder)
     )
     findings = findings_for(validate(root), "PTL-FIL-005")
     assert len(findings) == 1
-    assert "provenance" in findings[0].message
+    assert findings[0].message == (
+        "roads/README.md does not appear to mention the data's provenance"
+    )
 
 
 def test_catalog_readme_sections_are_not_graded(catalog: CatalogBuilder) -> None:

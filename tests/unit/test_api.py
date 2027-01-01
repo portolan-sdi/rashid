@@ -418,7 +418,9 @@ def test_sidecar_link_to_a_missing_file_is_a_gap(catalog: CatalogBuilder) -> Non
 
     (gap,) = _sidecar_gaps(root, "describedby", "README.md")
 
-    assert "does not resolve to the sibling README.md" in gap.message
+    assert gap.message.endswith("names README.md, which rashid did not find")
+    assert gap.fix_hint == "create README.md, or make sure that rashid can read it"
+    assert gap.json_pointer.endswith("/href")
 
 
 def test_graph_from_documents_matches_the_loaded_graph(catalog: CatalogBuilder) -> None:

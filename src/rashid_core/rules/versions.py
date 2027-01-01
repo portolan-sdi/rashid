@@ -101,7 +101,10 @@ class VersionChainRule(Rule):
                     uncertain.add((node.path, rel))
                     findings.append(
                         self.finding(
-                            node, f"{rel} does not resolve to a STAC resource", json_pointer=pointer
+                            node,
+                            f"{rel} href {href!r} does not resolve to a STAC resource",
+                            json_pointer=pointer,
+                            actual=href if isinstance(href, str) else None,
                         )
                     )
                     continue
@@ -121,8 +124,9 @@ class VersionChainRule(Rule):
                 return
         yield self.finding(
             node,
-            "version-history does not resolve to an existing file",
+            f"version-history href {href!r} does not resolve to an existing file",
             json_pointer=json_pointer("links", index, "href"),
+            actual=href if isinstance(href, str) else None,
         )
 
 

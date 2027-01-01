@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 
-from rashid_core._stac import sidecar_link_gaps
+from rashid_core._stac import case_variant, missing_file_hint, sidecar_link_gaps
 from rashid_core.catalog import CatalogGraph, Node
 from rashid_core.model import Finding, Severity
 from rashid_core.rule import Rule
@@ -49,25 +49,30 @@ class RequiredFilesRule(Rule):
 
     def check_graph(self, graph: CatalogGraph) -> Iterable[Finding]:
         for node in graph.iter("catalog", "collection"):
-            listing = graph.dir_listing.get(node.path.parent, set())
+            directory = node.path.parent
+            where = (
+                f"{node.kind} directory '{directory}'"
+                if directory.name
+                else "catalog root directory"
+            )
             for required in _REQUIRED:
-                if required in listing:
+                path = directory / required
+                if graph.file_exists(path):
                     continue
-                message = f"directory is missing required file {required}"
-                variant = next(
-                    (name for name in listing if name.casefold() == required.casefold()), None
+                message = (
+                    f"rashid did not find {required} in the {where};"
+                    " every catalog and collection must have one"
                 )
-                hint = f"create {required} in this object's directory"
+                variant = case_variant(graph, path)
                 if variant is not None:
                     message += f" (found '{variant}'; filenames are case-sensitive)"
-                    hint = f"rename '{variant}' to '{required}'"
                 yield Finding(
                     rule_id=self.id,
                     severity=self.default_severity,
                     message=message,
                     path=str(node.path),
                     object_id=node.id,
-                    fix_hint=hint,
+                    fix_hint=missing_file_hint(path, variant),
                     expected=required,
                     actual=variant,
                 )
@@ -112,13 +117,14 @@ class ReadmeContentRule(Rule):
     kinds = ("catalog", "collection")
 
     def check(self, node: Node, graph: CatalogGraph) -> Iterable[Finding]:
-        text = graph.read_text(node.path.parent / "README.md")
+        readme = node.path.parent / "README.md"
+        text = graph.read_text(readme)
         if text is None:
             return  # PTL-FIL-001 reports the absence
         if not text.strip():
             yield self.finding(
                 node,
-                "README.md is empty; it must contain at minimum a title, description,"
+                f"{readme} is empty; it must contain at minimum a title, description,"
                 " license, and data provenance",
                 fix_hint="write the README: what the data is, its license, and where it came from",
             )
@@ -126,7 +132,7 @@ class ReadmeContentRule(Rule):
         if not _HEADING.search(text):
             yield self.finding(
                 node,
-                "README.md has no Markdown heading; it must open with a title",
+                f"{readme} has no Markdown heading; it must open with a title",
                 fix_hint="add a title heading, e.g. '# Road Centerlines 2024'",
             )
 
@@ -144,19 +150,20 @@ class ReadmeSectionsRule(Rule):
     kinds = ("collection",)
 
     def check(self, node: Node, graph: CatalogGraph) -> Iterable[Finding]:
-        text = graph.read_text(node.path.parent / "README.md")
+        readme = node.path.parent / "README.md"
+        text = graph.read_text(readme)
         if text is None or not text.strip():
             return  # PTL-FIL-001/004 report absence and emptiness
         lowered = text.casefold()
         if not any(marker in lowered for marker in _LICENSE_MARKERS):
             yield self.finding(
                 node,
-                "README.md does not appear to mention the license",
+                f"{readme} does not appear to mention the license",
                 fix_hint="state the license, e.g. 'License: CC-BY-4.0'",
             )
         if not any(marker in lowered for marker in _PROVENANCE_MARKERS):
             yield self.finding(
                 node,
-                "README.md does not appear to mention the data's provenance",
+                f"{readme} does not appear to mention the data's provenance",
                 fix_hint="say where the data comes from, e.g. 'Source: national cadastre, 2024'",
             )

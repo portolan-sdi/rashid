@@ -7,6 +7,7 @@ import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import PurePosixPath
 from typing import Any, Literal, TypeGuard
 from urllib.parse import quote
 
@@ -41,6 +42,20 @@ def links_of(node: Node) -> list[dict[str, Any]]:
 
 
 _MARKDOWN = "text/markdown"
+
+
+def case_variant(graph: CatalogGraph, path: PurePosixPath) -> str | None:
+    """A file beside ``path`` whose name differs from it in letter case only (PORTO-CORE-005)."""
+    wanted = path.name.casefold()
+    listing = graph.dir_listing.get(path.parent, set())
+    return min((n for n in listing if n != path.name and n.casefold() == wanted), default=None)
+
+
+def missing_file_hint(path: PurePosixPath, variant: str | None) -> str:
+    """How to supply a file that rashid did not find: rename its case variant, or create it."""
+    if variant is not None:
+        return f"rename '{path.with_name(variant)}' to '{path}'"
+    return f"create {path}, or make sure that rashid can read it"
 
 
 @dataclass(frozen=True)
@@ -86,12 +101,19 @@ def _sidecar_gaps(
         )
         return gaps
     expected = node.path.parent / target
-    if graph.local_path(node, href) != expected or not graph.file_exists(expected):
+    problem, hint = None, ""
+    if graph.local_path(node, href) != expected:
+        problem = f"does not resolve to the sibling {target}"
+        hint = f'set the href to "./{target}" and make sure that file exists next to this object'
+    elif not graph.file_exists(expected):
+        problem = f"names {expected}, which rashid did not find"
+        hint = missing_file_hint(expected, case_variant(graph, expected))
+    if problem is not None:
         gaps.append(
             SidecarLinkGap(
-                f"rel:{rel!r} link href {href!r} does not resolve to the sibling {target}",
+                f"rel:{rel!r} link href {href!r} {problem}",
                 json_pointer("links", index, "href"),
-                f'set the href to "./{target}" and make sure that file exists next to this object',
+                hint,
                 f"./{target}",
                 href,
             )
