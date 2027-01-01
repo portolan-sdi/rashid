@@ -101,6 +101,7 @@ def write_geoparquet(  # noqa: PLR0913 - keyword-only fixture settings vary inde
     row_group_size: int = 2,
     geo: bool = True,
     version: str = "1.1.0",
+    epsg: int = 4326,
     columns: Mapping[str, object] | None = None,
     bboxes: list[tuple[float, float, float, float]] | None = None,
     null_rows: set[int] | None = None,
@@ -128,7 +129,7 @@ def write_geoparquet(  # noqa: PLR0913 - keyword-only fixture settings vary inde
             "geometry": {
                 "encoding": "WKB",
                 "geometry_types": ["Point"],
-                "crs": json.loads(CRS.from_epsg(4326).to_json()),
+                "crs": json.loads(CRS.from_epsg(epsg).to_json()),
                 "bbox": [min(xs), min(ys), max(xs), max(ys)],
             }
         },
@@ -256,6 +257,7 @@ def write_cog(  # noqa: PLR0913 - keyword-only fixture settings vary independent
     alpha: bool = False,
     mask: bool = False,
     colormap: dict[int, tuple[int, int, int, int]] | None = None,
+    west: float = BBOX[0],
 ) -> None:
     """A valid COG; by default it has internal overviews and statistics on band 1 only.
 
@@ -274,7 +276,7 @@ def write_cog(  # noqa: PLR0913 - keyword-only fixture settings vary independent
             count=count,
             dtype=dtype,
             crs="EPSG:4326",
-            transform=from_bounds(*BBOX, size, size),
+            transform=from_bounds(west, BBOX[1], west + 2, BBOX[3], size, size),
             compress="deflate",
             blocksize=blocksize if blocksize is not None else min(512, size),
             nodata=nodata,

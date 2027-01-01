@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import math
 import struct
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
 from typing import Any
 
 from pyproj import CRS, Transformer
@@ -30,6 +30,12 @@ _BBOX_3D = 6
 # usually fall between the corners.
 _DENSIFY_PTS = 21
 
+# Rounding noise, in degrees, on a box edge that lies on the antimeridian.
+_EDGE_NOISE = 1e-9
+
+# Longitude is a circle. Boxes are compared unrolled: east >= west, and east can pass 180.
+_TURN = 360.0
+
 
 @dataclass(frozen=True)
 class _EpsgDeclaration:
@@ -52,18 +58,23 @@ class Geo:
     # Whether ``bbox`` is tight to the data (a geometry column) or only contains it (a raster
     # grid, whose nodata collar can be wide).
     tight: bool = True
+    # Reads the boxes of the row groups behind ``bbox``, for a file that can state them.
+    parts: Callable[[], Sequence[Sequence[float]]] | None = None
 
 
 @dataclass(frozen=True)
 class Wgs84Bounds:
     """Where the WGS84 envelope of an asset's data must lie: inside ``outer``, around ``inner``.
 
-    A header-only check can only bracket a projected asset; ``inner`` is None for a loose bbox.
+    ``outer`` is unrolled; ``inner`` shares its turn, and is None for a loose bbox.
     """
 
     outer: list[float]
     inner: list[float] | None
     reprojected: bool = False
+    # A plain min/max box cannot say that its data is split at the seam; a west > east one can.
+    min_max: bool = True
+    parts: tuple[Wgs84Bounds, ...] = ()
 
 
 def unreadable_spatial_metadata(
@@ -84,24 +95,17 @@ def check_collection_extent(
     declared = declared_bbox(node)
     if node.kind != "collection" or not bounds or declared is None:
         return []
-    inners = [box.inner for box in bounds if box.inner is not None]
     outers = [box.outer for box in bounds]
-    if not complete:
-        # Unread assets can extend the union; only its known inner bound can contradict the extent.
-        outers.append(declared)
-    union = Wgs84Bounds(
-        outer=list(bbox_union(outers)),
-        inner=list(bbox_union(inners)) if inners else None,
-        reprojected=any(box.reprojected for box in bounds),
-    )
-    if bbox_within(declared, union):
+    # Unread assets can extend the union, so only a missed asset can contradict the extent.
+    contained = not complete or _is_extent_of(declared, bounds)
+    if contained and all(_reaches(declared, box) for box in bounds):
         return []
     return [
         DataDefect(
             DAT_CONSISTENCY,
             Severity.WARNING,
             f"collection '{node.id}' declared bbox {_fmt_bbox(declared)} is inconsistent with "
-            f"its asset union {_fmt_bbox(union.outer)}",
+            f"its asset union {_fmt_bbox(wrapped_bbox(shortest_arc_union(outers)))}",
             "",
             json_pointer=json_pointer("extent", "spatial", "bbox", 0),
         )
@@ -171,6 +175,80 @@ def bbox_union(
     )
 
 
+def shortest_arc_union(bboxes: Sequence[Sequence[float]]) -> list[float]:
+    """The WGS84 union that leaves out the widest longitude gap, as an unrolled box."""
+    return _shortest_arcs(bboxes)[0]
+
+
+def _shortest_arcs(bboxes: Sequence[Sequence[float]]) -> list[list[float]]:
+    """Every shortest union: gaps that are equally wide leave a choice of arcs."""
+    boxes = [_unrolled(bbox) for bbox in bboxes]
+    _, south, _, north = bbox_union(boxes)
+    if not all(math.isfinite(v) for box in boxes for v in box):
+        return [list(bbox_union(boxes))]
+    arcs = sorted((box[0] % _TURN, _width(box)) for box in boxes)
+    reached = max(west + width for west, width in arcs) - _TURN
+    gaps: list[tuple[float, float]] = []
+    for west, width in arcs:
+        gaps.append((west - reached, west - _TURN if west >= _TURN / 2 else west))
+        reached = max(reached, west + width)
+    widest = max(gap for gap, _ in gaps)
+    if widest <= 0:
+        return [[-180.0, south, 180.0, north]]
+    return [
+        [west, south, west + _TURN - gap, north]
+        for gap, west in gaps
+        if gap > 0 and gap >= widest - _BBOX_TOL
+    ]
+
+
+def wrapped_bbox(bbox: list[float]) -> list[float]:
+    """The bbox as STAC writes it: within [-180, 180], west > east across the antimeridian."""
+    box = _unrolled(bbox)
+    if _is_full(box):
+        return [-180.0, box[1], 180.0, box[3]]
+    west, south, east, north = _aligned(box, 0.0)
+    if west < -180 - _BBOX_TOL:
+        west += _TURN
+    elif east > 180 + _BBOX_TOL:
+        east -= _TURN
+    return [max(west, -180.0), south, min(east, 180.0), north]
+
+
+def _crosses(box: Sequence[float]) -> bool:
+    west, _, east, _ = _aligned(box, 0.0)
+    return not _is_full(box) and (west < -180 - _EDGE_NOISE or east > 180 + _EDGE_NOISE)
+
+
+def _unrolled(bbox: Sequence[float]) -> list[float]:
+    west, south, east, north = bbox[:4]
+    return [west, south, east + _TURN if east < west else east, north]
+
+
+def _width(box: Sequence[float]) -> float:
+    return box[2] - box[0]
+
+
+def _centre(box: Sequence[float]) -> float:
+    return (box[0] + box[2]) / 2
+
+
+def _is_full(box: Sequence[float]) -> bool:
+    """Every longitude is inside the box or within the tolerance of it."""
+    return _width(box) >= _TURN - 2 * _BBOX_TOL
+
+
+def _whole_turns(longitude: float, target: float) -> float:
+    """The whole turns, in degrees, that bring ``longitude`` nearest to ``target``."""
+    turns = (target - longitude) / _TURN
+    return _TURN * round(turns) if math.isfinite(turns) else 0.0
+
+
+def _aligned(box: Sequence[float], target: float) -> list[float]:
+    shift = _whole_turns(_centre(box), target)
+    return [box[0] + shift, box[1], box[2] + shift, box[3]]
+
+
 def geo_from_pmtiles(located: Locator) -> Geo | None:
     with located.open_binary() as handle:
         header = handle.read(_PMTILES_HEADER_BYTES)
@@ -199,48 +277,91 @@ def wgs84_bounds(geo: Geo) -> Wgs84Bounds | None:
     """Bracket the WGS84 envelope of the data behind a native bbox."""
     if geo.bbox is None:
         return None
-    if geo.crs is None or geo.epsg == _WGS84:
-        return Wgs84Bounds(outer=geo.bbox, inner=geo.bbox if geo.tight else None)
-    transformer = Transformer.from_crs(geo.crs, CRS.from_epsg(_WGS84), always_xy=True)
-    minx, miny, maxx, maxy = geo.bbox[:4]
-    outer = list(transformer.transform_bounds(minx, miny, maxx, maxy, densify_pts=_DENSIFY_PTS))
-    if not all(math.isfinite(v) for v in outer):
-        return None
-    if outer[0] > outer[2]:
-        # transform_bounds signals an antimeridian crossing by returning a box
-        # that wraps; no plain min/max comparison means anything across the seam
-        return None
-    inner = _inner_bounds(transformer, geo.bbox) if geo.tight else None
-    if geo.tight and inner is None:
-        return None
-    return Wgs84Bounds(outer=outer, inner=inner, reprojected=True)
+    transformer = None
+    if geo.crs is not None and geo.epsg != _WGS84:
+        transformer = Transformer.from_crs(geo.crs, CRS.from_epsg(_WGS84), always_xy=True)
+    bounds = _bracket(transformer, geo.crs, geo.bbox, tight=geo.tight)
+    if bounds is None or geo.parts is None or not bounds.min_max:
+        return bounds
+    if _width(bounds.outer) < _TURN / 2:
+        return bounds  # no narrower bbox can join both of its ends
+    parts = [_bracket(transformer, geo.crs, part, tight=True) for part in geo.parts()]
+    return replace(bounds, parts=tuple(part for part in parts if part is not None))
 
 
-def _inner_bounds(transformer: Transformer, bbox: list[float]) -> list[float] | None:
-    """The largest box the reprojected envelope is guaranteed to *contain*.
+def _bracket(
+    transformer: Transformer | None, crs: Any, native: Sequence[float], *, tight: bool
+) -> Wgs84Bounds | None:
+    # The longitudes of a derived CRS, such as a rotated pole, are not WGS84 longitudes.
+    geographic = crs is None or (crs.is_geographic and not crs.is_derived)
+    bbox = _unrolled(native) if geographic else list(native[:4])
+    min_max = bbox[2] == native[2]
+    if transformer is None:
+        return Wgs84Bounds(outer=bbox, inner=bbox if tight else None, min_max=min_max)
+    if geographic:
+        # transform_bounds wraps some points past 180 and not others; the edges hold the extremes.
+        edges = _reprojected_edges(transformer, bbox, None)
+        if edges is None:
+            return None
+        outer = [
+            min(min(lons) for lons, _ in edges),
+            min(min(lats) for _, lats in edges),
+            max(max(lons) for lons, _ in edges),
+            max(max(lats) for _, lats in edges),
+        ]
+    else:
+        minx, miny, maxx, maxy = bbox
+        outer = list(transformer.transform_bounds(minx, miny, maxx, maxy, densify_pts=_DENSIFY_PTS))
+        # West > east crosses the antimeridian, where writers state several forms: not checked.
+        if not all(math.isfinite(v) for v in outer) or outer[0] > outer[2]:
+            return None
+        edges = _reprojected_edges(transformer, bbox, _centre(outer)) if tight else None
+        if tight and edges is None:
+            return None
+    inner = _inner_bounds(edges) if tight and edges is not None else None
+    return Wgs84Bounds(outer=outer, inner=inner, reprojected=True, min_max=min_max)
 
-    Each edge of a tight native bbox touches data, so its reprojection pins one side from inside.
+
+_Edge = tuple[list[float], list[float]]
+
+
+def _reprojected_edges(
+    transformer: Transformer, bbox: list[float], centre: float | None
+) -> list[_Edge] | None:
+    """WGS84 longitudes and latitudes along each bbox edge; None when a point has none.
+
+    Each longitude takes the turn nearest ``centre``, or nearest its own native x without one.
     """
-    minx, miny, maxx, maxy = bbox[:4]
+    minx, miny, maxx, maxy = bbox
     steps = [i / (_DENSIFY_PTS + 1) for i in range(_DENSIFY_PTS + 2)]
-    min_lon_at_most = min_lat_at_most = math.inf
-    max_lon_at_least = max_lat_at_least = -math.inf
+    edges: list[_Edge] = []
     for x0, y0, x1, y1 in (
         (minx, miny, minx, maxy),
         (maxx, miny, maxx, maxy),
         (minx, miny, maxx, miny),
         (minx, maxy, maxx, maxy),
     ):
-        lons, lats = transformer.transform(
-            [x0 + (x1 - x0) * f for f in steps], [y0 + (y1 - y0) * f for f in steps]
-        )
+        xs = [x0 + (x1 - x0) * f for f in steps]
+        lons, lats = transformer.transform(xs, [y0 + (y1 - y0) * f for f in steps])
         if not all(math.isfinite(v) for v in (*lons, *lats)):
             return None
-        min_lon_at_most = min(min_lon_at_most, max(lons))
-        min_lat_at_most = min(min_lat_at_most, max(lats))
-        max_lon_at_least = max(max_lon_at_least, min(lons))
-        max_lat_at_least = max(max_lat_at_least, min(lats))
-    return [min_lon_at_most, min_lat_at_most, max_lon_at_least, max_lat_at_least]
+        targets = xs if centre is None else [centre] * len(xs)
+        turned = [lon + _whole_turns(lon, t) for lon, t in zip(lons, targets, strict=True)]
+        edges.append((turned, list(lats)))
+    return edges
+
+
+def _inner_bounds(edges: list[_Edge]) -> list[float]:
+    """The largest box the reprojected envelope is guaranteed to *contain*.
+
+    Each edge of a tight native bbox touches data, so its reprojection pins one side from inside.
+    """
+    return [
+        min(max(lons) for lons, _ in edges),
+        min(max(lats) for _, lats in edges),
+        max(min(lons) for lons, _ in edges),
+        max(min(lats) for _, lats in edges),
+    ]
 
 
 def bbox_within(declared: list[float], bounds: Wgs84Bounds) -> bool:
@@ -248,21 +369,131 @@ def bbox_within(declared: list[float], bounds: Wgs84Bounds) -> bool:
 
     Each side lies within ``outer`` and reaches ``inner`` when known, so under-declaring is caught.
     """
-    minx, miny, maxx, maxy = declared[:4]
-    west, south, east, north = bounds.outer
-    if not all(west - _BBOX_TOL <= v <= east + _BBOX_TOL for v in (minx, maxx)):
+    if not _has_longitudes(declared):
         return False
-    if not all(south - _BBOX_TOL <= v <= north + _BBOX_TOL for v in (miny, maxy)):
-        return False
-    if bounds.inner is None:
+    if _lies_in(declared, bounds.outer) and _covers(declared, bounds.inner):
         return True
-    reach_w, reach_s, reach_e, reach_n = bounds.inner
-    return (
-        minx <= reach_w + _BBOX_TOL
-        and miny <= reach_s + _BBOX_TOL
-        and maxx >= reach_e - _BBOX_TOL
-        and maxy >= reach_n - _BBOX_TOL
+    return _joins(declared, bounds.parts or (bounds,)) and _reaches(declared, bounds)
+
+
+def _has_longitudes(declared: list[float]) -> bool:
+    """False for an infinite or huge edge, which no whole turn brings next to a file box."""
+    box = _unrolled(declared)
+    return 0 <= box[2] - box[0] <= _TURN + _BBOX_TOL
+
+
+def _latitudes_lie_in(declared: list[float], outer: Sequence[float]) -> bool:
+    return all(
+        outer[1] - _BBOX_TOL <= v <= outer[3] + _BBOX_TOL for v in (declared[1], declared[3])
     )
+
+
+def _lies_in(declared: list[float], outer: list[float]) -> bool:
+    box = _aligned(_unrolled(declared), _centre(outer))
+    return _latitudes_lie_in(declared, outer) and (
+        _is_full(outer) or (box[0] >= outer[0] - _BBOX_TOL and box[2] <= outer[2] + _BBOX_TOL)
+    )
+
+
+def _latitudes_cover(declared: list[float], inner: Sequence[float]) -> bool:
+    return declared[1] <= inner[1] + _BBOX_TOL and declared[3] >= inner[3] - _BBOX_TOL
+
+
+def _covers(declared: list[float], inner: list[float] | None) -> bool:
+    if inner is None:
+        return True
+    box = _aligned(_unrolled(declared), _centre(inner))
+    return _latitudes_cover(declared, inner) and (
+        _is_full(box) or (box[0] <= inner[0] + _BBOX_TOL and box[2] >= inner[2] - _BBOX_TOL)
+    )
+
+
+def _holds(declared: list[float], longitude: float) -> bool:
+    return _covers(declared, [longitude, declared[1], longitude, declared[3]])
+
+
+def _reaches(declared: list[float], bounds: Wgs84Bounds) -> bool:
+    """Does the declared bbox hold the data: the whole box, each part, or both ends of a split?"""
+    if _covers(declared, bounds.inner):
+        return True
+    if bounds.parts:
+        west, _, east, _ = inner = bounds.inner or bounds.outer
+        return (
+            _latitudes_cover(declared, inner)
+            and all(_holds(declared, longitude) for longitude in (west, east))
+            and all(_reaches(declared, part) for part in bounds.parts)
+        )
+    return (
+        bounds.min_max
+        and _latitudes_cover(declared, bounds.inner or bounds.outer)
+        and _spans_seam(declared, bounds.outer)
+    )
+
+
+def _joins(declared: list[float], pieces: Sequence[Wgs84Bounds]) -> bool:
+    """Does the declared bbox lie in a shortest arc of the pieces, or across a split in them?"""
+    outers = [piece.outer for piece in pieces]
+    if not _latitudes_lie_in(declared, bbox_union(outers)):
+        return False
+    return any(_lies_in(declared, arc) for arc in _shortest_arcs(outers)) or any(
+        piece.min_max and _spans_seam(declared, piece.outer) for piece in pieces
+    )
+
+
+def _spans_seam(declared: list[float], outer: list[float]) -> bool:
+    """Does the declared bbox join both ends of a min/max box across its seam, the short way?
+
+    Data on both sides of the seam has a min/max box that is wider than its real footprint.
+    """
+    box = _unrolled(declared)
+    if not _width(box) < _width(outer) < math.inf:
+        return False
+    west, _, east, _ = _aligned(box, _centre(outer) + _TURN / 2)
+    joins = west <= outer[2] + _BBOX_TOL and east >= outer[0] + _TURN - _BBOX_TOL
+    # The ends of a full turn are one meridian, so a bbox up to the seam holds only one of them.
+    return joins and (not _is_full(outer) or west < outer[0] + _TURN < east)
+
+
+def _overlaps(declared: list[float], outer: list[float]) -> bool:
+    west, south, east, north = _aligned(_unrolled(declared), _centre(outer))
+    return (
+        west <= outer[2] + _BBOX_TOL
+        and east >= outer[0] - _BBOX_TOL
+        and south <= outer[3] + _BBOX_TOL
+        and north >= outer[1] - _BBOX_TOL
+    )
+
+
+def _is_extent_of(declared: list[float], bounds: list[Wgs84Bounds]) -> bool:
+    """Is the declared bbox inside the union, as a shortest arc or as writers min/max it?"""
+    outers = [box.outer for box in bounds]
+    if not _has_longitudes(declared) or not any(_overlaps(declared, o) for o in outers):
+        return False
+    if _joins(declared, [piece for box in bounds for piece in box.parts or (box,)]):
+        return True
+    for west, south, east, north in _shortest_arcs(outers):
+        ends = [west, declared[1], east, declared[3]]
+        if _lies_in(declared, [west, south, east, north]) and _covers(declared, ends):
+            return True
+    return _is_min_max_of(declared, bounds)
+
+
+def _is_min_max_of(declared: list[float], bounds: list[Wgs84Bounds]) -> bool:
+    """Writers state every longitude when a box crosses, and else the plain min/max."""
+    pairs = [(box.outer, wrapped_bbox(box.outer)) for box in bounds]
+    # A crossing box stays as the file stores it, because its wrapped edges have no plain order.
+    west, south, east, north = bbox_union([w if w[0] <= w[2] else outer for outer, w in pairs])
+    if not _latitudes_lie_in(declared, [west, south, east, north]):
+        return False
+    if _is_full(_unrolled(declared)) and any(_may_cross(box) for box in bounds):
+        return True
+    return west - _BBOX_TOL <= declared[0] <= declared[2] <= east + _BBOX_TOL
+
+
+def _may_cross(bounds: Wgs84Bounds) -> bool:
+    """A reprojected min/max box at least half a turn wide can hide data that crosses."""
+    hidden = bounds.reprojected and bounds.min_max and _width(bounds.outer) >= _TURN / 2
+    return hidden or _crosses(bounds.outer)
 
 
 def _fmt_bbox(bbox: list[float]) -> str:

@@ -17,7 +17,13 @@ from rashid_core.catalog import Node
 from rashid_core.data._results import DataDefect
 from rashid_core.data.checks import has_data_asset
 from rashid_core.data.formats._files import AssetFiles
-from rashid_core.data.formats.spatial import Geo, as_bbox, bbox_union, unreadable_spatial_metadata
+from rashid_core.data.formats.spatial import (
+    Geo,
+    as_bbox,
+    bbox_union,
+    shortest_arc_union,
+    unreadable_spatial_metadata,
+)
 from rashid_core.ids import (
     DAT_GEOPARQUET_VERSION,
     DAT_NATIVE_CRS,
@@ -1110,7 +1116,12 @@ def geo_from_parquet(files: AssetFiles) -> Geo | None:
     bbox = column.get("bbox")
     crs_obj = column.get("crs")
     crs = CRS.from_user_input(crs_obj) if crs_obj is not None else CRS.from_epsg(4326)
-    return Geo(bbox=as_bbox(bbox), epsg=crs.to_epsg(), crs=crs)
+
+    def row_groups() -> list[tuple[float, float, float, float]]:
+        found = _covering_bboxes(parquet, geo) or _native_bboxes(parquet, geo)
+        return found[0] if found else []
+
+    return Geo(bbox=as_bbox(bbox), epsg=crs.to_epsg(), crs=crs, parts=row_groups)
 
 
 def _geo_from_native_parquet(parquet: Any) -> Geo | None:
@@ -1125,16 +1136,13 @@ def _geo_from_native_parquet(parquet: Any) -> Geo | None:
     if not found or not found[0]:
         return None
     boxes = found[0]
-    bbox = [
-        min(box[0] for box in boxes),
-        min(box[1] for box in boxes),
-        max(box[2] for box in boxes),
-        max(box[3] for box in boxes),
-    ]
     crs = _resolve_native_crs(parquet, primary)
     if crs is None:
         return None
-    return Geo(bbox=bbox, epsg=crs.to_epsg(), crs=crs)
+    epsg = crs.to_epsg()
+    crosses = crs.is_geographic and any(west > east for west, _, east, _ in boxes)
+    bbox = shortest_arc_union(boxes) if crosses else list(bbox_union(boxes))
+    return Geo(bbox=bbox, epsg=epsg, crs=crs, parts=lambda: boxes)
 
 
 def _resolve_native_crs(parquet: Any, primary: str | None) -> CRS | None:

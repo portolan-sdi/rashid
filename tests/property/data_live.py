@@ -45,12 +45,20 @@ class Spec:
     name: str
     items: int = 1
     store: str = "flat"
+    #: The west edge the raster files store; STAC wraps what passes 180.
+    west: float = assets.BBOX[0]
 
 
 _NAMES = st.text("abcdefghijklmnopqrstuvwxyz", min_size=1, max_size=6)
 _SPECS = st.one_of(
     st.builds(Spec, st.just("vector"), _NAMES, st.integers(0, 2)),
-    st.builds(Spec, st.just("raster"), _NAMES, st.integers(1, 2)),
+    st.builds(
+        Spec,
+        st.just("raster"),
+        _NAMES,
+        st.integers(1, 2),
+        west=st.sampled_from([assets.BBOX[0], assets.BBOX[0] + 360, 179.0]),
+    ),
     st.builds(Spec, st.just("zarr"), _NAMES, st.just(0), st.sampled_from(["flat", "pyramid"])),
 )
 
@@ -66,6 +74,10 @@ def write_catalog(root: Path, specs: list[Spec]) -> Path:
     for spec in specs:
         add_collection(root, spec)
     return root
+
+
+def _wrapped(longitude: float) -> float:
+    return longitude - 360 if longitude > 180 else longitude
 
 
 def _asset(href: str, media_type: str) -> dict[str, Any]:
@@ -108,12 +120,20 @@ def add_collection(root: Path, spec: Spec) -> Path:
                 f"{cid}-{index}", assets={"data": _asset(href, media_type)}, properties=properties
             )
         collection.write(directory)
+        bbox = [_wrapped(spec.west), 50.0, _wrapped(spec.west + 2), 52.0]
+        middle = [_wrapped(spec.west + 1), 51.0]
+        located = {"bbox": bbox, "geometry": {"type": "Point", "coordinates": middle}}
+        mutate_json(
+            directory / "collection.json",
+            lambda d: d["extent"]["spatial"].update(bbox=[bbox]),
+        )
         own_dir = [directory] if vector else []
         for holder in [*own_dir, *(directory / item.item_id for item in collection.items)]:
             if vector:
                 assets.write_geoparquet(holder / "data.parquet")
             else:
-                assets.write_cog(holder / "data.tif", size=256)
+                assets.write_cog(holder / "data.tif", size=256, west=spec.west)
+                mutate_json(holder / f"{holder.name}.json", lambda d: d.update(located))
         for document in directory.rglob("*.json"):
             seal(document)
     mutate_json(
