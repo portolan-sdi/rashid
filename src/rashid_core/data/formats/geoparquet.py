@@ -25,6 +25,7 @@ from rashid_core.data.formats.spatial import (
     unreadable_spatial_metadata,
 )
 from rashid_core.ids import (
+    DAT_CONSISTENCY,
     DAT_GEOPARQUET_VERSION,
     DAT_NATIVE_CRS,
     DAT_ORDERING,
@@ -104,6 +105,8 @@ def check_geoparquet(
         defects.extend(_check_geoparquet_version(key, geo, native=bool(native), subject=subject))
     if not isinstance(geo, dict):
         return []  # plain Parquet
+    if _states_unknown_crs(geo):
+        defects.append(_unknown_crs(key, subject))
     meta = parquet.metadata
     row_counts = [meta.row_group(i).num_rows for i in range(meta.num_row_groups)]
     if any(n > _MAX_ROW_GROUP_ROWS for n in row_counts):
@@ -347,6 +350,30 @@ def geo_metadata(parquet: Any) -> dict[str, Any] | _MalformedGeo | None:
     if not isinstance(geo, dict):
         return _MalformedGeo(f"'{type(geo).__name__}' object has no attribute 'get'")
     return geo
+
+
+def _primary_entry(geo: dict[str, Any]) -> dict[str, Any]:
+    """The ``geo`` metadata of the primary column, empty when it is missing or malformed."""
+    columns, primary = geo.get("columns"), geo.get("primary_column")
+    entry = columns.get(primary) if isinstance(columns, dict) and isinstance(primary, str) else None
+    return entry if isinstance(entry, dict) else {}
+
+
+def _states_unknown_crs(geo: dict[str, Any]) -> bool:
+    """A null ``crs`` means an unknown CRS in GeoParquet; an absent one means OGC:CRS84."""
+    return _primary_entry(geo).get("crs", "") is None
+
+
+def _unknown_crs(key: str, subject: str) -> DataDefect:
+    return DataDefect(
+        DAT_CONSISTENCY,
+        Severity.INFO,
+        f"{subject} geo metadata sets crs to null, so its CRS is unknown and rashid does not "
+        "compare its bounds or CRS with the metadata",
+        key,
+        fix_hint="write the CRS of the coordinates as PROJJSON in the geo metadata, or leave "
+        "crs out if they are longitude and latitude in OGC:CRS84",
+    )
 
 
 def bbox_struct(
@@ -1124,6 +1151,8 @@ def geo_from_parquet(files: AssetFiles) -> Geo | None:
     if geo is None:
         # The spec's third accepted form: footprint and CRS from the file.
         return _geo_from_native_parquet(parquet) or Geo(bbox=None, epsg=None, crs=None)
+    if _states_unknown_crs(geo):
+        return Geo(bbox=None, epsg=None, crs=None)
     primary = geo.get("primary_column")
     column = geo.get("columns", {}).get(primary, {})
     bbox = column.get("bbox")

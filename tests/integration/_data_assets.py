@@ -107,8 +107,9 @@ def write_geoparquet(  # noqa: PLR0913 - keyword-only fixture settings vary inde
     bboxes: list[tuple[float, float, float, float]] | None = None,
     null_rows: set[int] | None = None,
     nan_rows: set[int] | None = None,
+    geo_column: Mapping[str, object] | None = None,
 ) -> None:
-    """A GeoParquet file of WKB points; ``bboxes`` overrides each point's own covering box.
+    """A GeoParquet file of WKB points; ``bboxes`` and ``geo_column`` override its boxes and metadata.
 
     ``null_rows`` get a null geometry and box; ``nan_rows`` an empty point and a NaN box.
     """
@@ -158,10 +159,22 @@ def write_geoparquet(  # noqa: PLR0913 - keyword-only fixture settings vary inde
                 "ymax": ["bbox", "ymax"],
             }
         }
+    meta["columns"]["geometry"].update(geo_column or {})  # type: ignore[index]
     table = pa.table(cols)
     if geo:
         table = table.replace_schema_metadata({b"geo": json.dumps(meta).encode()})
     pq.write_table(table, path, row_group_size=row_group_size)
+
+
+def drop_geo_fields(path: Path, *fields: str) -> None:
+    """Rewrite a file of :func:`write_geoparquet` without ``fields`` in its geometry column entry."""
+    table = pq.read_table(path)
+    assert table.schema.metadata is not None
+    geo = json.loads(table.schema.metadata[b"geo"])
+    for field in fields:
+        del geo["columns"]["geometry"][field]
+    table = table.replace_schema_metadata({b"geo": json.dumps(geo).encode()})
+    pq.write_table(table, path, row_group_size=2)
 
 
 class _WkbGeometryType(pa.ExtensionType):

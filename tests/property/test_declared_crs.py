@@ -17,10 +17,10 @@ from hypothesis import strategies as st
 from rashid_core import validate
 from rashid_core._media import PMTILES_MEDIA_TYPE
 from rashid_core.ids import DAT_CONSISTENCY
-from rashid_core.model import Finding
+from rashid_core.model import Finding, Severity
 from tests.conftest import CatalogBuilder, findings_for
 from tests.integration import _data_assets as assets
-from tests.integration.test_declared_crs import write_pmtiles
+from tests.integration.test_declared_crs import parquet_item, write_pmtiles
 
 _CODES = st.sampled_from([4326, 3857, 28992, 32631, 2056])
 
@@ -44,3 +44,21 @@ def test_no_declared_crs_contradicts_a_pmtiles_header(code: int, place: str) -> 
         root = catalog.write()
         write_pmtiles(root / "roads" / "tiles" / "tiles.pmtiles", assets.BBOX)
         assert _consistency(root) == []
+
+
+@given(
+    corner=st.tuples(st.floats(-1e7, 1e7), st.floats(-1e7, 1e7)),
+    code=st.none() | _CODES,
+    covering=st.booleans(),
+)
+def test_an_unknown_crs_never_contradicts_the_metadata(
+    corner: tuple[float, float], code: int | None, covering: bool
+) -> None:
+    """A null crs gives no unit for the coordinates, so one info is all rashid can say."""
+    points = [(corner[0] + 10 * i, corner[1] + 10 * i) for i in range(6)]
+    claim = {} if code is None else {"proj:epsg": code}
+    with TemporaryDirectory() as tmp:
+        root = parquet_item(
+            Path(tmp), claim, points=points, covering=covering, geo_column={"crs": None}
+        )
+        assert [finding.severity for finding in _consistency(root)] == [Severity.INFO]

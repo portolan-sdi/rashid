@@ -12,10 +12,10 @@ pytest.importorskip("pyarrow")
 pytest.importorskip("rasterio")
 
 from rashid_core import validate
-from rashid_core._media import PMTILES_MEDIA_TYPE
+from rashid_core._media import PARQUET_MEDIA_TYPE, PMTILES_MEDIA_TYPE
 from rashid_core.ids import DAT_CONSISTENCY
-from rashid_core.model import Finding
-from tests.conftest import CatalogBuilder, findings_for
+from rashid_core.model import Finding, Severity
+from tests.conftest import CatalogBuilder, findings_for, mutate_json
 from tests.integration import _data_assets as assets
 
 pytestmark = pytest.mark.integration
@@ -55,3 +55,55 @@ def test_pmtiles_in_web_mercator_match_their_declared_crs(tmp_path: Path) -> Non
 def test_pmtiles_bounds_are_still_compared(tmp_path: Path) -> None:
     (finding,) = _consistency(_pmtiles_item(tmp_path, [10.0, 50.0, 12.0, 52.0]))
     assert "data bbox" in finding.message
+
+
+# --- an unknown CRS in the file --------------------------------------------------
+
+#: Corners in metres, which are no longitude or latitude.
+_METRES = [(136000.0 + 1000 * i, 455000.0 + 1000 * i) for i in range(6)]
+
+
+def parquet_item(root: Path, properties: dict[str, Any] | None = None, **settings: Any) -> Path:
+    """An item at ``assets.BBOX`` whose ``data`` asset is a GeoParquet file of ``settings``."""
+    catalog = CatalogBuilder(root)
+    asset = {"href": "./data.parquet", "type": PARQUET_MEDIA_TYPE, "roles": ["data"]}
+    catalog.collection("roads", assets={}).item(
+        "part",
+        assets={"data": asset},
+        properties={"datetime": "2024-01-01T00:00:00Z", **(properties or {})},
+    )
+    catalog.write()
+    assets.write_geoparquet(root / "roads" / "part" / "data.parquet", **settings)
+    return root
+
+
+def test_a_null_crs_is_unknown_and_nothing_is_compared_with_it(tmp_path: Path) -> None:
+    root = parquet_item(
+        tmp_path, {"proj:epsg": 28992}, points=_METRES, geo_column={"crs": None, "edges": "planar"}
+    )
+    (finding,) = _consistency(root)
+    assert finding.severity is Severity.INFO
+    assert "sets crs to null, so its CRS is unknown" in finding.message
+
+
+def test_an_absent_crs_is_still_longitude_and_latitude(tmp_path: Path) -> None:
+    root = parquet_item(tmp_path)
+    path = root / "roads" / "part" / "data.parquet"
+    assets.drop_geo_fields(path, "crs")
+    assert _consistency(root) == []
+    mutate_json(path.parent / "part.json", lambda data: data.update(bbox=[10.0, 50.0, 12.0, 52.0]))
+    (finding,) = _consistency(root)
+    assert finding.severity is Severity.WARNING
+
+
+def test_a_null_crs_in_a_partition_file_is_reported_once(tmp_path: Path) -> None:
+    catalog = CatalogBuilder(tmp_path)
+    catalog.collection("roads", assets={}, **{"partition:glob": "parts/*.parquet"})
+    catalog.write()
+    (tmp_path / "roads" / "parts").mkdir()
+    for name in "ab":
+        path = tmp_path / "roads" / "parts" / f"{name}.parquet"
+        assets.write_geoparquet(path, points=_METRES, geo_column={"crs": None})
+    (finding,) = _consistency(tmp_path)
+    assert finding.severity is Severity.INFO
+    assert finding.message.startswith("2 of 2 partition files")
