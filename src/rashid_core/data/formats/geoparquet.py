@@ -17,7 +17,13 @@ from rashid_core.catalog import Node
 from rashid_core.data._results import DataDefect
 from rashid_core.data.checks import has_data_asset
 from rashid_core.data.formats._files import AssetFiles
-from rashid_core.data.formats.spatial import Geo, as_bbox, bbox_union, unreadable_spatial_metadata
+from rashid_core.data.formats.spatial import (
+    Geo,
+    as_bbox,
+    bbox_union,
+    shortest_arc_union,
+    unreadable_spatial_metadata,
+)
 from rashid_core.ids import (
     DAT_GEOPARQUET_VERSION,
     DAT_NATIVE_CRS,
@@ -613,7 +619,7 @@ def _covering_leaf_indices(parquet: Any, geo: dict[str, Any]) -> dict[str, int] 
 def _covering_bboxes(parquet: Any, geo: dict[str, Any]) -> _Boxes | None:
     """Per-row-group boxes, with row-group indexes, from the 1.1 ``bbox`` covering's stats.
 
-    An all-null row group has no box; the indexes let the caller drop it. None with no covering.
+    A row group with no box is left out, as the indexes show. None without covering statistics.
     """
     leaves = _covering_leaf_indices(parquet, geo)
     if leaves is None:
@@ -636,12 +642,30 @@ def _covering_bboxes(parquet: Any, geo: dict[str, Any]) -> _Boxes | None:
             maxx = group.column(leaves["xmax"]).statistics.max
             maxy = group.column(leaves["ymax"]).statistics.max
         except AttributeError:
-            return None  # a leaf without statistics does not qualify
+            minx = miny = maxx = maxy = None  # a leaf without statistics
         if None in (minx, miny, maxx, maxy):
-            return None
+            paths = [group.column(index).path_in_schema for index in leaves.values()]
+            if not _holds_no_box(parquet, i, paths):
+                return None
+            continue
         boxes.append((float(minx), float(miny), float(maxx), float(maxy)))
         kept.append(i)
     return (boxes, kept) if boxes else None
+
+
+def _holds_no_box(parquet: Any, group: int, paths: list[str]) -> bool:
+    """Whether each covering box of row group ``group`` has a null or NaN corner.
+
+    NaN leaves no min/max in the footer, so this reads the four leaves of such a group.
+    """
+    try:
+        corners = parquet.read_row_group(group, columns=paths)
+        while any(pa.types.is_struct(field.type) for field in corners.schema):
+            corners = corners.flatten()
+        columns = [corners.column(path).to_numpy().astype(float) for path in paths]
+    except Exception:  # unreadable leaves do not prove that the boxes are empty
+        return False
+    return bool(np.isnan(columns).any(axis=0).all())
 
 
 def _column_index(meta: Any) -> dict[str, int]:
@@ -884,22 +908,17 @@ def _covering_row_bboxes(
     try:
         flat = parquet.read(columns=[paths[0][0]]).flatten()
         corners = [flat.column(f"{p[0]}.{p[1]}").to_pylist() for p in paths]
+        return [_row_box(values) for values in zip(*corners, strict=True)]
     except Exception:
         return None
-    boxes: list[tuple[float, float, float, float] | None] = []
-    for corner_values in zip(*corners, strict=True):
-        if any(value is None for value in corner_values):
-            boxes.append(None)  # geometry-less row: no position, so nothing to order
-            continue
-        boxes.append(
-            (
-                float(corner_values[0]),
-                float(corner_values[1]),
-                float(corner_values[2]),
-                float(corner_values[3]),
-            )
-        )
-    return boxes
+
+
+def _row_box(corners: tuple[Any, ...]) -> tuple[float, float, float, float] | None:
+    """The covering box of a row, or None for a null or empty geometry, which has no position."""
+    if any(value is None for value in corners):
+        return None
+    minx, miny, maxx, maxy = map(float, corners)
+    return None if any(map(math.isnan, (minx, miny, maxx, maxy))) else (minx, miny, maxx, maxy)
 
 
 def _geometry_row_bboxes(
@@ -1110,7 +1129,12 @@ def geo_from_parquet(files: AssetFiles) -> Geo | None:
     bbox = column.get("bbox")
     crs_obj = column.get("crs")
     crs = CRS.from_user_input(crs_obj) if crs_obj is not None else CRS.from_epsg(4326)
-    return Geo(bbox=as_bbox(bbox), epsg=crs.to_epsg(), crs=crs)
+
+    def row_groups() -> list[tuple[float, float, float, float]]:
+        found = _covering_bboxes(parquet, geo) or _native_bboxes(parquet, geo)
+        return found[0] if found else []
+
+    return Geo(bbox=as_bbox(bbox), epsg=crs.to_epsg(), crs=crs, parts=row_groups)
 
 
 def _geo_from_native_parquet(parquet: Any) -> Geo | None:
@@ -1125,16 +1149,13 @@ def _geo_from_native_parquet(parquet: Any) -> Geo | None:
     if not found or not found[0]:
         return None
     boxes = found[0]
-    bbox = [
-        min(box[0] for box in boxes),
-        min(box[1] for box in boxes),
-        max(box[2] for box in boxes),
-        max(box[3] for box in boxes),
-    ]
     crs = _resolve_native_crs(parquet, primary)
     if crs is None:
         return None
-    return Geo(bbox=bbox, epsg=crs.to_epsg(), crs=crs)
+    epsg = crs.to_epsg()
+    crosses = crs.is_geographic and any(west > east for west, _, east, _ in boxes)
+    bbox = shortest_arc_union(boxes) if crosses else list(bbox_union(boxes))
+    return Geo(bbox=bbox, epsg=epsg, crs=crs, parts=lambda: boxes)
 
 
 def _resolve_native_crs(parquet: Any, primary: str | None) -> CRS | None:

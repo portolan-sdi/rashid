@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import math
 import struct
 from collections.abc import Mapping
 from pathlib import Path
@@ -101,19 +102,24 @@ def write_geoparquet(  # noqa: PLR0913 - keyword-only fixture settings vary inde
     row_group_size: int = 2,
     geo: bool = True,
     version: str = "1.1.0",
+    epsg: int = 4326,
     columns: Mapping[str, object] | None = None,
     bboxes: list[tuple[float, float, float, float]] | None = None,
     null_rows: set[int] | None = None,
+    nan_rows: set[int] | None = None,
 ) -> None:
     """A GeoParquet file of WKB points; ``bboxes`` overrides each point's own covering box.
 
-    ``null_rows`` get a null geometry and covering box, as writers emit geometry-less features.
+    ``null_rows`` get a null geometry and box; ``nan_rows`` an empty point and a NaN box.
     """
     pts = points if points is not None else ordered_points()
     xs = [p[0] for p in pts]
     ys = [p[1] for p in pts]
     boxes = bboxes if bboxes is not None else [(x, y, x, y) for x, y in pts]
     nulls = null_rows or set()
+    nans = nan_rows or set()
+    pts = [(math.nan, math.nan) if i in nans else point for i, point in enumerate(pts)]
+    boxes = [(math.nan,) * 4 if i in nans else box for i, box in enumerate(boxes)]
     wkb = [None if i in nulls else struct.pack("<BIdd", 1, 1, x, y) for i, (x, y) in enumerate(pts)]
     cols: dict[str, object] = {
         "geometry": pa.array(wkb, type=pa.binary()),
@@ -128,7 +134,7 @@ def write_geoparquet(  # noqa: PLR0913 - keyword-only fixture settings vary inde
             "geometry": {
                 "encoding": "WKB",
                 "geometry_types": ["Point"],
-                "crs": json.loads(CRS.from_epsg(4326).to_json()),
+                "crs": json.loads(CRS.from_epsg(epsg).to_json()),
                 "bbox": [min(xs), min(ys), max(xs), max(ys)],
             }
         },
@@ -256,6 +262,7 @@ def write_cog(  # noqa: PLR0913 - keyword-only fixture settings vary independent
     alpha: bool = False,
     mask: bool = False,
     colormap: dict[int, tuple[int, int, int, int]] | None = None,
+    west: float = BBOX[0],
 ) -> None:
     """A valid COG; by default it has internal overviews and statistics on band 1 only.
 
@@ -274,7 +281,7 @@ def write_cog(  # noqa: PLR0913 - keyword-only fixture settings vary independent
             count=count,
             dtype=dtype,
             crs="EPSG:4326",
-            transform=from_bounds(*BBOX, size, size),
+            transform=from_bounds(west, BBOX[1], west + 2, BBOX[3], size, size),
             compress="deflate",
             blocksize=blocksize if blocksize is not None else min(512, size),
             nodata=nodata,
