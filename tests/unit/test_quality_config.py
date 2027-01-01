@@ -75,7 +75,7 @@ def test_owner_layer_contracts_cover_new_modules() -> None:
         "catalog | config",
         "_store",
         "_href | _http | _json",
-        "_trace | _multihash | _spdx | ids | model | _package",
+        "_trace | _markdown | _multihash | _spdx | ids | model | _package",
     ]
     for contract_id, modules, importers in (
         (

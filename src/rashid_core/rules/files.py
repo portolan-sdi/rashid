@@ -8,15 +8,27 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 
-from rashid_core._stac import case_variant, missing_file_hint, sidecar_link_gaps
+from rashid_core._markdown import without_blocks, without_comments
+from rashid_core._stac import (
+    case_variant,
+    missing_file_hint,
+    sidecar_link_gaps,
+)
 from rashid_core.catalog import CatalogGraph, Node
 from rashid_core.model import Finding, Severity
 from rashid_core.rule import Rule
 
 _REQUIRED = ("AGENTS.md", "README.md")
 
-# A Markdown heading of any level — the README's title.
-_HEADING = re.compile(r"(?m)^#{1,6}\s+\S")
+# A Markdown heading of any level, which is the README's title: "# Title", or a line above a rule.
+_HEADING = re.compile(
+    r"""^(?:
+        \ {0,3}\#{1,6}[ \t]++(?!\#*[ \t]*$)[^\S\n]*+\S
+        | [ \t]*+(?!\#{1,6}(?:\s|$) | (?:[-+*]|[0-9]{1,9}[.)])[ \t] | > | [-=*_ \t]+$)
+          \S.*\n\ {0,3}(?:=+|-+)[ \t]*$
+    )""",
+    re.MULTILINE | re.VERBOSE,
+)
 # Heuristic license and provenance markers, matched as substrings of the casefolded text,
 # so "Licensed under", "data sources", and "Provenance:" all count.
 _LICENSE_MARKERS = ("license", "licence", "spdx")
@@ -120,7 +132,13 @@ class ReadmeContentRule(Rule):
         readme = node.path.parent / "README.md"
         text = graph.read_text(readme)
         if text is None:
-            return  # PTL-FIL-001 reports the absence
+            if graph.file_exists(readme):  # PTL-FIL-001 reports the absence
+                yield self.finding(
+                    node,
+                    f"rashid cannot read {readme} as UTF-8 text",
+                    fix_hint="check that the file opens and is saved with the UTF-8 encoding",
+                )
+            return
         if not text.strip():
             yield self.finding(
                 node,
@@ -129,7 +147,7 @@ class ReadmeContentRule(Rule):
                 fix_hint="write the README: what the data is, its license, and where it came from",
             )
             return
-        if not _HEADING.search(text):
+        if _HEADING.search(without_comments(without_blocks(text))) is None:
             yield self.finding(
                 node,
                 f"{readme} has no Markdown heading; it must open with a title",

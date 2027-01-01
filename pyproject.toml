@@ -232,7 +232,7 @@ layers = [
     "catalog | config",
     "_store",
     "_href | _http | _json",
-    "_trace | _multihash | _spdx | ids | model | _package",
+    "_trace | _markdown | _multihash | _spdx | ids | model | _package",
 ]
 
 [[tool.importlinter.contracts]]

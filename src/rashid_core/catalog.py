@@ -405,11 +405,11 @@ class CatalogGraph:
         return any(_is_hidden(part) for part in rel_path.parent.parts)
 
     def read_text(self, rel_path: PurePosixPath) -> str | None:
-        """UTF-8 text for a known file, or None when missing or unreadable."""
+        """UTF-8 text for a known file without its byte order mark, or None when unreadable."""
         if not self.file_exists(rel_path):
             return None
         try:
-            return (self.root_path / rel_path).read_text(encoding="utf-8")
+            return (self.root_path / rel_path).read_text(encoding="utf-8-sig")
         except (OSError, UnicodeDecodeError):
             return None
 

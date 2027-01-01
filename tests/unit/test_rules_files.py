@@ -325,6 +325,69 @@ def test_readme_without_heading_is_an_error(catalog: CatalogBuilder) -> None:
     assert findings[0].message.startswith("roads/README.md has no Markdown heading")
 
 
+_NO_TITLE = [
+    "---\nlicense: cc-by-4.0\n---\n\nRoad centerlines.\n",
+    "#\nRoad centerlines.\n",
+    "# \n\nRoads\n",
+    "# ###\n",
+    "- Roads\n---\n",
+    "1. Roads\n---\n",
+    "> Roads\n---\n",
+    "#\n---\n",
+    "***\n---\n",
+    "# \u00a0\n",
+    "```yaml\nname: roads\n---\n```\n",
+    "~~~\n# Roads\n~~~\n",
+    "<!--\n# Roads\n-->\n",
+    "    Roads\n---\n",
+    "```yaml\n---\nname: roads\n```\n",
+]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "**Roads**\n===\n",
+        "Write `<!--` first.\n\n# Roads\n\n<!-- note -->\n",
+        "# #1 road\n",
+        "#hash\n---\n",
+        "# \u00a0Roads\n",
+        "1234567890. Roads\n===\n",
+        "\u0661. Roads\n===\n",
+        "1.\u00a0Roads\n---\n",
+        "Roads\n    and bridges\n===\n",
+        "```\nx\n```\nRoads\n---\n",
+        "[Roads]: A (draft) dataset\n===\n",
+        "- Item\n#\nRoads\n===\n",
+        "<div>Intro</div>\n\n# Roads\n",
+        "> ```sh\n> echo hello\n> ```\nRoads\n===\n",
+    ],
+)
+def test_a_title_can_start_with_punctuation(catalog: CatalogBuilder, text: str) -> None:
+    catalog.collection("roads")
+    root = catalog.write()
+    _readme(root, "roads").write_text(text, encoding="utf-8")
+    assert findings_for(validate(root), "PTL-FIL-004") == []
+
+
+@pytest.mark.parametrize("text", _NO_TITLE)
+def test_an_empty_heading_is_no_title(catalog: CatalogBuilder, text: str) -> None:
+    catalog.collection("roads")
+    root = catalog.write()
+    _readme(root, "roads").write_text(text, encoding="utf-8")
+    assert len(findings_for(validate(root), "PTL-FIL-004")) == 1
+
+
+def test_a_readme_that_is_not_utf8_is_an_error(catalog: CatalogBuilder) -> None:
+    catalog.collection("roads")
+    root = catalog.write()
+    _readme(root, "roads").write_bytes("# Căi ferate\n".encode("utf-16"))
+    report = validate(root)
+    [finding] = findings_for(report, "PTL-FIL-004")
+    assert finding.message == "rashid cannot read roads/README.md as UTF-8 text"
+    assert findings_for(report, "PTL-FIL-005") == []
+
+
 def test_missing_readme_is_not_a_content_finding(catalog: CatalogBuilder) -> None:
     catalog.collection("roads")
     root = catalog.write()
