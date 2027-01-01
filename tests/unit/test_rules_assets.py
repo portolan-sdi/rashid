@@ -156,11 +156,35 @@ def test_missing_file_size(catalog: CatalogBuilder) -> None:
     assert findings[0].severity is Severity.WARNING
 
 
-def test_negative_file_size(catalog: CatalogBuilder) -> None:
-    catalog.collection("roads", assets={"data": _asset(**{"file:size": -5})})
-    findings = findings_for(validate(catalog.write()), "PTL-AST-003")
-    assert len(findings) == 1
-    assert "positive integer" in findings[0].message
+@pytest.mark.parametrize("size", [None, "", "12", -5, 1.5, [], {}, True])
+def test_a_malformed_file_size_is_an_error(catalog: CatalogBuilder, size: Any) -> None:
+    catalog.collection("roads", assets={"data": {**default_asset(), "file:size": size}})
+    [finding] = findings_for(validate(catalog.write()), "PTL-AST-003")
+    assert finding.severity is Severity.ERROR
+    assert (
+        finding.message == f"asset 'data' file:size must be a whole number of bytes, got {size!r}"
+    )
+
+
+@pytest.mark.parametrize("size", [0, 12.0])
+def test_a_whole_file_size_is_accepted(catalog: CatalogBuilder, size: float) -> None:
+    """JSON Schema counts 12.0 as an integer, and an empty file has no bytes."""
+    catalog.collection("roads", assets={"data": _asset(**{"file:size": size})})
+    report = validate(catalog.write(), options=_METADATA_ONLY)
+    assert findings_for(report, "PTL-AST-003") == []
+
+
+@pytest.mark.parametrize("media_type", ["application/vnd.apache.parquet", "application/vnd.zarr"])
+def test_a_null_checksum_is_an_error(catalog: CatalogBuilder, media_type: str) -> None:
+    """A Zarr store needs no checksum, but a null is a value that matches no bytes."""
+    asset = {**default_asset(), "type": media_type, "file:checksum": None}
+    catalog.collection("roads", assets={"data": asset})
+    report = validate(catalog.write(), options=_METADATA_ONLY)
+    [finding] = findings_for(report, "PTL-AST-003")
+    assert finding.severity is Severity.ERROR
+    assert "file:checksum is null" in finding.message
+    assert ("multihash" in str(finding.fix_hint)) is ("zarr" not in media_type)
+    assert findings_for(report, "PTL-AST-004") == []
 
 
 def test_missing_checksum(catalog: CatalogBuilder) -> None:
@@ -249,14 +273,14 @@ def test_a_scheme_relative_self_link_names_the_publisher_host(catalog: CatalogBu
 @pytest.mark.parametrize(
     "invalid", [{"file:size": -5}, {"file:size": None}, {"file:checksum": None}]
 )
-def test_an_invalid_field_on_another_host_still_warns(
+def test_an_invalid_field_on_another_host_is_an_error(
     catalog: CatalogBuilder, invalid: dict[str, Any]
 ) -> None:
     """A null is a present value of the wrong type, not an omitted field."""
     asset = {**default_asset(), "href": "https://upstream.example.org/x.zip", **invalid}
     catalog.collection("roads", assets={"original": asset})
     findings = findings_for(validate(catalog.write(), options=_METADATA_ONLY), "PTL-AST-003")
-    assert [f.severity for f in findings] == [Severity.WARNING]
+    assert [f.severity for f in findings] == [Severity.ERROR]
 
 
 def test_raw_sha256_checksum_is_rejected(catalog: CatalogBuilder) -> None:
@@ -609,10 +633,9 @@ def test_asset_file_fields_for_self_reference(
     )
     findings = [f for f in findings_for(validate(root), "PTL-AST-003") if f.path == path]
     if location == "other":
-        assert all(f.severity is Severity.WARNING for f in findings)
-        assert len(findings) == sum(
-            fields.get(field) is None for field in ("file:size", "file:checksum")
-        )
+        null = None in fields.values()
+        severity = Severity.ERROR if null else Severity.WARNING
+        assert [f.severity for f in findings] == [severity] * (2 if null else 2 - len(fields))
     else:
         assert len(findings) == len(fields)
         assert all(f.severity is Severity.ERROR for f in findings)

@@ -5,6 +5,7 @@ Drives the checks on generated assets: a conformant one is clean, each variant r
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import struct
@@ -31,6 +32,7 @@ from rashid_core.data._results import DataDefect, DataResults
 from rashid_core.data.formats import checks, geoparquet, partitions, raster
 from rashid_core.data.formats._files import AssetFiles
 from rashid_core.data.reader import AssetReader, Locator
+from rashid_core.data.storage import check_bytes
 from rashid_core.ids import (
     DAT_CLASS_COLORS,
     DAT_COG,
@@ -44,6 +46,7 @@ from rashid_core.ids import (
     DAT_ROWGROUP_SIZE,
     DAT_ROWGROUP_STATS,
     DAT_SCENE_MASK,
+    DAT_SIZE,
     DAT_TABULAR,
     DAT_TILE_SIZE,
     DAT_UNAVAILABLE,
@@ -2213,3 +2216,35 @@ def test_an_unreadable_chunk_does_not_prove_it_empty() -> None:
             raise OSError("gone")
 
     assert geoparquet._holds_no_geometry(Broken(), 0, "g2") is False
+
+
+@pytest.mark.parametrize("size", [-1, -1.0, 1.5, "3"])
+def test_a_size_that_no_file_can_have_reads_no_bytes(size: object) -> None:
+    chunks = iter([b"abc"])
+
+    class Unread(_FileReader):
+        def stream(self, node: Node, href: str) -> Iterator[bytes] | None:
+            return chunks
+
+    asset = {"href": "./x.bin", "file:size": size}
+    reader = Unread("./x.bin", Path("x.bin"))
+    node = _node_with_asset(asset)
+    assert check_bytes("a", asset=asset, expected=None, node=node, reader=reader) == []
+    assert list(chunks) == [b"abc"]
+
+
+@pytest.mark.parametrize("size", [-1, -1.0, 1.5, "3", True])
+def test_a_size_that_no_file_can_have_is_not_compared_with_a_full_read(
+    tmp_path: Path, size: object
+) -> None:
+    path = tmp_path / "x.bin"
+    path.write_bytes(b"abc")
+    checksum = "1220" + hashlib.sha256(b"abc").hexdigest()
+    asset = {"href": "./x.bin", "file:size": size, "file:checksum": checksum}
+    reader = _FileReader("./x.bin", path)
+    node = _node_with_asset(asset)
+    assert check_bytes("a", asset=asset, expected=None, node=node, reader=reader) == []
+    wrong = check_bytes(
+        "a", asset={**asset, "file:size": 4}, expected=None, node=node, reader=reader
+    )
+    assert [defect.rule_id for defect in wrong] == [DAT_SIZE]

@@ -218,7 +218,7 @@ def test_malformed_checksum_reads_nothing() -> None:
     assert reader.consumed == 0
 
 
-@pytest.mark.parametrize("declared", [True, "1024", 10.0, None])
+@pytest.mark.parametrize("declared", [True, "1024", 10.5, None])
 def test_non_integer_size_reads_nothing(declared: Any) -> None:
     """``_verify_size`` ignores a non-integer, bools included, so nothing needs the bytes."""
     reader = _CountingReader()
@@ -227,6 +227,11 @@ def test_non_integer_size_reads_nothing(declared: Any) -> None:
 
     assert defects == []
     assert reader.consumed == 0
+
+
+def test_a_whole_float_is_compared_as_a_size() -> None:
+    defects = _run(_asset(**{"file:size": 1.0}), _CountingReader())
+    assert [d.rule_id for d in defects] == ["PTL-DAT-002"]
 
 
 def test_non_fetchable_href_stays_silent() -> None:

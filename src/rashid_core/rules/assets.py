@@ -31,6 +31,7 @@ from rashid_core._stac import (
     declares_geometry,
     https_alternate,
     indexed_links_of,
+    is_integer,
     is_on_another_host,
     is_source_asset,
     read_target,
@@ -331,11 +332,11 @@ class CogMediaTypeRule(Rule):
 class AssetFileFieldsRule(Rule):
     """Assets carry ``file:size`` and ``file:checksum``; self-references omit both (PORTO-CORE-085).
 
-    Absence warns, or informs on another host, where PORTO-CORE-028 makes both optional.
+    Absence warns, or informs on another host; a malformed value matches no bytes (PORTO-CORE-030).
     """
 
     id = "PTL-AST-003"
-    spec_ids = ("PORTO-CORE-028", "PORTO-CORE-085")
+    spec_ids = ("PORTO-CORE-028", "PORTO-CORE-030", "PORTO-CORE-085")
     default_severity = Severity.ERROR
     description = "assets should carry file metadata; self-references must omit it"
     kinds = ("collection", "item")
@@ -353,11 +354,10 @@ class AssetFileFieldsRule(Rule):
                             fix_hint=f"remove {field} from the asset that refers to this STAC object",
                         )
                 continue
-            size = asset.get("file:size")
-            # A field that is present and null is malformed, not omitted.
+            yield from self._malformed(node, pointer, key, asset)
             omitted = {"file:size", "file:checksum"} - asset.keys()
             optional = omitted if omitted and is_on_another_host(asset, graph) else set()
-            if size is None:
+            if "file:size" in omitted:
                 yield self.finding(
                     node,
                     f"asset '{key}' has no file:size",
@@ -365,16 +365,7 @@ class AssetFileFieldsRule(Rule):
                     json_pointer=json_pointer("file:size", prefix=pointer),
                     fix_hint="add file:size, the asset's size in bytes as an integer",
                 )
-            elif isinstance(size, bool) or not isinstance(size, int) or size <= 0:
-                yield self.finding(
-                    node,
-                    f"asset '{key}' file:size must be a positive integer, got {size!r}",
-                    severity=Severity.WARNING,
-                    json_pointer=json_pointer("file:size", prefix=pointer),
-                    fix_hint="set file:size to the asset's byte count, unquoted and greater than 0",
-                    actual=size,
-                )
-            if asset.get("file:checksum") is None and not is_zarr_store_asset(asset):
+            if "file:checksum" in omitted and not is_zarr_store_asset(asset):
                 # incubating/zarr.md: a Zarr store is a key prefix with no single digest,
                 # so it needs no checksum; file:size still applies as the total size.
                 yield self.finding(
@@ -385,6 +376,32 @@ class AssetFileFieldsRule(Rule):
                     fix_hint="add file:checksum, the multihash of the asset bytes:"
                     " '1220' followed by the sha256 hex digest",
                 )
+
+    def _malformed(
+        self, node: Node, pointer: str, key: str, asset: dict[str, Any]
+    ) -> Iterable[Finding]:
+        """Values that no file can match; PTL-AST-004 checks the form of the checksum."""
+        size = asset.get("file:size", 0)
+        if not is_integer(size) or size < 0:
+            yield self.finding(
+                node,
+                f"asset '{key}' file:size must be a whole number of bytes, got {size!r}",
+                json_pointer=json_pointer("file:size", prefix=pointer),
+                fix_hint="set file:size to the asset's byte count, without quotes",
+                actual=size,
+            )
+        if asset.get("file:checksum", "") is None:
+            yield self.finding(
+                node,
+                f"asset '{key}' file:checksum is null, which matches no bytes",
+                json_pointer=json_pointer("file:checksum", prefix=pointer),
+                fix_hint="remove file:checksum"
+                + (
+                    ""
+                    if is_zarr_store_asset(asset)
+                    else ", or set it to the multihash of the bytes"
+                ),
+            )
 
 
 class CatalogAssetsRule(Rule):

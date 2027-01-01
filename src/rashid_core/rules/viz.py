@@ -27,6 +27,7 @@ from rashid_core._stac import (
     declares_geometry,
     has_datetime,
     indexed_links_of,
+    is_integer,
     links_of,
     roles_of,
 )
@@ -357,7 +358,7 @@ class LargeVectorWithoutVisualRule(Rule):
             if asset.get("type") != "application/vnd.apache.parquet":
                 continue
             size = asset.get("file:size")
-            if not isinstance(size, int) or isinstance(size, bool) or size <= _LARGE_VECTOR_BYTES:
+            if not is_integer(size) or size <= _LARGE_VECTOR_BYTES:
                 continue
             if geospatial is None:
                 yield self.finding(

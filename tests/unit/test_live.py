@@ -272,6 +272,18 @@ def test_head_missing_content_length_is_error(catalog: CatalogBuilder) -> None:
     assert finding.path == "roads/collection.json"
 
 
+@pytest.mark.parametrize(
+    ("declared", "found"),
+    [(1234.0, False), (999.0, True), (True, False), (-1.0, False)],
+)
+def test_a_whole_float_is_a_declared_size_and_a_boolean_is_not(
+    catalog: CatalogBuilder, declared: Any, found: bool
+) -> None:
+    graph = _graph_with_remote(catalog, size=declared)
+    findings = validate_live(graph, FakeProber(head_response=_good_head("1234")))
+    assert (LIV_HEAD_LENGTH in _ids(findings)) is found
+
+
 def test_head_length_mismatching_declared_size_is_error(catalog: CatalogBuilder) -> None:
     graph = _graph_with_remote(catalog, size=999)
     findings = validate_live(graph, FakeProber(head_response=_good_head("1234")))

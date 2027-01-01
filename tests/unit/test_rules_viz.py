@@ -395,17 +395,18 @@ def test_large_vector_without_visual_is_info(catalog: CatalogBuilder) -> None:
     assert findings[0].severity is Severity.INFO
 
 
+@pytest.mark.parametrize("size", [553_395_618, 553_395_618.0])
 def test_large_undecidable_asset_without_visual_reports_the_uncertainty(
-    catalog: CatalogBuilder,
+    catalog: CatalogBuilder, size: float
 ) -> None:
     big = default_asset()
-    big["file:size"] = 553_395_618
+    big["file:size"] = size
     catalog.collection("prices", assets={"data": big, "thumbnail": thumbnail_asset()})
     findings = findings_for(validate(catalog.write()), "PTL-VIZ-004")
     assert len(findings) == 1
     assert findings[0].severity is Severity.INFO
     assert "cannot be decided from metadata" in findings[0].message
-    assert "553395618 bytes" in findings[0].message
+    assert f"{size} bytes" in findings[0].message
     assert "PMTiles" in (findings[0].fix_hint or "")
 
 
