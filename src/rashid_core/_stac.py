@@ -11,6 +11,7 @@ from typing import Any, Literal, TypeGuard
 from urllib.parse import quote
 
 from rashid_core._href import (
+    href_host,
     is_absolute_href,
     is_iri_reference,
     local_path,
@@ -175,15 +176,17 @@ def _is_https_url(href: object) -> bool:
     return True
 
 
+def _https_alternates(asset: dict[str, Any]) -> Iterator[str]:
+    """Every https URL in the asset's ``alternate`` field, in declaration order."""
+    alternates = asset.get("alternate")
+    for alt in alternates.values() if isinstance(alternates, dict) else ():
+        if isinstance(alt, dict) and _is_https_url(alt.get("href")):
+            yield str(alt["href"])
+
+
 def https_alternate(asset: dict[str, Any]) -> str | None:
     """The first https URL in the asset's ``alternate`` field (PORTO-CORE-087)."""
-    alternates = asset.get("alternate")
-    if not isinstance(alternates, dict):
-        return None
-    for alt in alternates.values():
-        if isinstance(alt, dict) and _is_https_url(alt.get("href")):
-            return str(alt["href"])
-    return None
+    return next(_https_alternates(asset), None)
 
 
 def read_target(asset: dict[str, Any]) -> str | None:
@@ -248,6 +251,24 @@ def asset_refers_to_self(node: Node, href: str, graph: CatalogGraph | None = Non
         and object_location(href, base=location) == known
         for location in locations
     )
+
+
+def _serving_host(href: str) -> str:
+    """The host key without user information; a scheme-relative href is read as https."""
+    return href_host(f"https:{href}" if href.startswith("//") else href).rpartition("@")[2]
+
+
+def is_on_another_host(asset: dict[str, Any], graph: CatalogGraph) -> bool:
+    """Whether no host that serves the asset is known to be the catalog's.
+
+    An href that names no host, such as a relative one, is the publisher's own file.
+    """
+    hrefs = (asset.get("href"), *_https_alternates(asset))
+    hosts = {_serving_host(href) for href in hrefs if isinstance(href, str)}
+    if not hosts or "" in hosts:
+        return False
+    bases = (graph.base_url, graph.published_base())
+    return hosts.isdisjoint(_serving_host(base) for base in bases if base is not None)
 
 
 # Column names that identify geometry. ``shape`` is the Esri default and

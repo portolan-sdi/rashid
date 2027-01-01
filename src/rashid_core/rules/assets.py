@@ -22,6 +22,7 @@ from rashid_core._stac import (
     assets_of,
     declares_geometry,
     https_alternate,
+    is_on_another_host,
     is_source_asset,
     roles_of,
 )
@@ -227,7 +228,7 @@ class CogMediaTypeRule(Rule):
 class AssetFileFieldsRule(Rule):
     """Assets carry ``file:size`` and ``file:checksum``; self-references omit both (PORTO-CORE-085).
 
-    Absence warns: a catalog cannot checksum data it does not host (PORTO-CORE-028).
+    Absence warns, or informs on another host, where PORTO-CORE-028 makes both optional.
     """
 
     id = "PTL-AST-003"
@@ -250,11 +251,14 @@ class AssetFileFieldsRule(Rule):
                         )
                 continue
             size = asset.get("file:size")
+            # A field that is present and null is malformed, not omitted.
+            omitted = {"file:size", "file:checksum"} - asset.keys()
+            optional = omitted if omitted and is_on_another_host(asset, graph) else set()
             if size is None:
                 yield self.finding(
                     node,
                     f"asset '{key}' has no file:size",
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO if "file:size" in optional else Severity.WARNING,
                     json_pointer=json_pointer("file:size", prefix=pointer),
                     fix_hint="add file:size, the asset's size in bytes as an integer",
                 )
@@ -273,7 +277,7 @@ class AssetFileFieldsRule(Rule):
                 yield self.finding(
                     node,
                     f"asset '{key}' has no file:checksum",
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO if "file:checksum" in optional else Severity.WARNING,
                     json_pointer=json_pointer("file:checksum", prefix=pointer),
                     fix_hint="add file:checksum, the multihash of the asset bytes:"
                     " '1220' followed by the sha256 hex digest",
