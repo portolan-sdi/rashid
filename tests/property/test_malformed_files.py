@@ -620,3 +620,56 @@ def test_a_partition_that_fails_to_close_keeps_the_others(
         "vector-a/collection.json",
         "vector-b/collection.json",
     }
+
+
+@pytest.mark.parametrize("covering", [True, False])
+@pytest.mark.parametrize("native", [True, False])
+@pytest.mark.parametrize("described", ["primary", "primary only", "column"])
+def test_a_described_geometry_column_that_the_file_lacks_is_reported(
+    tmp_path: Path, covering: bool, native: bool, described: str
+) -> None:
+    """A writer that drops the column can leave its metadata and its covering behind."""
+    path = tmp_path / "a.parquet"
+    write = assets.write_native_geoparquet if native else assets.write_geoparquet
+    write(path)
+    with pq.ParquetFile(path) as parquet:
+        table = parquet.read()
+    source = tmp_path / "source.parquet"
+    assets.write_geoparquet(source, covering=covering)
+    geo = json.loads((pq.read_schema(source).metadata or {})[b"geo"])
+    stated = [-10, -10, -9, -9]  # no point of the file, so only a stale entry gives it
+    if described != "primary only":
+        geo["columns"]["gone"] = {**geo["columns"]["geometry"], "bbox": stated, "crs": None}
+    if described != "column":
+        geo["primary_column"] = "gone"
+    pq.write_table(table.replace_schema_metadata({b"geo": json.dumps(geo).encode()}), path)
+    with AssetFiles(Locator(is_remote=False, source=str(path))) as files:
+        defects = check_geoparquet("data", files)
+        read = geo_from_parquet(files)
+    found = [d for d in defects if "'gone'" in d.message]
+    assert [(d.rule_id, d.severity) for d in found] == [
+        (DAT_GEOPARQUET_VERSION, Severity.WARNING if native else Severity.ERROR)
+    ]
+    if native:
+        assert [d for d in defects if d.severity is Severity.ERROR] == []
+    extent = [4.0, 50.0, 6.0, 52.0] if native or described == "column" else None
+    assert read is not None
+    assert (read.bbox, read.epsg) == (extent, 4326 if extent else None)
+
+
+def test_one_partition_with_two_faults_counts_once(tmp_path: Path) -> None:
+    root = _two_collections(tmp_path)
+
+    def edit(geo: dict[str, Any]) -> None:
+        geo["version"] = "1.0.0"
+        geo["columns"]["gone"] = geo["columns"]["geometry"]
+
+    _write(root / "vector-a" / "data.parquet", edit)
+    mutate_json(
+        root / "vector-a" / "collection.json",
+        lambda d: [d.pop("assets"), d.update({"partition:glob": "*.parquet"})],
+    )
+    (found,) = [f for f in _data_findings(root) if f.rule_id == DAT_GEOPARQUET_VERSION]
+    assert "partition files fail" not in found.message
+    assert "'1.0.0'" in found.message
+    assert "'gone'" in found.message

@@ -121,6 +121,9 @@ def _check_structure(
         geo = {"primary_column": _primary_geometry_column(parquet, {})}
     elif isinstance(geo, dict):
         defects.extend(_check_geoparquet_version(key, geo, native=bool(native), subject=subject))
+        defects.extend(
+            _check_geometry_columns(key, parquet, geo, native=bool(native), subject=subject)
+        )
     if not isinstance(geo, dict):
         return  # plain Parquet
     if native and not _describes_primary(parquet, geo):
@@ -201,6 +204,30 @@ def _check_geoparquet_version(
             DAT_GEOPARQUET_VERSION,
             severity,
             f"{message}; data must be GeoParquet 1.1 or 2.x",
+            key,
+        )
+    ]
+
+
+def _check_geometry_columns(
+    key: str, parquet: Any, geo: dict[str, Any], *, native: bool, subject: str
+) -> list[DataDefect]:
+    """GeoParquet: each column that the ``geo`` metadata describes is in the file.
+
+    On a file with native geo columns, such a ``geo`` key is stale, which is only a warning.
+    """
+    columns = geo.get("columns")
+    described = [geo.get("primary_column"), *(columns if isinstance(columns, dict) else ())]
+    present = set(parquet.schema_arrow.names)
+    missing = sorted({name for name in described if name is not None and name not in present})
+    if not missing:
+        return []
+    return [
+        DataDefect(
+            DAT_GEOPARQUET_VERSION,
+            Severity.WARNING if native else Severity.ERROR,
+            f"{subject} geo metadata describes geometry column(s) {', '.join(map(repr, missing))},"
+            " which the file does not have",
             key,
         )
     ]

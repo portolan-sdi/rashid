@@ -54,11 +54,13 @@ class DataResults:
             if signature[0] != "partition":
                 results.append(first)
                 continue
-            message = first.message
-            if len(members) > 1:
+            files = {member.asset_key for member in members}
+            own = (member.message for member in members if member.asset_key == first.asset_key)
+            message = "; ".join(dict.fromkeys(own))
+            if len(files) > 1:
                 message = (
-                    f"{len(members)} of {totals[signature]} partition files fail this check; "
-                    f"e.g. {first.message}"
+                    f"{len(files)} of {totals[signature]} partition files fail this check; "
+                    f"e.g. {message}"
                 )
             results.append(
                 DataDefect(

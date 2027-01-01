@@ -402,7 +402,7 @@ _PASS_CHECKS: tuple[CheckInfo, ...] = (
     ),
     CheckInfo(
         ids.DAT_GEOPARQUET_VERSION,
-        "the geo metadata declares GeoParquet 1.1 or 2.x",
+        "the geo metadata declares GeoParquet 1.1 or 2.x and describes columns of the file",
         Severity.ERROR,
         ("PORTO-FMT-004", "PORTO-FMT-045"),
         stage="data",
