@@ -267,7 +267,7 @@ Resolution uses the graph's existing href policy, including absolute STAC links 
 
 History-file existence is checked only for local catalogs. A remote crawl mirror omits arbitrary history documents, so their absence from the mirror does not show a broken link.
 
-For remote catalogs, the rule checks reciprocity, cycles, and whether latest points to a head using only targets already loaded in the graph. It enforces the limit of one latest link without fetching missing targets.
+For remote catalogs, the rule checks reciprocity, cycles, and whether latest points to a head using only targets already loaded in the graph. A predecessor or successor link to any other target leaves its pair unchecked. It enforces the limit of one latest link without fetching missing targets.
 
 `is-version-of` and `has-version` describe an overarching resource rather than predecessor and successor edges. They do not join the version graph.
 

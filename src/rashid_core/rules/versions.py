@@ -90,13 +90,13 @@ class VersionChainRule(Rule):
                     continue
                 if isinstance(href, str) and href:
                     judgeable, target = graph.resolve_structural_link(node, href)
+                    # Version links do not make the crawl load their targets.
+                    judgeable = judgeable and (target is not None or graph.base_url is None)
                 else:
                     judgeable, target = True, None
                 if not judgeable:
                     uncertain.add((node.path, rel))
                     continue
-                if target is None and graph.base_url is not None:
-                    continue  # Version links do not make the crawl load their targets.
                 if target is None or target.kind == "unknown":
                     uncertain.add((node.path, rel))
                     findings.append(
