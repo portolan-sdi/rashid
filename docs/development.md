@@ -329,7 +329,7 @@ The script writes these files:
 
 | Output | Use |
 |---|---|
-| `tests/fixtures/reference-catalog/` | The JSON and Markdown of the spec's reference catalog, which rashid must accept |
+| `tests/fixtures/reference-catalog/` | The JSON, Markdown, and logo of the spec's reference catalog, which rashid must accept |
 | `src/rashid_core/_schemas/portolan/<vX.Y.Z>/schema.json` | Each released profile schema, which ships in the wheel |
 | `tests/fixtures/draft-profile-schema.json` | The profile schema on spec main, for tests only |
 | `tests/fixtures/profile-examples/` | The profile's own example objects |

@@ -6,18 +6,21 @@ STAC objects stay raw JSON dicts, not pystac objects, so validation sees exactly
 from __future__ import annotations
 
 import os
+import posixpath
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path, PurePath, PurePosixPath
 from typing import Any, Literal
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from rashid_core import _json
 from rashid_core._href import (
+    containment_href,
     crawl_mirror_path,
     has_host_drive,
     host_path,
     is_absolute_href,
+    names_directory,
     relative_href,
     relative_path,
     resolve_local_href,
@@ -367,6 +370,40 @@ class CatalogGraph:
         """True when the walk saw a file at this relative path."""
         return rel_path.name in self.dir_listing.get(rel_path.parent, set())
 
+    def lacks_target(self, from_node: Node, href: str) -> bool:
+        """True for a relative href that names no file and no directory which the walk saw."""
+        if is_absolute_href(href) or not containment_href(href):
+            return False  # An empty path names the document itself.
+        path = self.local_path(from_node, href)
+        if path is None:
+            return self.decoded_target(from_node, href) != "."
+        if path in self.dir_listing:
+            return False
+        if self.file_exists(path):
+            return names_directory(href) or self.is_lost_symlink(path)
+        return not self._is_below_symlink(path)
+
+    def _is_below_symlink(self, path: PurePosixPath) -> bool:
+        """True when a symlink to a directory, which the walk does not follow, gives the path."""
+        full = self.root_path / path
+        if not os.path.exists(full):
+            return False  # A very long path ends here, because the system refuses it.
+        return any(os.path.islink(self.root_path / up) for up in (path, *path.parents))
+
+    def is_lost_symlink(self, path: PurePosixPath) -> bool:
+        """True for a symlink that leads to no file; an upload follows each other symlink."""
+        full = self.root_path / path
+        return os.path.islink(full) and not os.path.exists(full)
+
+    def decoded_target(self, from_node: Node, href: str) -> str:
+        """The decoded path of a relative href: ``.`` for the root, and ``..`` first outside it."""
+        joined = posixpath.join(str(self.href_path(from_node).parent), containment_href(href))
+        return posixpath.normpath(unquote(joined))
+
+    def in_hidden_directory(self, rel_path: PurePosixPath) -> bool:
+        """True when the walk skips the directory of this path."""
+        return any(_is_hidden(part) for part in rel_path.parent.parts)
+
     def read_text(self, rel_path: PurePosixPath) -> str | None:
         """UTF-8 text for a known file, or None when missing or unreadable."""
         if not self.file_exists(rel_path):
@@ -382,7 +419,11 @@ class CatalogGraph:
         None when the href is absolute, escapes the root, or lands on no known STAC file.
         """
         resolved = self.local_path(from_node, href)
-        return self.nodes.get(resolved) if resolved is not None else None
+        return self._object_at(resolved, href) if resolved is not None else None
+
+    def _object_at(self, path: PurePosixPath, href: str) -> Node | None:
+        """The object at the path of an href; an href that ends in a slash names a directory."""
+        return None if names_directory(href) else self.nodes.get(path)
 
     def resolve_path(self, from_node: Node, href: str) -> PurePosixPath | None:
         """Normalize a relative href without decoding its document identity."""
@@ -412,7 +453,7 @@ class CatalogGraph:
         placed, path = self._structural_path(node, href)
         if path is None:
             return placed, None
-        return not self._is_unread(path), self.nodes.get(path)
+        return not self._is_unread(path), self._object_at(path, href)
 
     def _structural_path(self, node: Node, href: str) -> tuple[bool, PurePosixPath | None]:
         """(whether the published prefix places the link, its path in the tree if it has one)."""

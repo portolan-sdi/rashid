@@ -870,6 +870,49 @@ def test_the_answer_for_one_query_hides_no_other(catalog: CatalogBuilder) -> Non
     assert findings_for(_check_url(root, fetcher, live=False), "PTL-LNK-006") == []
 
 
+def test_a_document_read_with_one_query_tells_nothing_of_another(catalog: CatalogBuilder) -> None:
+    root = catalog.write()
+    (root / "ro").mkdir()
+    (root / "ro" / "catalog.json").write_text("{}", encoding="utf-8")
+    links = [
+        {"rel": "alternate", "href": f"./ro/catalog.json?v={version}", "type": "application/json"}
+        for version in (1, 2)
+    ]
+    links.append({"rel": "about", "href": "./ro/catalog.json", "type": "application/json"})
+    mutate_json(root / "catalog.json", lambda data: data["links"].extend(links))
+    assert findings_for(_check_url(root, live=False), "PTL-LNK-006") == []
+
+
+def test_a_version_link_is_not_judged_by_the_document_of_another_query(
+    catalog: CatalogBuilder,
+) -> None:
+    catalog.collection("old")
+    catalog.collection("new")
+    root = catalog.write()
+
+    def add_query(data: dict[str, Any]) -> None:
+        for link in data["links"]:
+            if link["rel"] == "child":
+                link["href"] += "?v=1"
+
+    mutate_json(root / "catalog.json", add_query)
+    successor = {"rel": "successor-version", "href": "../new/collection.json?v=2"}
+    mutate_json(root / "old" / "collection.json", lambda data: data["links"].append(successor))
+    assert findings_for(_check_url(root, live=False), "PTL-VER-001") == []
+    successor["href"] = "../new/collection.json?v=1"
+    mutate_json(root / "old" / "collection.json", lambda data: data["links"][-1].update(successor))
+    mutate_json(root / "new" / "collection.json", lambda data: data["links"].clear())
+    assert len(findings_for(_check_url(root, live=False), "PTL-VER-001")) == 1
+
+
+def test_an_alternate_link_to_an_absent_document_is_reported(catalog: CatalogBuilder) -> None:
+    root = catalog.write()
+    link = {"rel": "alternate", "href": "./x.json", "type": "application/json"}
+    mutate_json(root / "catalog.json", lambda data: data["links"].append(link))
+    fetcher = DirFetcher(root, missing={"x.json"})
+    assert len(findings_for(_check_url(root, fetcher, live=False), "PTL-LNK-006")) == 1
+
+
 def test_a_collection_link_to_a_lost_item_beside_the_collection_is_wrong(
     catalog: CatalogBuilder,
 ) -> None:
@@ -1056,6 +1099,15 @@ def test_two_collections_below_one_lost_translation_share_no_id(tmp_path: Path) 
         graph.unread = frozenset({PurePosixPath(name)})
         found = [f for n in graph.iter("collection") for f in CollectionIdRule().check(n, graph)]
         assert len(found) == count
+
+
+def test_an_alternate_that_the_host_does_not_have_is_broken(catalog: CatalogBuilder) -> None:
+    root = write_language_trees(catalog)
+    fetcher = DirFetcher(root, missing={"ro/catalog.json"})
+    link = {"rel": "about", "href": "./ro/catalog.json?version=2"}
+    mutate_json(root / "catalog.json", lambda data: data["links"].append(link))
+    [finding] = findings_for(_check_url(root, fetcher, live=False), "PTL-LNK-006")
+    assert finding.message.endswith("'./ro/catalog.json' does not resolve to any file")
 
 
 def test_a_root_link_to_a_lost_collection_is_wrong(catalog: CatalogBuilder) -> None:

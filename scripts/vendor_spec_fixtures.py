@@ -39,6 +39,8 @@ EXTENSION_URI = re.compile(r"^https://[^\s|]+/v\d+\.\d+\.\d+/schema\.json$")
 # Only these extensions are copied out of the catalog tree; the parquet, COG,
 # PMTiles, and PNG assets (tens of MB) are never read by the validator.
 CATALOG_KEEP = {".json", ".md"}
+# The logos that the catalogs link; rashid checks that a linked file is present.
+CATALOG_LOGOS = "_assets"
 
 
 def _resolve_spec(spec: str | None) -> Path:
@@ -69,7 +71,8 @@ def _vendor_catalog(spec: Path) -> int:
     _reset_dir(dest)
     count = 0
     for path in sorted(src.rglob("*")):
-        if not path.is_file() or path.suffix.lower() not in CATALOG_KEEP:
+        kept = path.suffix.lower() in CATALOG_KEEP or path.parent.name == CATALOG_LOGOS
+        if not path.is_file() or not kept:
             continue
         target = dest / path.relative_to(src)
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -244,7 +247,7 @@ def main() -> None:
     SPEC_REF_DEST.write_text(json.dumps({"commit": ref}, indent=2) + "\n", encoding="utf-8")
 
     print(f"vendored from {spec} @ {ref[:12]}")
-    print(f"  reference-catalog: {files} json/md files")
+    print(f"  reference-catalog: {files} json, md, and logo files")
     print(f"  schema versions:   {', '.join(versions)}")
     print("  draft schema:      tests/fixtures/draft-profile-schema.json")
     print(f"  profile-examples:  {examples} objects")

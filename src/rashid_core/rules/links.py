@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
+from functools import cache, partial
 from typing import Any
 
-from rashid_core._href import containment_href, is_absolute_href, is_iri_reference
-from rashid_core._stac import STRUCTURAL_RELS, assets_of, indexed_links_of, links_of
+from rashid_core._href import containment_href, is_absolute_href, is_iri_reference, names_directory
+from rashid_core._media import is_data_link
+from rashid_core._stac import (
+    STRUCTURAL_RELS,
+    assets_of,
+    indexed_links_of,
+    links_of,
+    sidecar_link_gaps,
+)
 from rashid_core.catalog import (
     CatalogGraph,
     Node,
@@ -23,6 +31,12 @@ _REQUIRED_LINK_TARGETS = {
     "parent": "the JSON of the object that contains this one",
     "collection": "the item's enclosing collection.json",
 }
+
+# The sidecar links that PTL-FIL-002 and PTL-FIL-003 check, with the file each one names.
+_SIDECARS = {"agents": "AGENTS.md", "describedby": "README.md"}
+
+# Version links that name a STAC object, so PTL-VER-001 reports a target that is not one.
+_VERSION_RELS = ("predecessor-version", "successor-version", "latest-version")
 
 # core.md, Catalog Logo: the media types a browser renders in an <img> element.
 # A client drops an icon with any other media type, even when the link is well formed.
@@ -149,12 +163,21 @@ class StructuralLinkTypeRule(Rule):
 def _unresolved_message(node: Node, graph: CatalogGraph, rel: str, href: str) -> tuple[str, str]:
     """Distinguish missing files from files that are not STAC objects."""
     resolved = graph.local_path(node, href)
-    if resolved is not None and graph.file_exists(resolved):
+    if resolved is not None and graph.is_lost_symlink(resolved):
+        message = f"link rel:'{rel}' href '{href}' names a symlink to no file"
+        hint = "replace the symlink with the file"
+    elif resolved is not None and graph.file_exists(resolved) and not names_directory(href):
         message = (
             f"link rel:'{rel}' href '{href}' resolves to a file"
             " that is not a recognizable STAC object"
         )
         hint = "point the href at the target's catalog.json, collection.json, or item JSON"
+    elif resolved is not None and graph.in_hidden_directory(resolved):
+        message = (
+            f"link rel:'{rel}' href '{href}' names a file in a hidden directory,"
+            " which rashid does not read"
+        )
+        hint = "move the file to a directory whose name does not start with '.'"
     else:
         message = f"link rel:'{rel}' href '{href}' does not resolve to any file"
         hint = (
@@ -162,6 +185,19 @@ def _unresolved_message(node: Node, graph: CatalogGraph, rel: str, href: str) ->
             " or restore the missing file"
         )
     return message, hint
+
+
+def _sidecar_gaps(node: Node, graph: CatalogGraph, rel: str) -> frozenset[int]:
+    """The links whose href PTL-FIL-002 or PTL-FIL-003 reports."""
+    target = _SIDECARS.get(rel)
+    if target is None or node.kind == "item":
+        return frozenset()
+    pointers = {gap.json_pointer for gap in sidecar_link_gaps(graph, node, rel=rel, target=target)}
+    return frozenset(
+        index
+        for index, link in indexed_links_of(node)
+        if link.get("rel") == rel and json_pointer("links", index, "href") in pointers
+    )
 
 
 def _other_container(node: Node, graph: CatalogGraph, rel: str, href: str) -> Node | None:
@@ -214,7 +250,7 @@ def _wrong_target(node: Node, graph: CatalogGraph, rel: str, target: Node) -> st
 
 
 class LinkResolutionRule(Rule):
-    """Link and asset hrefs use IRI-reference syntax (RFC 3987); structural links resolve.
+    """Link and asset hrefs use IRI-reference syntax (RFC 3987); relative links resolve.
 
     ``collection`` targets the nearest collection ancestor; ``root``, its language tree's root.
     """
@@ -222,7 +258,7 @@ class LinkResolutionRule(Rule):
     id = "PTL-LNK-006"
     spec_ids = ("PORTO-CORE-015", "PORTO-CORE-035", "PORTO-CORE-036", "PORTO-CORE-080")
     default_severity = Severity.ERROR
-    description = "structural links must resolve against the file tree to the correct object"
+    description = "links must resolve against the file tree, structural links to the correct object"
     kinds = ("catalog", "collection", "item")
 
     def _invalid_hrefs(self, node: Node) -> Iterable[Finding]:
@@ -244,11 +280,47 @@ class LinkResolutionRule(Rule):
                     actual=href,
                 )
 
+    def _check_file(
+        self,
+        node: Node,
+        graph: CatalogGraph,
+        index: int,
+        link: dict[str, Any],
+        sidecar_gaps: Callable[[str], frozenset[int]],
+    ) -> Iterable[Finding]:
+        """A relative link outside the tree structure names a file that is present."""
+        href, rel = link.get("href"), link.get("rel")
+        if not isinstance(href, str) or not isinstance(rel, str) or not is_iri_reference(href):
+            return
+        if graph.lacks_target(node, href):
+            # A crawl mirror has STAC files only, and git-backed catalogs keep large data out of git.
+            path = graph.local_path(node, href)
+            data = path is not None and is_data_link(link, path) and rel not in _VERSION_RELS
+            # The crawl asks for a path once, so another query can have another answer.
+            unknown = graph.base_url is not None and (path not in graph.absent or "?" in href)
+            if data or unknown or index in sidecar_gaps(rel):
+                return
+        else:
+            target = graph.resolve_link(node, href)
+            readable = target is None or target.kind != "unknown" or target.parse_error is not None
+            # The crawl asks for a path once, so another query can give another document.
+            if target is not None and graph.has_other_request(target.path):
+                return
+            if readable or rel in _VERSION_RELS:
+                return  # PTL-GEN-001 and PTL-VER-001 report the others.
+        shown = containment_href(href)  # A signed URL has its secret in the query.
+        message, hint = _unresolved_message(node, graph, rel, shown)
+        pointer = json_pointer("links", index, "href")
+        yield self.finding(node, message, json_pointer=pointer, fix_hint=hint, actual=shown)
+
     def check(self, node: Node, graph: CatalogGraph) -> Iterable[Finding]:
         yield from self._invalid_hrefs(node)
+        # One answer for all links, because each call reads every link of the object.
+        sidecar_gaps = cache(partial(_sidecar_gaps, node, graph))
         for index, link in indexed_links_of(node):
             rel = link.get("rel")
             if rel not in STRUCTURAL_RELS:
+                yield from self._check_file(node, graph, index, link, sidecar_gaps)
                 continue
             href = link.get("href")
             pointer = json_pointer("links", index, "href")
@@ -278,6 +350,7 @@ class LinkResolutionRule(Rule):
                 # The spec permits absolute structural links; without a published base from
                 # the root self link (PORTO-CORE-081) this pass cannot judge one.
                 continue
+            href = containment_href(href)  # A signed URL has its secret in the query.
             if target is None:
                 message, hint = _unresolved_message(node, graph, rel, href)
                 yield self.finding(node, message, json_pointer=pointer, fix_hint=hint, actual=href)

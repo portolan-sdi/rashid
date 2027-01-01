@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from rashid_core import ValidationOptions, validate
+from rashid_core._stac import sidecar_link_gaps
 from rashid_core.model import Severity
+from rashid_core.rules import links
 from tests.conftest import (
     CatalogBuilder,
     CollectionBuilder,
@@ -190,6 +193,80 @@ def test_absolute_child_link_without_root_self_is_not_judged(
     report = validate(root)
     assert findings_for(report, "PTL-LNK-002") == []
     assert findings_for(report, "PTL-LNK-006") == []
+
+
+_TIFF = "image/tiff; application=geotiff"
+
+
+@pytest.mark.parametrize(
+    ("link", "count"),
+    [
+        ({"href": "./x.tif", "type": _TIFF}, 0),
+        ({"href": "./x", "type": "application/vnd.apache.parquet; version=2"}, 0),
+        ({"href": "./x.zarr/", "type": "application/vnd.zarr; version=3"}, 0),
+        ({"href": "./x.zarr/zarr.json", "type": "application/json"}, 0),
+        ({"href": "./x.parquet", "type": "application/x-parquet"}, 0),
+        ({"href": "./y.tif", "type": "image/tif"}, 0),
+        ({"href": "./X.GPKG?v=1"}, 0),
+        ({"href": "./x.copc.laz", "type": "application/octet-stream"}, 0),
+        ({"href": "./x.zip"}, 0),
+        ({"href": "./x.csv"}, 1),
+        ({"href": "./x.parquet", "type": "text/html"}, 1),
+        ({"href": "./roads"}, 0),
+        ({"href": "./roads/"}, 0),
+        ({"href": "./"}, 0),
+        ({"href": "../"}, 1),
+        ({"href": "./gone/"}, 1),
+        ({"href": "./README.md/"}, 1),
+    ],
+    ids=lambda value: str(value.get("href")) if isinstance(value, dict) else None,
+)
+def test_a_link_to_data_or_to_a_directory(
+    catalog: CatalogBuilder, link: dict[str, Any], count: int
+) -> None:
+    catalog.collection("roads")
+    root = catalog.write()
+    mutate_json(root / "catalog.json", lambda d: d["links"].append({"rel": "about", **link}))
+    assert len(findings_for(validate(root), "PTL-LNK-006")) == count
+
+
+def test_many_broken_guide_links_read_the_links_once(
+    catalog: CatalogBuilder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = catalog.write()
+    broken = [
+        {"rel": "describedby", "href": f"./{i}.md", "type": "text/markdown"} for i in range(9)
+    ]
+    mutate_json(root / "catalog.json", lambda d: d["links"].extend(broken))
+    calls: list[str] = []
+    gaps = sidecar_link_gaps
+
+    def counted(*args: Any, **kwargs: Any) -> Any:
+        calls.append(kwargs["rel"])
+        return gaps(*args, **kwargs)
+
+    monkeypatch.setattr(links, "sidecar_link_gaps", counted)
+    assert len(findings_for(validate(root), "PTL-LNK-006")) == 9
+    assert calls == ["describedby"]
+
+
+def test_a_data_link_that_leaves_the_catalog_is_reported(catalog: CatalogBuilder) -> None:
+    root = catalog.write()
+    link = {"rel": "derived", "href": "../x.parquet", "type": "application/vnd.apache.parquet"}
+    mutate_json(root / "catalog.json", lambda d: d["links"].append(link))
+    assert len(findings_for(validate(root), "PTL-LNK-006")) == 1
+
+
+@pytest.mark.parametrize("rel", ["license", "child"])
+def test_an_absent_file_is_reported_without_its_signature(
+    catalog: CatalogBuilder, rel: str
+) -> None:
+    root = catalog.write()
+    link = {"rel": rel, "href": "./gone.pdf?sig=secret"}
+    mutate_json(root / "catalog.json", lambda d: d["links"].append(link))
+    [finding] = findings_for(validate(root), "PTL-LNK-006")
+    assert "'./gone.pdf'" in finding.message
+    assert "secret" not in str(finding.to_dict())
 
 
 def test_structural_link_without_href(catalog: CatalogBuilder) -> None:
@@ -425,10 +502,11 @@ def test_an_href_with_a_lone_surrogate_hides_no_missing_child_link(catalog: Cata
 def test_icon_link_with_a_type_that_is_not_a_string(catalog: CatalogBuilder) -> None:
     catalog.collection("roads")
     root = catalog.write()
-    _add_icon(root, href="./_assets/logo.png", type={"a": 1}, title="Demo Org")
+    _add_icon(root, href="https://example.org/logo.png", type={"a": 1}, title="Demo Org")
     findings = validate(root, options=_METADATA).findings
     assert {(f.rule_id, f.json_pointer) for f in findings} == {
         ("PTL-LNK-007", "/links/4/type"),
+        ("PTL-LNK-009", "/links/4/href"),
         ("PTL-STR-001", "/links/4/type"),
     }
 
@@ -691,3 +769,164 @@ def test_an_item_linked_from_the_catalog_beside_its_collection(catalog: CatalogB
         ("PTL-LNK-006", "roads/catalog.json"),
         ("PTL-LNK-006", "roads/roads-2024/roads-2024.json"),
     }
+
+
+def _link_root(root: Path, **link: Any) -> None:
+    mutate_json(root / "catalog.json", lambda data: data["links"].append(link))
+
+
+def test_a_link_to_a_file_in_a_hidden_directory_says_why(catalog: CatalogBuilder) -> None:
+    root = catalog.write()
+    (root / ".assets").mkdir()
+    (root / ".assets" / "terms.txt").write_text("Terms.", encoding="utf-8")
+    _link_root(root, rel="license", href="./.assets/terms.txt")
+    [finding] = validate(root).findings
+    assert (finding.rule_id, finding.severity) == ("PTL-LNK-006", Severity.ERROR)
+    assert finding.message == (
+        "link rel:'license' href './.assets/terms.txt' names a file in a hidden directory,"
+        " which rashid does not read"
+    )
+    assert "does not start with '.'" in str(finding.fix_hint)
+
+
+@pytest.mark.parametrize("name", ["catalog.json", "collection.json"])
+def test_a_linked_object_with_a_wrong_type_is_reported(catalog: CatalogBuilder, name: str) -> None:
+    """A translation root with a wrong type is in no tree, so only its link can show the fault."""
+    root = catalog.write()
+    (root / "ro").mkdir()
+    (root / "ro" / name).write_text('{"type": "catalog"}', encoding="utf-8")
+    _link_root(root, rel="alternate", href=f"./ro/{name}", type="application/json")
+    [finding] = validate(root).findings
+    assert finding.rule_id == "PTL-LNK-006"
+    assert "not a recognizable STAC object" in finding.message
+
+
+def test_a_linked_object_that_does_not_parse_is_reported_once(catalog: CatalogBuilder) -> None:
+    root = catalog.write()
+    (root / "ro").mkdir()
+    (root / "ro" / "catalog.json").write_text("{", encoding="utf-8")
+    _link_root(root, rel="alternate", href="./ro/catalog.json", type="application/json")
+    assert [f.rule_id for f in validate(root).findings] == ["PTL-GEN-001"]
+
+
+@pytest.mark.parametrize("name", ["AGENTS.md", "README.md"])
+def test_an_absent_sidecar_link_is_not_reported_twice(catalog: CatalogBuilder, name: str) -> None:
+    catalog.collection("roads")
+    root = catalog.write()
+    (root / "roads" / name).unlink()
+    rules = {f.rule_id for f in validate(root, options=_METADATA).findings}
+    link_rule = "PTL-FIL-002" if name == "AGENTS.md" else "PTL-FIL-003"
+    assert rules == {"PTL-FIL-001", link_rule}
+
+
+@pytest.mark.parametrize(("rel", "href"), [("license", "#terms"), ([], "./gone.txt")])
+def test_a_link_that_names_no_other_file_is_skipped(
+    catalog: CatalogBuilder, rel: Any, href: str
+) -> None:
+    """A fragment names the document itself, and the schema pass reports a rel that is a list."""
+    root = catalog.write()
+    _link_root(root, rel=rel, href=href)
+    assert findings_for(validate(root), "PTL-LNK-006") == []
+
+
+def test_an_absent_version_is_reported_whatever_its_media_type(catalog: CatalogBuilder) -> None:
+    """A version is a STAC object, so its file is not one that git leaves out."""
+    root = catalog.write()
+    parquet = "application/vnd.apache.parquet"
+    _link_root(root, rel="successor-version", href="./v2/catalog.json", type=parquet)
+    assert [f.rule_id for f in validate(root).findings] == ["PTL-LNK-006"]
+
+
+def test_a_version_link_to_a_wrong_type_is_reported_once(catalog: CatalogBuilder) -> None:
+    root = catalog.write()
+    (root / "v2").mkdir()
+    (root / "v2" / "catalog.json").write_text('{"type": "catalog"}', encoding="utf-8")
+    _link_root(root, rel="latest-version", href="./v2/catalog.json", type="application/json")
+    assert [f.rule_id for f in validate(root).findings] == ["PTL-VER-001"]
+
+
+@pytest.mark.parametrize(
+    ("href", "count"),
+    [
+        ("./data.zarr/../guide.md", 1),
+        ("./data%2Eparquet", 0),
+        ("./a.zarr/b/c", 0),
+        ("./x.md?f=a.parquet", 1),
+    ],
+)
+def test_the_resolved_path_says_if_a_link_names_data(
+    catalog: CatalogBuilder, href: str, count: int
+) -> None:
+    root = catalog.write()
+    _add_link(root / "catalog.json", {"rel": "about", "href": href})
+    assert len(findings_for(validate(root), "PTL-LNK-006")) == count
+
+
+@pytest.mark.parametrize("end", ["/", "%2F", "/."])
+@pytest.mark.parametrize("rel", ["child", "latest-version", "about"])
+def test_a_link_to_an_object_with_a_last_slash_is_broken(
+    catalog: CatalogBuilder, rel: str, end: str
+) -> None:
+    catalog.collection("roads")
+    root = catalog.write()
+    link = {"rel": rel, "href": f"./roads/collection.json{end}", "type": "application/json"}
+    _add_link(root / "catalog.json", link)
+    [finding] = findings_for(validate(root), "PTL-LNK-006")
+    assert "does not resolve to any file" in finding.message
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a symlink needs a privilege")
+@pytest.mark.parametrize(
+    ("target", "broken"),
+    [("README.md", False), ("../logo.png", False), ("gone.png", True), ("logo.png", True)],
+)
+def test_a_link_to_a_symlink_needs_its_target(tmp_path: Path, target: str, *, broken: bool) -> None:
+    """An upload follows a symlink, also to a file outside the catalog."""
+    (tmp_path / "logo.png").write_bytes(b"")
+    root = CatalogBuilder(tmp_path / "catalog").write()
+    (root / "logo.png").symlink_to(target)
+    _add_link(root / "catalog.json", {"rel": "about", "href": "./logo.png"})
+    messages = [f.message for f in findings_for(validate(root), "PTL-LNK-006")]
+    wrong = "link rel:'about' href './logo.png' names a symlink to no file"
+    assert messages == ([wrong] if broken else [])
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the directory name has a percent sign")
+def test_a_directory_name_with_an_encoded_slash_is_one_directory(catalog: CatalogBuilder) -> None:
+    catalog.collection("roads")
+    root = catalog.write()
+    (root / "roads").rename(root / "a%2Fb")
+    _repoint(root / "catalog.json", "child", "./a%252Fb/collection.json")
+    _add_link(root / "a%2Fb" / "collection.json", {"rel": "about", "href": "../"})
+    _add_link(root / "a%2Fb" / "collection.json", {"rel": "license", "href": "../../"})
+    [finding] = findings_for(validate(root), "PTL-LNK-006")
+    assert "'../../'" in finding.message
+
+
+def _add_link(path: Path, link: dict[str, Any]) -> None:
+    mutate_json(path, lambda data: data["links"].append(link))
+
+
+def _repoint(path: Path, rel: str, href: str) -> None:
+    mutate_json(
+        path, lambda data: next(k for k in data["links"] if k["rel"] == rel).update(href=href)
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a symlink needs a privilege")
+@pytest.mark.parametrize("href", ["./docs/", "./docs/a.html"])
+@pytest.mark.parametrize("inside", [True, False])
+def test_a_link_through_a_directory_symlink(tmp_path: Path, href: str, inside: bool) -> None:
+    root = CatalogBuilder(tmp_path / "catalog").write()
+    real = (root if inside else tmp_path) / "site"
+    real.mkdir()
+    (real / "a.html").write_text("x", encoding="utf-8")
+    (root / "docs").symlink_to(real, target_is_directory=True)
+    _add_link(root / "catalog.json", {"rel": "about", "href": href})
+    assert findings_for(validate(root), "PTL-LNK-006") == []
+
+
+def test_a_link_with_a_very_long_name_is_reported(catalog: CatalogBuilder) -> None:
+    root = catalog.write()
+    _add_link(root / "catalog.json", {"rel": "about", "href": f"./{'x' * 300}.html"})
+    assert len(findings_for(validate(root), "PTL-LNK-006")) == 1

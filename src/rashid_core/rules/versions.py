@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator
 from pathlib import PurePosixPath
 
-from rashid_core._href import is_absolute_href
 from rashid_core.catalog import CatalogGraph, Node
 from rashid_core.model import Finding, Severity, json_pointer
 from rashid_core.rule import Rule
@@ -29,7 +28,8 @@ class VersionChainRule(Rule):
     spec_ids = ()  # The delegated extension's navigation semantics have no manifest ID.
     default_severity = Severity.WARNING
     description = (
-        "version links resolve, neighbours agree, histories are acyclic, and latest names a head"
+        "version links name STAC objects, neighbours agree, histories are acyclic, and latest"
+        " names a head"
     )
 
     def check_graph(self, graph: CatalogGraph) -> Iterable[Finding]:
@@ -94,12 +94,19 @@ class VersionChainRule(Rule):
                         )
                     latest += 1
                 if rel in _FILE_RELS:
-                    findings.extend(self._file_link(node, index, rel, href, graph))
+                    findings.extend(self._file_link(node, index, rel, href))
                     continue
                 if isinstance(href, str) and href:
                     judgeable, target = graph.resolve_structural_link(node, href)
                     # Version links do not make the crawl load their targets.
-                    judgeable = judgeable and (target is not None or graph.base_url is None)
+                    # The crawl asks for a path once, so another query can give another document.
+                    judgeable = judgeable and (
+                        graph.base_url is None
+                        if target is None
+                        else not graph.has_other_request(target.path)
+                    )
+                    if target is None and graph.lacks_target(node, href):
+                        judgeable = False  # PTL-LNK-006 reports a file that is absent.
                 else:
                     judgeable, target = True, None
                 if not judgeable:
@@ -119,20 +126,12 @@ class VersionChainRule(Rule):
                 links.append((node, index, rel, target))
         return links, findings, uncertain
 
-    def _file_link(
-        self, node: Node, index: int, rel: str, href: object, graph: CatalogGraph
-    ) -> Iterable[Finding]:
-        if graph.base_url is not None:
-            return  # A crawl mirror omits files that are not STAC objects.
+    def _file_link(self, node: Node, index: int, rel: str, href: object) -> Iterable[Finding]:
         if isinstance(href, str) and href:
-            if is_absolute_href(href):
-                return  # An absolute target needs a network probe, not a STAC node.
-            path = graph.local_path(node, href)
-            if path is not None and graph.file_exists(path):
-                return
+            return  # PTL-LNK-006 and the live pass check that the target exists.
         yield self.finding(
             node,
-            f"{rel} href {href!r} does not resolve to an existing file",
+            f"{rel} href {href!r} names no file",
             json_pointer=json_pointer("links", index, "href"),
             actual=href if isinstance(href, str) else None,
         )

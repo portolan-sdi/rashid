@@ -320,6 +320,11 @@ def request_target(directory: str, href: str) -> str | None:
     return path + href_suffix(href) if path is not None else None
 
 
+def names_directory(href: str) -> bool:
+    """True when the decoded path of an href ends in a slash or a dot segment."""
+    return unquote(containment_href(href)).endswith(("/", "/.", "/.."))
+
+
 def structural_prefix(href: str, base: str | None) -> str | None:
     """Structural policy: absolute hrefs must start with the language self base.
 

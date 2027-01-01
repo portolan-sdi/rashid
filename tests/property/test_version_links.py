@@ -10,6 +10,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from rashid_core.catalog import CatalogGraph
+from rashid_core.rules.links import LinkResolutionRule
 from rashid_core.rules.versions import VersionChainRule
 
 pytestmark = pytest.mark.integration
@@ -83,18 +84,18 @@ def test_a_crawl_reports_no_missing_link_that_the_directory_has(
 
 
 @given(
-    st.sampled_from(["has-version", "is-version-of", "version-history"]),
+    st.sampled_from(["has-version", "is-version-of", "version-history", *_INVERSE]),
     st.sampled_from(_NAMES),
-    st.sampled_from((*_NAMES, "v5", "v6")),
+    st.sampled_from(("v5", "v6")),
     st.booleans(),
 )
-def test_a_link_to_a_file_is_reported_exactly_when_the_file_is_absent(
+def test_a_link_to_an_absent_file_is_left_to_the_link_rule(
     rel: str, source: str, target: str, escaped: bool
 ) -> None:
     graph = _graph([(source, rel, target, escaped)])
-    exists = graph.file_exists(PurePosixPath(target, f"{target}.json"))
-    assert exists is (target in _NAMES)
-    assert bool(_findings(graph)) is not exists
+    node = graph.nodes[PurePosixPath(source, f"{source}.json")]
+    found = [f.rule_id for f in LinkResolutionRule().check(node, graph)]
+    assert (found, _findings(graph)) == (["PTL-LNK-006"], set())
 
 
 @given(

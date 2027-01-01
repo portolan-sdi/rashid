@@ -119,7 +119,7 @@ A column list on the asset takes priority over a list on the collection. One lis
 | Group | Rules | Checks |
 |---|---|---|
 | `PTL-GEN` | 000–002 | Requires a root `catalog.json` and parseable object files. Rule `002` gives one information finding when rashid read the catalog over https by following links. A crawl reads only the documents that links point to, so `PTL-LNK-002` cannot report an object without an inbound link, and `PTL-COL-005` cannot report scene files beside a collection. Rule `002` warns when the crawl stopped at the document limit or when the fetch of a document failed. |
-| `PTL-LNK` | 001–003, 006–010 | Checks required structural links, child and item completeness, link types, and resolved target objects. Resolves an absolute link through the published base the root `self` link names. Requires a `rel:"icon"` logo to have a renderable media type, title, and relative `href`. Keeps `child` and `item` links out of alternate-language trees. |
+| `PTL-LNK` | 001–003, 006–010 | Checks required structural links, child and item completeness, link types, and resolved target objects. In a local catalog, rule `006` also requires each other relative link to name a file or a directory in the tree. It skips a link to a data file, such as Parquet, PMTiles, TIFF, or Zarr, because a git-backed catalog keeps those files out of git. A file in a hidden directory counts as absent, because rashid does not read hidden directories. Resolves an absolute link through the published base the root `self` link names. Requires a `rel:"icon"` logo to have a renderable media type, title, and relative `href`. Keeps `child` and `item` links out of alternate-language trees. |
 | `PTL-TTL` | 001–003 | Requires non-empty titles and descriptions, human-readable titles, and titles on child and item links. |
 | `PTL-BBX` | 001 | Requires finite, sentinel-free WGS84 bounding boxes with south less than or equal to north. Supports 2D and 3D boxes. |
 | `PTL-TMP` | 001–002 | Requires an item datetime or interval, RFC 3339 values, and a start before or equal to the end. |
@@ -254,13 +254,15 @@ The [Portolan versioning requirement](https://github.com/portolan-sdi/portolan-s
 
 The rule produces warnings for:
 
-- A predecessor, successor, or latest link within the catalog whose target is not a readable STAC object.
+- A predecessor, successor, or latest link within the catalog whose target is a file that is not a readable STAC object.
 - A missing reciprocal link between a predecessor and successor, unless the partner link has a target that cannot be resolved.
 - A cycle, including a self predecessor or successor.
 - A latest link whose target has a successor in the known version graph.
 - A deprecated resource whose latest link points to itself. The extension requires the link to name the resource to use instead.
 - More than one latest link on the same resource, even when the targets are not loaded.
-- A relative `version-history`, `has-version`, or `is-version-of` link in a local catalog whose target file does not exist.
+- A `version-history`, `has-version`, or `is-version-of` link without an `href`.
+
+In a local catalog, `PTL-LNK-006` reports each relative version link whose target file is absent, as an error.
 
 A version history may be a changelog, catalog, or collection. Branches and merges are allowed. A version that is not deprecated may link to itself as latest.
 
@@ -268,7 +270,7 @@ Version labels need not match IDs or dates and may repeat within a collection. U
 
 Resolution uses the graph's existing href policy, including absolute STAC links under the language root's published self base. The metadata rule cannot check absolute `version-history`, `has-version`, and `is-version-of` links or targets outside that base because it does not fetch them. If an inverse link cannot be judged, the rule leaves that pair unchecked.
 
-The existence of these files is checked only for local catalogs. A remote crawl mirror omits arbitrary documents, so their absence from the mirror does not show a broken link.
+In a crawl, `PTL-LNK-006` reports one of these links only when the crawl asked for the document and the host answered that it does not exist. The live pass checks the others.
 
 For remote catalogs, the rule checks reciprocity, cycles, and whether latest points to a head using only targets already loaded in the graph. A predecessor or successor link to any other target leaves its pair unchecked. It enforces the limit of one latest link without fetching missing targets.
 

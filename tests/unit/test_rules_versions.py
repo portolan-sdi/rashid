@@ -17,6 +17,7 @@ pytestmark = pytest.mark.unit
 
 _VERSION = "https://stac-extensions.github.io/version/v1.2.0/schema.json"
 _RULE = "PTL-VER-001"
+_ABSENT = "PTL-LNK-006"
 
 
 def _chain(catalog: CatalogBuilder) -> Path:
@@ -54,10 +55,10 @@ def _remove(root: Path, name: str, rel: str) -> None:
     )
 
 
-def _findings(root: Path | str, *args: str) -> list[dict[str, Any]]:
+def _findings(root: Path | str, *args: str, rule: str = _RULE) -> list[dict[str, Any]]:
     result = CliRunner().invoke(main, ["check", "--json", "--no-data", *args, str(root)])
     assert result.exit_code in (0, 1), result.output
-    return [f for f in json.loads(result.output)["findings"] if f["rule_id"] == _RULE]
+    return [f for f in json.loads(result.output)["findings"] if f["rule_id"] == rule]
 
 
 @pytest.mark.parametrize("missing", ["predecessor-version", "successor-version"])
@@ -105,12 +106,24 @@ def test_latest_version_targets_a_head(catalog: CatalogBuilder, name: str) -> No
 
 @pytest.mark.parametrize("rel", ["predecessor-version", "successor-version", "latest-version"])
 @pytest.mark.parametrize(
-    "href", ["./absent.json", "../../README.md", "../../../escape.json", "", None, 42]
+    ("href", "rule"),
+    [
+        ("./absent.json", _ABSENT),
+        ("../../../escape.json", _ABSENT),
+        ("../../README.md", _RULE),
+        ("#top", _RULE),
+        ("", _RULE),
+        (None, _RULE),
+        (42, _RULE),
+    ],
 )
-def test_version_targets_are_stac_resources(catalog: CatalogBuilder, rel: str, href: Any) -> None:
+def test_version_targets_are_stac_resources(
+    catalog: CatalogBuilder, rel: str, href: Any, rule: str
+) -> None:
     root = _chain(catalog)
     _link(root, "new", rel, href)
-    assert any("resolve" in f["message"] for f in _findings(root))
+    found = {name for name in (_RULE, _ABSENT) if _findings(root, rule=name)}
+    assert found == {rule}
     _remove(root, "new", rel)
     if rel == "predecessor-version":
         _link(root, "new", rel, "../old/old.json")
@@ -130,7 +143,7 @@ def test_only_one_latest_link(catalog: CatalogBuilder) -> None:
 def test_history_can_be_a_changelog(catalog: CatalogBuilder, history: str) -> None:
     root = _chain(catalog)
     _link(root, "new", "version-history", "./missing.md")
-    assert any("version-history" in f["message"] for f in _findings(root))
+    assert any("version-history" in f["message"] for f in _findings(root, rule=_ABSENT))
     _remove(root, "new", "version-history")
     _link(root, "new", "version-history", history)
     assert _findings(root) == []
@@ -259,14 +272,12 @@ def test_external_versions_need_network_evidence(catalog: CatalogBuilder, rel: s
     assert any("reciprocal successor-version" in f["message"] for f in _findings(root))
 
 
-@pytest.mark.parametrize("history", [None, "", "./absent.md", float("inf")])
-def test_history_links_resolve(catalog: CatalogBuilder, history: Any) -> None:
+@pytest.mark.parametrize("history", [None, "", float("inf")])
+def test_history_links_have_an_href(catalog: CatalogBuilder, history: Any) -> None:
     root = _chain(catalog)
     _link(root, "new", "version-history", history)
     (finding,) = _findings(root)
-    assert finding["message"] == (
-        f"version-history href {history!r} does not resolve to an existing file"
-    )
+    assert finding["message"] == (f"version-history href {history!r} names no file")
     # A number such as 1e400 has no JSON form, so ``actual`` holds text only.
     assert finding.get("actual") == (history if isinstance(history, str) else None)
     _remove(root, "new", "version-history")
@@ -288,7 +299,7 @@ def test_unparseable_version_target(catalog: CatalogBuilder) -> None:
 def test_version_pointer_preserves_original_link_index(catalog: CatalogBuilder) -> None:
     root = _chain(catalog)
     mutate_json(_path(root, "new"), lambda d: d["links"].insert(0, None))
-    _link(root, "new", "successor-version", "./absent.json")
+    _link(root, "new", "successor-version", "../../README.md")
     findings = _findings(root)
     assert len(findings) == 1
     assert findings[0]["json_pointer"] == "/links/5/href"
@@ -305,7 +316,9 @@ def test_remote_history_is_not_checked_against_crawl_mirror(
             https_server.routes["/" + path.relative_to(root).as_posix()] = Route(
                 body=path.read_bytes()
             )
-    assert _findings(https_server.url("catalog.json"), "--no-live") == []
+    url = https_server.url("catalog.json")
+    assert _findings(url, "--no-live") == []
+    assert _findings(url, "--no-live", rule="PTL-LNK-006") == []
     assert not any(request.path.endswith("CHANGELOG.md") for request in https_server.seen)
 
 
@@ -318,10 +331,9 @@ def test_unresolved_partner_does_not_add_reciprocal_warning(
     name = "new" if broken == "predecessor-version" else "old"
     _remove(root, name, broken)
     _link(root, name, broken, "./absent.json")
-    findings = _findings(root)
-    assert len(findings) == 1
-    message = f"{broken} href './absent.json' does not resolve to a STAC resource"
-    assert (findings[0]["message"], findings[0]["actual"]) == (message, "./absent.json")
+    assert _findings(root) == []
+    findings = _findings(root, rule=_ABSENT)
+    assert [f["actual"] for f in findings] == ["./absent.json"]
     expected_path = path_type(_path(root, name)).relative_to(path_type(root))
     assert findings[0]["path"] == expected_path.as_posix()
 
@@ -335,8 +347,8 @@ def test_unresolved_partner_does_not_add_reciprocal_warning(
     other = "old" if name == "new" else "new"
     _link(root, other, broken, "./absent.json")
     findings = _findings(root)
-    assert len(findings) == 2
-    assert any(f"no reciprocal {broken}" in f["message"] for f in findings)
+    assert len(findings) == 1
+    assert f"no reciprocal {broken}" in findings[0]["message"]
 
 
 @pytest.mark.parametrize("rel", ["predecessor-version", "successor-version", "latest-version"])
@@ -460,12 +472,14 @@ def test_a_crawl_does_not_judge_a_partner_link_it_cannot_follow(
 
 
 @pytest.mark.parametrize("rel", ["has-version", "is-version-of"])
-@pytest.mark.parametrize("href", [None, "", "./absent.json"])
-def test_overarching_resource_links_resolve(catalog: CatalogBuilder, rel: str, href: Any) -> None:
+@pytest.mark.parametrize("href", [None, ""])
+def test_overarching_resource_links_have_an_href(
+    catalog: CatalogBuilder, rel: str, href: Any
+) -> None:
     root = _chain(catalog)
     _link(root, "new", rel, href)
     (finding,) = _findings(root)
-    assert finding["message"] == f"{rel} href {href!r} does not resolve to an existing file"
+    assert finding["message"] == f"{rel} href {href!r} names no file"
     assert finding["severity"] == "warning"
     _remove(root, "new", rel)
     for target in ("../collection.json", "../../README.md", "https://example.org/dataset"):

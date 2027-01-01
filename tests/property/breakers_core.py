@@ -465,11 +465,11 @@ def _newer_profile(root: Path) -> None:
 
 
 @breaks("PTL-VER-001")
-def _dangling_version_link(root: Path) -> None:
-    """test_rules_versions.py: a version link must resolve."""
+def _version_link_to_a_readme(root: Path) -> None:
+    """test_rules_versions.py: a version link must name a STAC object."""
     _edit(
         _items(root)[0],
-        lambda data: data["links"].append({"rel": "successor-version", "href": "./gone.json"}),
+        lambda data: data["links"].append({"rel": "successor-version", "href": "../README.md"}),
     )
 
 
