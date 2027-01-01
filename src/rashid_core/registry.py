@@ -492,6 +492,13 @@ _PASS_CHECKS: tuple[CheckInfo, ...] = (
         stage="data",
     ),
     CheckInfo(
+        ids.DAT_STORAGE_SCHEME,
+        "an s3 partition glob on a service other than Amazon S3 has a storage:schemes entry",
+        Severity.WARNING,
+        ("PORTO-FMT-066",),
+        stage="data",
+    ),
+    CheckInfo(
         ids.ZAR_STORE_VERSION,
         "a Zarr store asset points at a readable Zarr v3 store",
         Severity.WARNING,

@@ -14,6 +14,9 @@ import pytest
 
 pytest.importorskip("pyarrow")
 
+from hypothesis import given
+from hypothesis import strategies as st
+
 from rashid_core import _store, _trace, validate
 from rashid_core._href import bucket_glob
 from rashid_core.catalog import CatalogGraph, Node
@@ -24,6 +27,7 @@ from rashid_core.data.reader import Locator
 from rashid_core.ids import (
     DAT_GEOPARQUET_VERSION,
     DAT_PARTITION_SCHEMA,
+    DAT_STORAGE_SCHEME,
     DAT_UNAVAILABLE,
     DAT_VECTOR_COLUMNS,
 )
@@ -420,6 +424,78 @@ def test_bucket_region_is_none_without_an_answer(monkeypatch: pytest.MonkeyPatch
     assert _store.bucket_region("bkt") is None
     monkeypatch.setattr(_store, "probe", lambda url, *_: [_store.Hop(url, None, 200, [])])
     assert _store.bucket_region("bkt") is None
+
+
+def _answer_with(monkeypatch: pytest.MonkeyPatch, status: int) -> None:
+    """Amazon S3 answers each bucket HEAD with ``status``, and a region if the bucket exists."""
+
+    def answer(url: str, _method: str, _headers: dict[str, str]) -> list[_store.Hop]:
+        headers = [] if status in {404, 500} else [("x-amz-bucket-region", "eu-west-1")]
+        return [_store.Hop(url, None, status, headers)]
+
+    monkeypatch.setattr(_store, "probe", answer)
+
+
+def test_a_bucket_that_amazon_s3_does_not_have_needs_a_storage_scheme(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PORTO-FMT-066: a client reads s3:// as Amazon S3 unless an entry names the service."""
+    _answer_with(monkeypatch, 404)
+    catalog = CatalogBuilder(tmp_path)
+    catalog.collection("fires", assets={}, **{"partition:glob": "s3://portolan-mirrors/*.parquet"})
+    (finding,) = _dat(catalog.write())
+    assert (finding.rule_id, finding.severity) == (DAT_STORAGE_SCHEME, Severity.WARNING)
+    assert finding.json_pointer == "/partition:glob"
+    assert "the Amazon S3 endpoint has no bucket 'portolan-mirrors'" in finding.message
+    assert '"type": "custom-s3"' in (finding.fix_hint or "")
+    assert '"bucket": "portolan-mirrors"' in (finding.fix_hint or "")
+    # The global endpoint answers 404 for a bucket of these two, which have their own endpoints.
+    assert all(f"AWS {where}" in (finding.fix_hint or "") for where in ("China", "GovCloud"))
+
+
+def test_an_aws_entry_for_a_bucket_that_does_not_exist_is_reported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _answer_with(monkeypatch, 404)
+    warning = _access("s3", {"type": "aws-s3"})
+    assert warning.rule_id == DAT_STORAGE_SCHEME
+    assert "its storage:schemes entry has the type aws-s3" in warning.message
+
+
+@pytest.mark.parametrize(
+    ("status", "rule_id"),
+    [(404, DAT_STORAGE_SCHEME), (403, DAT_UNAVAILABLE), (None, DAT_UNAVAILABLE)],
+)
+def test_a_region_in_the_entry_does_not_hide_an_absent_bucket(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, status: int | None, rule_id: str
+) -> None:
+    def refuse(*_: object, **__: object) -> None:
+        raise _store.StoreError("listing failed", status)
+
+    monkeypatch.setattr(_store, "list_objects", refuse)
+    entry = {"type": "aws-s3", "bucket": "bkt", "region": "us-east-1"}
+    fields = {"partition:glob": "s3://bkt/*.parquet", "storage:schemes": {"e": entry}}
+    catalog = CatalogBuilder(tmp_path)
+    catalog.collection("fires", assets={}, **fields)  # type: ignore[arg-type]
+    (finding,) = _dat(catalog.write())
+    assert finding.rule_id == rule_id
+
+
+@given(
+    status=st.sampled_from([200, 301, 400, 403, 404, 500]),
+    entry=st.sampled_from([None, "aws-s3", "custom-s3"]),
+    bucket=st.from_regex(r"[a-z0-9][a-z0-9.-]{1,20}[a-z0-9]", fullmatch=True),
+)
+def test_only_a_bucket_that_amazon_s3_does_not_have_is_reported(
+    status: int, entry: str | None, bucket: str
+) -> None:
+    fields = {"type": entry, "platform": "https://s3.example.org", "bucket": bucket}
+    node = _node(**({"storage:schemes": {"e": fields}} if entry else {}))
+    with pytest.MonkeyPatch.context() as patch:
+        _answer_with(patch, status)
+        access = partitions._bucket_access(node, None, "s3", bucket, _Remote())
+    reported = getattr(access, "rule_id", None) == DAT_STORAGE_SCHEME
+    assert reported == (status == 404 and entry != "custom-s3")
 
 
 # --- review fixes ------------------------------------------------------------------

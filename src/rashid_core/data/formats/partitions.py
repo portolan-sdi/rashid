@@ -5,6 +5,7 @@ from __future__ import annotations
 import posixpath
 import re
 from dataclasses import dataclass
+from http import HTTPStatus
 from pathlib import Path
 from typing import Any, TypeVar
 from urllib.parse import quote
@@ -19,7 +20,7 @@ from rashid_core.data.formats._files import AssetFiles
 from rashid_core.data.formats.columns import partition_columns
 from rashid_core.data.formats.geoparquet import check_geoparquet, partitioned_vector_columns
 from rashid_core.data.reader import BUCKET_PROBE, AssetReader, Locator
-from rashid_core.ids import DAT_ORDERING, DAT_PARTITION_SCHEMA, DAT_UNAVAILABLE
+from rashid_core.ids import DAT_ORDERING, DAT_PARTITION_SCHEMA, DAT_STORAGE_SCHEME, DAT_UNAVAILABLE
 from rashid_core.model import Severity, json_pointer
 
 _T = TypeVar("_T")
@@ -144,8 +145,7 @@ def _check_bucket_glob(
             scheme, bucket, pattern, limit=_LIST_CAP, config=access.config
         )
     except _store.StoreError as exc:
-        why = {401: "denied", 403: "denied", 404: "not found"}.get(exc.status or 0, "failed")
-        return [_glob_note(Severity.WARNING, f"listing the glob {why}: {exc}")], []
+        return [_listing_failed(scheme, bucket, access, exc)], []
     except re.error as exc:
         return [_glob_note(Severity.WARNING, f"the glob is not a valid pattern: {exc}")], []
     if not matched:
@@ -157,6 +157,16 @@ def _check_bucket_glob(
             )
         ], []
     return _check_sample(node, access, matched, listed if truncated else None)
+
+
+def _listing_failed(
+    scheme: str, bucket: str, access: _Bucket, exc: _store.StoreError
+) -> DataDefect:
+    on_amazon = scheme == "s3" and "endpoint" not in access.config
+    if on_amazon and exc.status == HTTPStatus.NOT_FOUND:
+        return _no_such_bucket(bucket, has_entry=True)  # only an entry gives a region unasked
+    why = {401: "denied", 403: "denied", 404: "not found"}.get(exc.status or 0, "failed")
+    return _glob_note(Severity.WARNING, f"listing the glob {why}: {exc}")
 
 
 def _check_sample(
@@ -213,12 +223,35 @@ def _bucket_access(
 def _aws_s3(entry: dict[str, Any], bucket: str) -> _Bucket | DataDefect:
     """Amazon S3: the region comes from the entry, or from the bucket itself."""
     region = entry.get("region")
-    region = region if isinstance(region, str) else _store.bucket_region(bucket)
+    try:
+        region = region if isinstance(region, str) else _store.bucket_region(bucket)
+    except _store.StoreError:
+        return _no_such_bucket(bucket, has_entry=bool(entry))
     if region is None:
         return _glob_note(
             Severity.WARNING, f"listing the glob failed: no S3 region found for {bucket}"
         )
     return _Bucket({"region": region}, f"https://s3.{region}.amazonaws.com/{bucket}/")
+
+
+def _no_such_bucket(bucket: str, *, has_entry: bool) -> DataDefect:
+    """A client reads ``s3://`` as Amazon S3, unless an entry names another service."""
+    why = (
+        "its storage:schemes entry has the type aws-s3"
+        if has_entry
+        else "no storage:schemes entry names another service for it"
+    )
+    return DataDefect(
+        DAT_STORAGE_SCHEME,
+        Severity.WARNING,
+        f"partition:glob: the Amazon S3 endpoint has no bucket '{bucket}', and {why}",
+        "",
+        json_pointer=json_pointer("partition:glob"),
+        fix_hint="if the bucket is on another S3-compatible service, or in AWS China, give"
+        " storage:schemes the entry"
+        f' {{"type": "custom-s3", "platform": "<https URL of the service>", "bucket": "{bucket}"}};'
+        " if it is in AWS GovCloud, give an aws-s3 entry its region; otherwise correct the name",
+    )
 
 
 def _gcs(_entry: dict[str, Any], bucket: str) -> _Bucket | DataDefect:
