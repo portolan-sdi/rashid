@@ -9,13 +9,14 @@ import json
 import math
 import re
 from pathlib import Path, PurePosixPath
+from typing import Any
 
 import pytest
 
 from rashid_core import ValidationOptions, _json, validate
 from rashid_core.catalog import CatalogGraph
 from rashid_core.model import Finding, Severity
-from tests.conftest import CatalogBuilder, mutate_json, thumbnail_asset
+from tests.conftest import CatalogBuilder, findings_for, mutate_json, thumbnail_asset
 
 
 @pytest.mark.parametrize(
@@ -143,6 +144,91 @@ def test_a_deep_value_becomes_json() -> None:
         value = [value]
     finding = Finding("PTL-GEN-000", Severity.ERROR, "deep", ".", actual=value)
     assert '"inf"' in json.dumps(finding.to_dict(), allow_nan=False)
+
+
+def test_a_value_with_too_many_levels_is_reported_as_text() -> None:
+    deep: list[Any] = []
+    for _ in range(200_000):
+        deep = [deep]
+    text = "a value with too many levels to show"
+    finding = Finding("X", Severity.ERROR, "m", "p", actual=deep, data={"deep": deep, "count": 1})
+    report = json.loads(json.dumps(finding.to_dict()))
+    assert (report["actual"], report["data"]) == (text, {"deep": text, "count": 1})
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["{", "[" * 5_000_000, "null", "[]", '{"type": "Feature", "x": NaN}'],
+    ids=["syntax", "deep", "null", "array", "constant"],
+)
+def test_an_item_that_does_not_parse_still_counts_as_an_item(
+    catalog: CatalogBuilder, text: str
+) -> None:
+    roads = catalog.collection("roads", assets={})
+    for name in ("seg1", "seg2"):
+        roads.item(name)
+    root = catalog.write()
+    (root / "roads" / "seg1" / "seg1.json").write_text(text, encoding="utf-8")
+    (root / "roads" / "other.json").write_text(text, encoding="utf-8")
+    report = validate(root, options=ValidationOptions(data=False))
+    assert [f.path for f in findings_for(report, "PTL-GEN-001")] == ["roads/seg1/seg1.json"]
+    assert findings_for(report, "PTL-COL-001") == []
+    graph = CatalogGraph.load(root)
+    parent = graph.parent_of(graph.nodes[PurePosixPath("roads/seg1/seg1.json")])
+    assert parent is not None
+    assert parent.path == PurePosixPath("roads/collection.json")
+
+
+@pytest.mark.parametrize("value", [None, [], "text"])
+def test_an_item_that_is_no_object_is_kept_in_memory_too(tmp_path: Path, value: object) -> None:
+    link = {"rel": "item", "href": "./seg.json"}
+    documents: dict[str, object] = {
+        "catalog.json": {"type": "Catalog", "links": []},
+        "roads/collection.json": {"type": "Collection", "links": [link]},
+        "roads/seg.json": value,
+        "roads/other.json": value,
+    }
+    for name, data in documents.items():
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        (tmp_path / name).write_text(json.dumps(data), encoding="utf-8")
+    built = CatalogGraph.from_documents(tmp_path, documents)
+    assert built.nodes == CatalogGraph.load(tmp_path).nodes
+    assert PurePosixPath("roads/seg.json") in built.nodes
+    assert PurePosixPath("roads/other.json") not in built.nodes
+
+
+def test_a_malformed_item_named_catalog_json_belongs_to_its_collection(
+    catalog: CatalogBuilder,
+) -> None:
+    catalog.collection("roads")
+    root = catalog.write()
+    (root / "roads" / "catalog.json").write_text("{", encoding="utf-8")
+    link = {"rel": "item", "href": "./catalog.json", "type": "application/geo+json"}
+    mutate_json(root / "roads" / "collection.json", lambda data: data["links"].append(link))
+    graph = CatalogGraph.load(root)
+    parent = graph.parent_of(graph.nodes[PurePosixPath("roads/catalog.json")])
+    assert parent is graph.nodes[PurePosixPath("roads/collection.json")]
+
+
+def test_a_file_that_cannot_be_read_is_reported(
+    catalog: CatalogBuilder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    catalog.collection("roads")
+    root = catalog.write()
+    whole = Path.read_text
+
+    def refuse(path: Path, *args: Any, **kwargs: Any) -> str:
+        if path.name == "collection.json":
+            raise PermissionError(13, "Permission denied", str(path))
+        return whole(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", refuse)
+    [finding] = findings_for(validate(root, options=ValidationOptions(data=False)), "PTL-GEN-001")
+    assert finding.message == "rashid cannot read the file: Permission denied"
+    report = validate(root, options=ValidationOptions(data=False))
+    [link] = [f for f in findings_for(report, "PTL-LNK-006") if f.path == "catalog.json"]
+    assert link.message.endswith("resolves to an unreadable file")
+    assert link.fix_hint == "let rashid read roads/collection.json"
 
 
 @pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])

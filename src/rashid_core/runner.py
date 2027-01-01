@@ -20,7 +20,7 @@ from rashid_core._href import (
 )
 from rashid_core._jsonschema import SchemaError
 from rashid_core._profile import declared_schema_uris
-from rashid_core.catalog import ROOT_CATALOG, CatalogGraph
+from rashid_core.catalog import ROOT_CATALOG, UNREADABLE, CatalogGraph
 from rashid_core.config import RulesConfig
 from rashid_core.data import ReaderFactory as DataReaderFactory
 from rashid_core.data import Validator as DataValidator
@@ -284,6 +284,7 @@ def _validate_url(
             )
         graph = _load(Path(tmp))
         graph.base_url = base
+        graph.keep_failed_items()  # The base decides which file an item link names.
         graph.unread = frozenset(PurePosixPath(path) for path in crawled.unread)
         graph.absent = frozenset(PurePosixPath(path) for path in crawled.absent)
         rules = DEFAULT_RULES if options.rules is None else options.rules
@@ -434,7 +435,11 @@ def _validate_graph(
         Finding(
             rule_id=GEN_UNPARSEABLE,
             severity=Severity.ERROR,
-            message=f"file is not valid JSON: {node.parse_error}",
+            message=(
+                node.parse_error
+                if node.parse_error.startswith(UNREADABLE)
+                else f"file is not valid JSON: {node.parse_error}"
+            ),
             path=str(node.path),
         )
         for node in graph.iter()

@@ -62,12 +62,20 @@ class Finding:
         if self.fix_hint is not None:
             d["fix_hint"] = self.fix_hint
         if self.expected is not None:
-            d["expected"] = _finite(self.expected)
+            d["expected"] = _serializable(self.expected)
         if self.actual is not None:
-            d["actual"] = _finite(self.actual)
+            d["actual"] = _serializable(self.actual)
         if self.data is not None:
-            d["data"] = _finite(self.data)
+            d["data"] = {key: _serializable(value) for key, value in self.data.items()}
         return d
+
+
+def _serializable(value: Any) -> Any:
+    """``value`` as JSON can hold it, or a text when it has more levels than Python can follow."""
+    try:
+        return _finite(value)
+    except RecursionError:
+        return "a value with too many levels to show"
 
 
 def _finite(value: Any) -> Any:

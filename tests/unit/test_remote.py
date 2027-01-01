@@ -1205,6 +1205,164 @@ def test_the_crawl_does_not_follow_a_document_with_nan(catalog: CatalogBuilder) 
     assert not any("roads" in url for url in fetcher.calls)
 
 
+@pytest.mark.parametrize("prefix", ["./", f"{_BASE}roads/"], ids=["relative", "absolute"])
+def test_a_crawled_item_that_does_not_parse_is_reported(
+    catalog: CatalogBuilder, prefix: str
+) -> None:
+    catalog.collection("roads")
+    root = catalog.write()
+    (root / "roads" / "seg 1.json").write_text("{", encoding="utf-8")
+    link = {"rel": "item", "href": f"{prefix}seg%201.json", "type": "application/geo+json"}
+    mutate_json(root / "roads" / "collection.json", lambda data: data["links"].append(link))
+    [finding] = findings_for(_check_url(root, live=False), "PTL-GEN-001")
+    assert finding.path == "roads/seg%201.json"
+
+
+@pytest.mark.parametrize("url", [True, False], ids=["crawl", "directory"])
+def test_an_item_link_to_a_directory_names_no_file(catalog: CatalogBuilder, url: bool) -> None:
+    roads = catalog.collection("roads")
+    roads.item("seg1")
+    root = catalog.write()
+    (root / "roads" / "other.json").write_text("[]", encoding="utf-8")
+    links = [
+        {"rel": "item", "href": "./other.json/", "type": "application/geo+json", "title": "A"},
+        {"rel": "alternate", "href": "./other.json", "type": "application/json"},
+    ]
+    mutate_json(root / "roads" / "collection.json", lambda data: data["links"].extend(links))
+    options = ValidationOptions(data=False)
+    report = _check_url(root, live=False) if url else validate(root, options=options)
+    assert findings_for(report, "PTL-GEN-001") == []
+
+
+def test_an_item_link_with_another_query_names_another_item(catalog: CatalogBuilder) -> None:
+    catalog.collection("roads")
+    root = catalog.write()
+    (root / "roads" / "x.json").write_text("[]", encoding="utf-8")
+    links = [
+        {"rel": "alternate", "href": "./x.json?v=1", "type": "application/json"},
+        {"rel": "item", "href": "./x.json?v=2", "type": "application/geo+json", "title": "A"},
+    ]
+    mutate_json(root / "roads" / "collection.json", lambda data: data["links"].extend(links))
+    report = _check_url(root, live=False)
+    assert findings_for(report, "PTL-GEN-001") == findings_for(report, "PTL-LNK-006") == []
+
+
+@pytest.mark.parametrize(("href", "count"), [("./x.json", 1), ("./x.json?v=1", 0)])
+def test_an_absent_item_is_reported_beside_a_link_with_another_query(
+    catalog: CatalogBuilder, href: str, count: int
+) -> None:
+    catalog.collection("roads")
+    root = catalog.write()
+    links = [
+        {"rel": "item", "href": href, "type": "application/geo+json", "title": "A"},
+        {"rel": "alternate", "href": "./x.json?v=2", "type": "application/json"},
+    ]
+    mutate_json(root / "roads" / "collection.json", lambda data: data["links"].extend(links))
+    assert len(findings_for(_check_url(root, live=False), "PTL-LNK-006")) == count
+
+
+@pytest.mark.parametrize("text", ["[]", "{}"])
+def test_a_failed_item_with_two_queries_leaves_its_collection_incomplete(
+    catalog: CatalogBuilder, text: str
+) -> None:
+    catalog.collection("roads", assets={}).item("seg")
+    root = catalog.write()
+    (root / "roads" / "x.json").write_text(text, encoding="utf-8")
+    assert len(findings_for(_check_url(root, live=False), "PTL-COL-001")) == 1
+    links = [
+        {"rel": "item", "href": "./x.json?v=1", "type": "application/geo+json", "title": "A"},
+        {"rel": "alternate", "href": "./x.json?v=2", "type": "application/json"},
+    ]
+    mutate_json(root / "roads" / "collection.json", lambda data: data["links"].extend(links))
+    assert findings_for(_check_url(root, live=False), "PTL-COL-001") == []
+
+
+@pytest.mark.parametrize("lost", [True, False])
+def test_an_item_link_with_another_query_makes_no_item_of_a_failed_collection(
+    catalog: CatalogBuilder, lost: bool
+) -> None:
+    catalog.collection("roads")
+    root = catalog.write()
+    (root / "roads" / "collection.json").write_text("{", encoding="utf-8")
+    if lost:
+        (root / "roads" / "collection.json").unlink()
+    links = [
+        {"rel": "child", "href": "./roads/collection.json?v=1"},
+        {"rel": "item", "href": "./roads/collection.json?v=2"},
+    ]
+    mutate_json(root / "catalog.json", lambda data: data.update(links=links))
+    graph = CatalogGraph.load(root)
+    graph.base_url = _BASE
+    graph.unread = frozenset({PurePosixPath("roads/collection.json")} if lost else ())
+    graph.keep_failed_items()
+    assert graph.root is not None
+    assert graph.is_incomplete(graph.root, containers=True)
+
+
+def test_an_encoded_percent_sign_names_another_item(catalog: CatalogBuilder) -> None:
+    catalog.collection("roads")
+    root = catalog.write()
+    item = {"type": "Feature", "stac_version": "1.1.0", "id": "seg", "links": []}
+    (root / "roads" / "a%20b.json").write_text(json.dumps(item), encoding="utf-8")
+    (root / "roads" / "a b.json").write_text("[]", encoding="utf-8")
+    links = [
+        {"rel": "item", "href": "./a%2520b.json", "type": "application/geo+json", "title": "A"},
+        {"rel": "alternate", "href": "./a%20b.json", "type": "application/json"},
+    ]
+    mutate_json(root / "roads" / "collection.json", lambda data: data["links"].extend(links))
+    assert findings_for(_check_url(root, live=False), "PTL-GEN-001") == []
+
+
+def test_an_encoded_item_link_makes_no_item_of_a_malformed_collection(
+    catalog: CatalogBuilder,
+) -> None:
+    catalog.collection("roads")
+    root = catalog.write()
+    (root / "roads" / "a b").mkdir()
+    (root / "roads" / "a b" / "collection.json").write_text("{", encoding="utf-8")
+    links = [
+        {"rel": "item", "href": "./a%2520b/collection.json", "type": "application/geo+json"},
+        {"rel": "child", "href": "./a%20b/collection.json", "type": "application/json"},
+    ]
+    mutate_json(root / "roads" / "collection.json", lambda data: data["links"].extend(links))
+    dest = root.parent / "mirror"
+    crawl(_BASE, dest, DirFetcher(root))
+    graph = CatalogGraph.load(dest)
+    graph.base_url = _BASE
+    graph.keep_failed_items()
+    roads = graph.nodes[PurePosixPath("roads/collection.json")]
+    assert graph.is_incomplete(roads, containers=True)
+
+
+def test_a_malformed_item_below_a_second_base_is_reported(catalog: CatalogBuilder) -> None:
+    """The catalog claims a base above the URL of the crawl, and the item link is absolute."""
+    catalog.collection("roads")
+    root = catalog.write()
+    (root / "roads" / "seg.json").write_text("{", encoding="utf-8")
+    claim = {"rel": "self", "href": "https://data.example.org/catalog.json"}
+    mutate_json(root / "catalog.json", lambda data: data["links"].append(claim))
+    link = {"rel": "item", "href": f"{_BASE}roads/seg.json", "type": "application/geo+json"}
+    mutate_json(root / "roads" / "collection.json", lambda data: data["links"].append(link))
+    [finding] = findings_for(_check_url(root, live=False), "PTL-GEN-001")
+    assert finding.path == "roads/seg.json"
+
+
+@pytest.mark.parametrize("url", [True, False], ids=["crawl", "directory"])
+def test_a_document_with_too_many_levels_is_not_valid_json(
+    catalog: CatalogBuilder, url: bool
+) -> None:
+    """Each Python version has its own limit, so the depth is past all of them."""
+    root = _nested(catalog)
+    depth = 5_000_000
+    deep = b'{"type": "Catalog", "x": ' + b"[" * depth + b"]" * depth + b"}"
+    (root / "sector-1" / "catalog.json").write_bytes(deep)
+    options = ValidationOptions(data=False)
+    report = _check_url(root, live=False) if url else validate(root, options=options)
+    [finding] = findings_for(report, "PTL-GEN-001")
+    assert finding.path == "sector-1/catalog.json"
+    assert "too many levels" in finding.message
+
+
 def test_a_lost_child_does_not_hide_a_missing_child_link(catalog: CatalogBuilder) -> None:
     """The lost path is known, so it cannot stand in for the object that has no link."""
     catalog.collection("found")

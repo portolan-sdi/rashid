@@ -16,6 +16,7 @@ from rashid_core._stac import (
     sidecar_link_gaps,
 )
 from rashid_core.catalog import (
+    UNREADABLE,
     CatalogGraph,
     Node,
     expected_links,
@@ -346,7 +347,7 @@ class LinkResolutionRule(Rule):
                     fix_hint=f"repoint the href to {container.path}",
                     actual=containment_href(href),
                 )
-            if not judgeable:
+            if not judgeable or (target is None and graph.names_other_request(node, href)):
                 # The spec permits absolute structural links; without a published base from
                 # the root self link (PORTO-CORE-081) this pass cannot judge one.
                 continue
@@ -356,11 +357,14 @@ class LinkResolutionRule(Rule):
                 yield self.finding(node, message, json_pointer=pointer, fix_hint=hint, actual=href)
                 continue
             if target.parse_error is not None:
+                unreadable = target.parse_error.startswith(UNREADABLE)
+                repair = f"repair the JSON in {target.path} so it parses"
                 yield self.finding(
                     node,
-                    f"link rel:'{rel}' href '{href}' resolves to an unparseable file",
+                    f"link rel:'{rel}' href '{href}' resolves to an"
+                    f" {'unreadable' if unreadable else 'unparseable'} file",
                     json_pointer=pointer,
-                    fix_hint=f"repair the JSON in {target.path} so it parses",
+                    fix_hint=f"let rashid read {target.path}" if unreadable else repair,
                     actual=href,
                 )
                 continue

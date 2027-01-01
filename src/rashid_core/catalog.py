@@ -46,6 +46,7 @@ def _keep_reserved(url: str) -> str:
     return _RESERVED.sub(lambda escape: _KEPT + escape[1].upper(), path) + mark + query
 
 
+UNREADABLE = "rashid cannot read the file"
 ROOT_CATALOG = PurePosixPath("catalog.json")
 _STRUCTURAL_NAMES = ("catalog.json", "collection.json")
 
@@ -232,9 +233,19 @@ class CatalogGraph:
         default=None, init=False, repr=False, compare=False
     )
     _lost: set[PurePosixPath] | None = field(default=None, init=False, repr=False, compare=False)
-    #: Items that hold NaN or Infinity, whose nodes do not say what they are.
+    _unclear: set[PurePosixPath] = field(  # Items that links name with two queries.
+        init=False, repr=False, compare=False, default_factory=set
+    )
+    _named_items: set[PurePosixPath] = field(  # Failed files that only a link calls an item.
+        default_factory=set, init=False, repr=False, compare=False
+    )
+    #: Items that failed to parse, whose nodes do not say what they are.
     _failed_items: set[PurePosixPath] = field(
         default_factory=set, init=False, repr=False, compare=False
+    )
+    #: The files that hold no JSON object and do not have the name of a catalog or a collection.
+    _ignored: dict[PurePosixPath, str | None] = field(
+        default_factory=dict, init=False, repr=False, compare=False
     )
     _linked_items: set[PurePosixPath] | None = field(
         default=None, init=False, repr=False, compare=False
@@ -322,11 +333,35 @@ class CatalogGraph:
                 try:
                     text = (Path(dirpath) / filename).read_text(encoding="utf-8")
                     data, error = _json.loads_document(text)
-                except (ValueError, UnicodeDecodeError) as exc:
-                    graph._add_document(rel, None, parse_error=str(exc))
-                    continue
+                except OSError as exc:
+                    data, error = None, f"{UNREADABLE}: {exc.strerror or exc}"
+                except ValueError as exc:
+                    data, error = None, str(exc)
                 graph._add_document(rel, data, parse_error=error)
+                if rel not in graph.nodes and (error is not None or not isinstance(data, dict)):
+                    graph._ignored[rel] = error
+        graph.keep_failed_items()
         return graph
+
+    def keep_failed_items(self) -> None:
+        """Keep the error of each file that an ``item`` link names; its name alone tells nothing."""
+        for path in self._ignored:  # Another base can name other files.
+            self.nodes.pop(path, None)
+            self._failed_items.discard(path)
+        self._failed_items -= self._named_items
+        self._linked_items = None
+        lost = [path for path, node in self.nodes.items() if node.parse_error is not None]
+        asked = self.base_url is not None or self._ignored or lost
+        linked = self._item_paths() if asked else set()
+        self._unclear = {path for path in linked if self.has_other_request(path)}
+        linked -= self._unclear
+        for path in sorted(self._ignored.keys() & linked):
+            self._add_document(path, None, parse_error=self._ignored[path], linked=True)
+        self._named_items = linked.intersection(lost) - self._failed_items
+        self._failed_items |= self._named_items
+        # These indexes were built before the graph was complete.
+        self._by_kinds.clear()
+        self._translation_roots = self._linked_items = None
 
     @classmethod
     def from_documents(
@@ -348,19 +383,28 @@ class CatalogGraph:
                 graph.dir_listing.setdefault(directory, set())
             graph.dir_listing[rel.parent].add(rel.name)
             if rel in docs and rel.name.endswith(".json"):
-                graph._add_document(rel, documents[docs[rel]])
+                data = documents[docs[rel]]
+                graph._add_document(rel, data)
+                if rel not in graph.nodes and not isinstance(data, dict):
+                    graph._ignored[rel] = None
+        graph.keep_failed_items()
         return graph
 
     def _add_document(
-        self, rel: PurePosixPath, data: object, parse_error: str | None = None
+        self,
+        rel: PurePosixPath,
+        data: object,
+        parse_error: str | None = None,
+        *,
+        linked: bool = False,
     ) -> None:
         """Keep one parsed JSON file if it is a STAC object, as :meth:`load` describes."""
         structural = rel.name in _STRUCTURAL_NAMES
         kind = _detect_kind(data) if isinstance(data, dict) else "unknown"
         if not isinstance(data, dict) or parse_error is not None:
-            if kind == "item":
+            if kind == "item" or linked:
                 self._failed_items.add(rel)
-            if structural or kind == "item":
+            if structural or kind == "item" or linked:
                 self.nodes[rel] = Node(
                     path=rel,
                     abs_path=self.root_path / rel,
@@ -561,6 +605,13 @@ class CatalogGraph:
                         self._queries.setdefault(named, set()).add(query)
         return len(self._queries.get(path, ())) > 1
 
+    def names_other_request(self, node: Node, href: str) -> bool:
+        """True when a crawl asked for another query than the one of a structural link."""
+        path = self._structural_path(node, href)[1]
+        if path is None or names_directory(href) or not self.has_other_request(path):
+            return False
+        return self.file_exists(path) or "?" in href
+
     def unread_target(self, node: Node, href: str) -> PurePosixPath | None:
         """The path of a structural link when the crawl did not read that document."""
         path = self._structural_path(node, href)[1]
@@ -588,7 +639,8 @@ class CatalogGraph:
 
     def _is_container(self, path: PurePosixPath) -> bool:
         """True for a file with the name of a catalog or a collection that no ``item`` link names."""
-        is_item = path in self._failed_items or path in self._item_paths()
+        named = path in self._item_paths() and not self.has_other_request(path)
+        is_item = path in self._failed_items or named
         return path.name in _STRUCTURAL_NAMES and not is_item
 
     def _item_paths(self) -> set[PurePosixPath]:
@@ -628,7 +680,7 @@ class CatalogGraph:
         if self._incomplete is None:
             below: dict[PurePosixPath, bool] = {}
             unparsed = {n.path for n in self.nodes.values() if n.parse_error is not None}
-            for path in self.unread | unparsed:
+            for path in self.unread | unparsed | (self._unclear - self.nodes.keys()):
                 if path.name.endswith(".json"):
                     structural = self._is_container(path)
                     for above in (a for a in path.parents if a in self.dir_listing):
@@ -698,7 +750,7 @@ class CatalogGraph:
             path
             for link in _links(node)
             if link.get("rel") in rels and isinstance(href := link.get("href"), str)
-            if (path := self.path_of(node, href))
+            if (path := self.path_of(node, href)) and not names_directory(href)
         }
 
     def crawled_path(self, href: str) -> PurePosixPath | None:
