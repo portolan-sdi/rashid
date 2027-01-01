@@ -16,7 +16,11 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from rashid_core import ValidationOptions, validate
-from tests.conftest import CatalogBuilder
+from tests.conftest import (
+    CatalogBuilder,
+    add_catalog_beside_collection,
+    nest_items_under_organizing_catalog,
+)
 from tests.property.permitted import (
     FORMS,
     GEOPARQUET_FORMS,
@@ -118,6 +122,25 @@ def test_permitted_changes_keep_it_clean(
             FORMS[requirement](root)
         _reformat(root, rng, style, rename_keys)
         assert _report(root, metadata_only=bool(METADATA_ONLY & set(forms))) == []
+
+
+@given(plan=catalogs(min_items=1), organized=st.booleans())
+def test_a_catalog_beside_each_collection_adds_no_finding(
+    plan: CatalogPlan, organized: bool
+) -> None:
+    """core.md, Nested Catalogs: no sentence forbids a catalog.json beside a collection.json."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = plan.write(Path(tmp) / "catalog")
+        directories = [path.parent for path in collection_files(root)]
+        if organized:
+            # A catalog that holds no item organizes nothing, so it can belong to either file.
+            for directory in directories:
+                if list(directory.glob("*/*.json")):
+                    nest_items_under_organizing_catalog(root, directory, "_all")
+        before = _report(root)
+        for directory in directories:
+            add_catalog_beside_collection(root, directory)
+        assert _report(root) == before
 
 
 def test_an_item_named_collection_is_not_treated_as_a_collection() -> None:

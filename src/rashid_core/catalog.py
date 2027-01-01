@@ -153,7 +153,7 @@ def _tree_paths(
 def _is_within(path: PurePosixPath, prefix: PurePosixPath) -> bool:
     """True when ``path`` sits at or below the directory ``prefix``.
 
-    ``prefix`` is always a translation root's real subdirectory, never the catalog root.
+    The catalog root, ``.``, has no parts, so each path is within it.
     """
     return path.parts[: len(prefix.parts)] == prefix.parts
 
@@ -180,6 +180,9 @@ class CatalogGraph:
         default=None, repr=False, compare=False
     )
     _items: dict[PurePosixPath, list[Node]] | None = field(default=None, repr=False, compare=False)
+    _organizing: set[PurePosixPath] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     @property
     def root(self) -> Node | None:
@@ -382,9 +385,9 @@ class CatalogGraph:
         return True, self.resolve_link(root, relative) if root is not None else None
 
     def parent_of(self, node: Node) -> Node | None:
-        """The container of ``node``: the nearest file above it that is not an item.
+        """The container of ``node``: in the nearest directory above it, or an item's own directory.
 
-        An item's search starts in its own directory, every other file's one directory up.
+        Never an item. A collection outranks a catalog beside it only for items and their organizers.
         """
         key = (node.path, node.kind)
         if key not in self._parents:
@@ -407,22 +410,54 @@ class CatalogGraph:
                 and candidate.kind != "item"
                 and candidate.path != node.path
             ]
-            if found:
+            if len(found) > 1:
                 # An unreadable file contains nothing while a readable one is beside it.
-                return min(found, key=lambda container: container.kind == "unknown")
+                wanted = (
+                    "collection"
+                    if node.kind == "item"
+                    or (node.kind == "catalog" and self._organizes_items(node))
+                    else "catalog"
+                )
+                found.sort(key=lambda n: (n.kind == "unknown", n.kind != wanted))
+            if found:
+                return found[0]
             if str(current) == ".":
                 return None
             current = current.parent
 
+    def _organizes_items(self, catalog: Node) -> bool:
+        """True when the catalog's directory holds items and no collection, at any depth.
+
+        A collection may contain such a catalog (core.md, Nested Catalogs). Translations do not count.
+        """
+        if self._organizing is None:
+            # Built aside and assigned whole, as in children_of.
+            self._organizing = self._directories_above("item") - self._directories_above(
+                "collection"
+            )
+        return catalog.path.parent in self._organizing
+
+    def _directories_above(self, kind: Kind) -> set[PurePosixPath]:
+        """Every directory that holds a node of ``kind`` from its own language tree, at any depth."""
+        found: set[PurePosixPath] = set()
+        for node in self.iter(kind):
+            root = self.language_root_of(node)
+            top = root.path.parent if root is not None else PurePosixPath(".")
+            found.update(above for above in node.path.parents if _is_within(above, top))
+        return found
+
     def enclosing_collection_of(self, node: Node) -> Node | None:
         """The nearest collection above ``node``, past any organizing catalogs, or None.
 
-        core.md, Core Structure permits a catalog below a collection to organize its items.
+        A collection beside a catalog on the way up counts. The walk stays in one language tree.
         """
+        home = self.language_root_of(node)
         current = self.parent_of(node)
-        while current is not None:
-            if current.kind == "collection":
-                return current
+        while current is not None and self.language_root_of(current) is home:
+            for name in _STRUCTURAL_NAMES:
+                found = self.nodes.get(current.path.with_name(name))
+                if found is not None and found.kind == "collection" and found is not node:
+                    return found
             current = self.parent_of(current)
         return None
 

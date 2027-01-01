@@ -183,6 +183,42 @@ def test_an_object_below_an_item_belongs_to_the_container_above_the_item(tmp_pat
     assert graph.parent_of(below) is graph.nodes[PurePosixPath("roads/collection.json")]
 
 
+def test_a_collection_beside_the_root_catalog_is_not_inside_itself(tmp_path: Path) -> None:
+    graph = CatalogGraph.from_documents(
+        tmp_path,
+        {
+            "catalog.json": {"type": "Catalog"},
+            "collection.json": {"type": "Collection"},
+            "roads/collection.json": {"type": "Collection"},
+        },
+    )
+    collection = graph.nodes[PurePosixPath("collection.json")]
+    assert graph.parent_of(collection) is graph.root
+    assert graph.enclosing_collection_of(collection) is None
+    nested = graph.nodes[PurePosixPath("roads/collection.json")]
+    assert graph.enclosing_collection_of(nested) is collection
+
+
+@pytest.mark.parametrize(
+    ("other", "stac_type"),
+    [("collection.json", "Collection"), ("years/collection.json", "Catalog")],
+    ids=["collection-above", "catalog-named-collection-json"],
+)
+def test_an_item_below_a_directory_without_a_collection_keeps_its_catalog(
+    tmp_path: Path, other: str, stac_type: str
+) -> None:
+    graph = CatalogGraph.from_documents(
+        tmp_path,
+        {
+            other: {"type": stac_type},
+            "years/catalog.json": {"type": "Catalog"},
+            "years/a/a.json": {"type": "Feature", "stac_version": "1.1.0"},
+        },
+    )
+    item = graph.nodes[PurePosixPath("years/a/a.json")]
+    assert graph.parent_of(item) is graph.nodes[PurePosixPath("years/catalog.json")]
+
+
 @pytest.mark.parametrize("unreadable", [{"foo": 1}, None], ids=["not-stac", "not-an-object"])
 @pytest.mark.parametrize("name", ["catalog.json", "collection.json"])
 def test_an_unreadable_file_beside_a_container_contains_nothing(
@@ -327,6 +363,42 @@ def test_language_root_of_places_every_node_in_a_tree(catalog: CatalogBuilder) -
         "roads/collection.json": "catalog.json",
         "ro/catalog.json": "ro/catalog.json",
         "ro/roads/collection.json": "ro/catalog.json",
+    }
+
+
+def test_a_translation_below_an_organizing_catalog_does_not_change_its_parent(
+    tmp_path: Path,
+) -> None:
+    alternate = {"rel": "alternate", "href": "c/y/ro/catalog.json", "type": "application/json"}
+    graph = CatalogGraph.from_documents(
+        tmp_path,
+        {
+            "catalog.json": {"type": "Catalog", "links": [alternate]},
+            "c/catalog.json": {"type": "Catalog"},
+            "c/collection.json": {"type": "Collection"},
+            "c/y/catalog.json": {"type": "Catalog"},
+            "c/y/a/a.json": {"type": "Feature", "stac_version": "1.1.0"},
+            "c/y/ro/catalog.json": {"type": "Catalog"},
+            "c/y/ro/b/collection.json": {"type": "Collection"},
+        },
+    )
+    organizing = graph.nodes[PurePosixPath("c/y/catalog.json")]
+    assert graph.parent_of(organizing) is graph.nodes[PurePosixPath("c/collection.json")]
+
+
+def test_a_collection_beside_the_root_does_not_enclose_a_translation(
+    catalog: CatalogBuilder,
+) -> None:
+    root = write_language_trees(catalog)
+    (root / "collection.json").write_text(json.dumps({"type": "Collection", "id": "all"}))
+    graph = CatalogGraph.load(root)
+    enclosing = {
+        str(node.path): graph.enclosing_collection_of(node) for node in graph.iter("collection")
+    }
+    assert enclosing == {
+        "collection.json": None,
+        "roads/collection.json": graph.nodes[PurePosixPath("collection.json")],
+        "ro/roads/collection.json": None,
     }
 
 

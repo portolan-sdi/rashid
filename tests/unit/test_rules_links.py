@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -8,8 +9,11 @@ from rashid_core import validate
 from rashid_core.model import Severity
 from tests.conftest import (
     CatalogBuilder,
+    CollectionBuilder,
+    add_catalog_beside_collection,
     findings_for,
     mutate_json,
+    nest_items_under_organizing_catalog,
     rule_ids,
     write_language_trees,
     write_organizing_catalog_layout,
@@ -563,3 +567,84 @@ def test_a_broken_child_link_is_left_to_the_rules_that_own_it(catalog: CatalogBu
     report = validate(root)
     assert findings_for(report, "PTL-LNK-010") == []
     assert "PTL-LNK-006" in rule_ids(report)
+
+
+# --- a directory with both catalog.json and collection.json ------------------
+
+
+def _shared_directory(catalog: CatalogBuilder) -> Path:
+    """A collection with one item, and a catalog.json beside its collection.json."""
+    catalog.collection("roads").item("roads-2024")
+    root = catalog.write()
+    add_catalog_beside_collection(root, root / "roads")
+    return root
+
+
+def _link_child(catalog_json: Path, href: str) -> None:
+    link = {"rel": "child", "href": href, "type": "application/json", "title": "Child"}
+    mutate_json(catalog_json, lambda data: data["links"].append(link))
+
+
+@pytest.mark.parametrize("organized", [False, True], ids=["items", "organizing-catalog"])
+def test_a_collection_beside_a_catalog_keeps_its_items(
+    catalog: CatalogBuilder, organized: bool
+) -> None:
+    """The items, and a catalog that organizes them, belong to the collection of the directory."""
+    root = _shared_directory(catalog)
+    if organized:
+        nest_items_under_organizing_catalog(root, root / "roads")
+    structural = ("PTL-LNK-", "PTL-COL-")
+    assert [f for f in validate(root).findings if f.rule_id.startswith(structural)] == []
+
+
+def test_a_file_that_is_not_stac_beside_a_catalog_takes_no_items(catalog: CatalogBuilder) -> None:
+    """The organizing catalog keeps its items, so a clean catalog stays clean."""
+    catalog.collection("roads").item("roads-2024")
+    root = catalog.write()
+    organizing = nest_items_under_organizing_catalog(root, root / "roads")
+    before = validate(root).findings
+    (organizing / "collection.json").write_text('{"foo": 1}', encoding="utf-8")
+    assert validate(root).findings == before
+    assert not [f for f in before if f.rule_id.startswith("PTL-LNK-")]
+
+
+@pytest.mark.parametrize("group", ["", "group/"], ids=["direct", "below-a-catalog"])
+def test_a_collection_beside_a_catalog_does_not_hide_a_nested_one(
+    catalog: CatalogBuilder, group: str
+) -> None:
+    """The catalog links the nested collection, so only the nesting itself is wrong."""
+    root = _shared_directory(catalog)
+    if group:
+        built = CatalogBuilder(root / "roads" / "group", "group", depth=2)
+        built.collection("nested").item("nested-2024")  # so that "group" holds an item too
+        built.write()
+        _link_child(root / "roads" / "catalog.json", "./group/catalog.json")
+    else:
+        CollectionBuilder("nested", 1, "Nested").write(root / "roads" / "nested")
+        _link_child(root / "roads" / "catalog.json", "./nested/collection.json")
+    findings = validate(root).findings
+    assert [(f.rule_id, f.path) for f in findings] == [
+        ("PTL-COL-002", f"roads/{group}nested/collection.json")
+    ]
+    assert "inside collection 'roads'" in findings[0].message
+
+
+def test_an_item_linked_from_the_catalog_beside_its_collection(catalog: CatalogBuilder) -> None:
+    """Links that give the item to the catalog are wrong at both ends, and the collection's is missing."""
+    root = _shared_directory(catalog)
+    moved: list[dict[str, Any]] = []
+
+    def drop_item(data: dict[str, Any]) -> None:
+        moved.append(data["links"].pop())
+
+    mutate_json(root / "roads" / "collection.json", drop_item)
+    mutate_json(root / "roads" / "catalog.json", lambda data: data["links"].append(moved[0]))
+    mutate_json(
+        root / "roads" / "roads-2024" / "roads-2024.json",
+        lambda data: data["links"][1].update(href="../catalog.json"),
+    )
+    assert {(f.rule_id, f.path) for f in validate(root).findings} == {
+        ("PTL-LNK-002", "roads/collection.json"),
+        ("PTL-LNK-006", "roads/catalog.json"),
+        ("PTL-LNK-006", "roads/roads-2024/roads-2024.json"),
+    }
