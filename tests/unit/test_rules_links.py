@@ -42,6 +42,21 @@ def test_root_catalog_needs_no_parent_link(catalog: CatalogBuilder) -> None:
     assert findings_for(report, "PTL-LNK-001") == []
 
 
+@pytest.mark.parametrize("rel", [{"a": 1}, ["parent"]], ids=["object", "array"])
+def test_a_rel_that_is_not_a_string_is_reported(catalog: CatalogBuilder, rel: object) -> None:
+    """The structural pass names the field, and PTL-LNK-001 does not count the link."""
+    catalog.collection("roads")
+    root = catalog.write()
+    mutate_json(
+        root / "roads" / "collection.json", lambda data: data["links"][1].__setitem__("rel", rel)
+    )
+    report = validate(root)
+    assert [(f.rule_id, f.json_pointer) for f in report.findings] == [
+        ("PTL-LNK-001", "/links"),
+        ("PTL-STR-001", "/links/1/rel"),
+    ]
+
+
 def test_item_missing_collection_link(catalog: CatalogBuilder) -> None:
     catalog.collection("roads").item("roads-2024")
     root = catalog.write()
@@ -388,6 +403,28 @@ def test_icon_link_with_undisplayable_type(catalog: CatalogBuilder) -> None:
     findings = findings_for(validate(root), "PTL-LNK-007")
     assert len(findings) == 1
     assert "no browser renders" in findings[0].message
+
+
+def test_an_href_with_a_lone_surrogate_hides_no_missing_child_link(catalog: CatalogBuilder) -> None:
+    catalog.collection("roads")
+    root = catalog.write()
+
+    def break_child(data: dict[str, Any]) -> None:
+        data["links"][-1]["href"] = "./\ud800.json"
+
+    mutate_json(root / "catalog.json", break_child)
+    assert {f.rule_id for f in validate(root).findings} == {"PTL-LNK-002", "PTL-LNK-006"}
+
+
+def test_icon_link_with_a_type_that_is_not_a_string(catalog: CatalogBuilder) -> None:
+    catalog.collection("roads")
+    root = catalog.write()
+    _add_icon(root, href="./_assets/logo.png", type={"a": 1}, title="Demo Org")
+    findings = validate(root).findings
+    assert {(f.rule_id, f.json_pointer) for f in findings} == {
+        ("PTL-LNK-007", "/links/4/type"),
+        ("PTL-STR-001", "/links/4/type"),
+    }
 
 
 def test_icon_link_accepts_svg(catalog: CatalogBuilder) -> None:

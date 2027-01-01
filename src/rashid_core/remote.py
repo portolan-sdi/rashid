@@ -33,7 +33,7 @@ _SIDECARS = ("AGENTS.md", "README.md")
 
 # Links the crawl descends. ``alternate`` only when it declares JSON: the same
 # rel also names HTML renderings of the object.
-_DESCEND_RELS = frozenset({"child", "item"})
+_DESCEND_RELS = ("child", "item")
 
 
 class FetchError(Exception):

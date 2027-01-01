@@ -316,17 +316,22 @@ def _print_human(report: Report, *, list_all: bool = False, force_summary: bool 
         _print_listing(report)
 
 
+def _echo_document_text(text: str) -> None:
+    """Print text that quotes a document, with each character UTF-8 cannot hold as an escape."""
+    click.echo(text.encode(errors="backslashreplace").decode())
+
+
 def _print_listing(report: Report) -> None:
     """Every finding, grouped under the file it was found in."""
     current_path: str | None = None
     for finding in report.findings:
         if finding.path != current_path:
             current_path = finding.path
-            click.echo(finding.path)
+            _echo_document_text(finding.path)
         tag = _SEVERITY_TAGS[finding.severity]
-        click.echo(f"  {tag:<7} {finding.rule_id}  {finding.message}")
+        _echo_document_text(f"  {tag:<7} {finding.rule_id}  {finding.message}")
         if finding.fix_hint:
-            click.echo(f"          hint: {finding.fix_hint}")
+            _echo_document_text(f"          hint: {finding.fix_hint}")
     _print_counts(report)
 
 
@@ -356,7 +361,7 @@ def _print_summary(report: Report, *, note: bool) -> None:
             if finding.rule_id == summary.rule_id and finding.severity == summary.severity
         ][:_EXAMPLES_PER_RULE]
         for finding in examples:
-            click.echo(f"    {finding.path}: {finding.message}")
+            _echo_document_text(f"    {finding.path}: {finding.message}")
         remaining = summary.count - len(examples)
         if remaining:
             click.echo(f"    ... {remaining} more in {summary.file_count} files")

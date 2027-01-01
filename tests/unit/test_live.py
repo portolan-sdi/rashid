@@ -1014,6 +1014,13 @@ def test_self_base_pointer_names_the_absolute_self_link(catalog: CatalogBuilder)
     assert finding.json_pointer == f"/links/{index}/href"
 
 
+def test_self_link_with_a_lone_surrogate_is_not_a_base(catalog: CatalogBuilder) -> None:
+    root = _self_linked_tree(catalog, "https://example.org/\ud800/catalog.json")
+    prober = FakeProber()
+    validate(root, options=ValidationOptions(live=True, live_prober=prober, data=False))
+    assert prober.head_calls == []
+
+
 def test_self_link_without_a_host_is_ignored_not_fatal(catalog: CatalogBuilder) -> None:
     graph = CatalogGraph.load(_self_linked_tree(catalog, self_href="https://catalog.json"))
     prober = FakeProber()

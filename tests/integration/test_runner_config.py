@@ -10,7 +10,7 @@ from click.testing import CliRunner
 
 from rashid_core import RulesConfig, Severity, ValidationOptions, validate
 from rashid_core.cli import main
-from tests.conftest import CatalogBuilder, findings_for, rule_ids
+from tests.conftest import CatalogBuilder, findings_for, mutate_json, rule_ids
 
 pytestmark = pytest.mark.integration
 
@@ -128,6 +128,19 @@ def test_cli_summarizes_above_the_threshold(catalog: CatalogBuilder) -> None:
     assert "60x" in result.output
     assert "... 57 more in 60 files" in result.output
     assert "titles must be human-readable" in result.output
+
+
+@pytest.mark.parametrize("mode", ["--all", "--summary"])
+def test_cli_prints_a_finding_about_a_lone_surrogate(catalog: CatalogBuilder, mode: str) -> None:
+    """JSON can escape a lone surrogate, but UTF-8 output cannot hold one."""
+    catalog.collection("roads")
+    root = catalog.write()
+    link = {"rel": "child", "href": "./\ud800.json", "type": "application/json"}
+    mutate_json(root / "catalog.json", lambda data: data["links"].append(link))
+    result = CliRunner().invoke(main, ["check", "--no-data", mode, str(root)])
+    assert result.exit_code == 1, result.exception
+    assert "./\\ud800.json" in result.output
+    assert isinstance(result.exception, SystemExit)
 
 
 def test_cli_summary_keeps_the_counts_line(catalog: CatalogBuilder) -> None:
