@@ -433,6 +433,5 @@ def test_an_iri_is_requested_as_its_utf8_uri(https_server: HttpsServer, query: s
 
     assert _store.get(url) == b"0123456789"
     assert _store.head_size(url) == 10
-    with _store.probe(url, "HEAD", {}) as response:
-        assert response.status == 200
+    assert [hop.status for hop in _store.probe(url, "HEAD", {})] == [200]
     assert [s.path for s in https_server.seen] == [wire] * 3

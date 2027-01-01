@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import posixpath
 import re
+import string
 from pathlib import PurePath, PurePosixPath
 from typing import TYPE_CHECKING
 from urllib.parse import SplitResult, quote, unquote, urljoin, urlsplit
@@ -50,9 +51,35 @@ def href_host(href: str) -> str:
 
 
 def off_https_reference(href: str) -> bool:
-    """Reject non-HTTPS redirects while allowing relative Location values."""
+    """Whether a Location names another scheme; a relative or unreadable one does not."""
     parsed = split_href(href)
-    return parsed is None or parsed.scheme.lower() not in ("", "https")
+    return parsed is not None and parsed.scheme.lower() not in ("", "https")
+
+
+def redirect_url(url: str, location: str) -> str | None:
+    """The https URL that ``location`` names in an answer from ``url``; None when it names none.
+
+    Spaces and raw bytes go out percent-encoded, and existing escapes stay as the server wrote them.
+    """
+    try:
+        target = urljoin(url, quote(location, safe=string.punctuation, encoding="iso-8859-1"))
+        parsed = urlsplit(target)
+        _ = parsed.port  # an invalid port raises
+    except ValueError:
+        return None
+    return target if is_https_href(target) and parsed.hostname else None
+
+
+def has_credentials(url: str) -> bool:
+    """Whether a URL names a user or a password."""
+    parsed = split_href(url)
+    return parsed is not None and bool(parsed.username or parsed.password)
+
+
+def same_origin(first: str, second: str) -> bool:
+    """Whether two https URLs have one origin: the same host and port."""
+    one, other = urlsplit(first), urlsplit(second)
+    return (one.hostname, one.port or 443) == (other.hostname, other.port or 443)
 
 
 def self_link_base(root: Node | None) -> str | None:

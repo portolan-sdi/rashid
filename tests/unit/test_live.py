@@ -9,6 +9,7 @@ import re
 import socket
 import threading
 from collections.abc import Iterator
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.metadata import version
 from pathlib import Path, PurePosixPath
@@ -1686,7 +1687,8 @@ def test_a_metadata_only_publish_host_without_cors_is_an_error(catalog: CatalogB
     index = _link_index(graph, "catalog.json", "agents", "./AGENTS.md")
     assert finding.json_pointer == f"/links/{index}/href"
     assert finding.message == (
-        "host 'data.example.org': no Access-Control-Allow-Origin on a GET carrying an Origin header"
+        "host 'data.example.org': no Access-Control-Allow-Origin in the answer to a request"
+        " with an Origin header"
     )
 
 
@@ -1766,7 +1768,7 @@ def test_a_whole_file_carries_cors_when_no_partial_read_asset_stays_on_https(
     assert findings[1].json_pointer == "/assets/thumbnail/href"
     assert findings[2].message == (
         "range probes against host 'data.example.com' did not run:"
-        " every partial-read asset on it redirects off https, is missing, or is unreachable"
+        " every partial-read asset on it redirects off https or to no readable URL, is missing, or is unreachable"
     )
 
 
@@ -2387,6 +2389,18 @@ def test_a_preflight_without_allow_origin_fails(catalog: CatalogBuilder) -> None
     findings = validate_live(graph, FakeProber(preflight_response=preflight))
     assert _ids(findings) == [LIV_CORS_PREFLIGHT]
     assert "no Access-Control-Allow-Origin" in findings[0].message
+
+
+def test_a_prober_that_cannot_preflight_a_hop_still_gets_the_cors_check(
+    catalog: CatalogBuilder,
+) -> None:
+    hop = ProbeResponse(302, {"location": "https://b.example.com/x"}, url=_URL)
+    ranged = replace(_good_range(), url="https://b.example.com/x", origin="null", redirects=(hop,))
+    prober = FakeProber(range_response=ranged)
+    findings = validate_live(_graph_with_remote(catalog), prober)
+    assert _ids(findings) == [LIV_CORS_ORIGIN]
+    assert _URL in findings[0].message
+    assert prober.preflight_calls == [_URL]
 
 
 # --- Publish base and severity (PORTO-CORE-073) ----------------------------

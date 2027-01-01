@@ -8,11 +8,10 @@ from __future__ import annotations
 import logging
 from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from http import HTTPStatus
 from itertools import chain, islice
 from typing import Any, NamedTuple, Protocol
-from urllib.error import HTTPError
 
 from rashid_core import _store, _trace
 from rashid_core._href import (
@@ -66,7 +65,7 @@ _WORKERS = 32
 # Assets of one kind tried in place of a first asset that did not answer for its host.
 _STAND_INS = 5
 # Why no asset answered for its host.
-_NO_ANSWER = "redirects off https, is missing, or is unreachable"
+_NO_ANSWER = "redirects off https or to no readable URL, is missing, or is unreachable"
 # Assets one finding names before it counts the rest.
 _SHOWN = 10
 
@@ -101,11 +100,15 @@ _REQUIRED_REQUEST = (
 class ProbeResponse:
     """One HTTP response, reduced to what the checks read.
 
-    ``headers`` maps lowercased header names to raw values.
+    ``headers`` maps lowercased names to raw values. The rest describes a redirect chain, if any.
     """
 
     status: int
     headers: dict[str, str]
+    url: str | None = None  # the URL that answered; None for the URL probed
+    origin: str = _PROBE_ORIGIN  # the Origin sent: "null" once a redirect changes origin
+    redirects: tuple[ProbeResponse, ...] = ()  # each redirect followed to get here, in order
+    stopped: str | None = None  # why a browser gives up at this redirect
 
     def header(self, name: str) -> str | None:
         return self.headers.get(name.lower())
@@ -130,9 +133,14 @@ class ProbeResponse:
             or self.status >= HTTPStatus.INTERNAL_SERVER_ERROR
         )
 
+    def chain(self) -> tuple[ProbeResponse, ...]:
+        """Every answer of the probe in order, this one last."""
+        return (*self.redirects, self)
+
     def no_answer(self) -> bool:
-        """Whether the file itself did not answer: it is missing, unreachable, or off https."""
-        return self.not_served() or self.unreachable() or self.off_https() is not None
+        """Whether the file did not answer: it is missing, unreachable, or behind a bad redirect."""
+        redirected = self.off_https() is not None or self.stopped is not None
+        return redirected or self.not_served() or self.unreachable()
 
     def off_https(self) -> str | None:
         """The non-https URL this response redirects to; None for any other answer.
@@ -216,11 +224,14 @@ class _Target:
 
 
 class _HostProbe(NamedTuple):
-    """One representative's ranged GET and preflight, and why the file did not answer, if so."""
+    """One representative's ranged GET and preflight, and why the file did not answer, if so.
+
+    ``unanswered`` also holds the redirect on the way that blocks a cross-origin read.
+    """
 
     ranged: ProbeResponse
     preflighted: ProbeResponse | None
-    unanswered: Finding | None
+    unanswered: list[Finding]
 
 
 class _HostDown(NamedTuple):
@@ -250,17 +261,21 @@ def _lower_headers(items: Any) -> dict[str, str]:
     return headers
 
 
-def _probe_response(url: str, method: str, headers: dict[str, str]) -> ProbeResponse:
-    try:
-        with _store.probe(url, method, headers) as response:
-            return ProbeResponse(
-                status=response.status, headers=_lower_headers(response.headers.items())
-            )
-    except HTTPError as exc:
-        # A 4xx/5xx or an off-https redirect still carries the verdict: report its status and
-        # headers rather than a transport failure. Only network-level errors propagate.
-        with exc:
-            return ProbeResponse(status=exc.code, headers=_lower_headers(exc.headers.items()))
+def _probe_response(
+    url: str, method: str, headers: dict[str, str], *, exact: bool = False
+) -> ProbeResponse:
+    """The last answer of a probe, holding the redirects before it. A 4xx or 5xx is an answer too."""
+    hops = [
+        ProbeResponse(
+            status=hop.status,
+            headers=_lower_headers(hop.headers),
+            url=hop.url,
+            origin=hop.origin or _PROBE_ORIGIN,
+            stopped=hop.stopped,
+        )
+        for hop in _store.probe(url, method, headers, exact=exact)
+    ]
+    return replace(hops[-1], redirects=tuple(hops[:-1]))
 
 
 class _DefaultProber:
@@ -282,15 +297,19 @@ class _DefaultProber:
         return ProbeResponse(status=200, headers={"content-length": str(size)})
 
     def preflight(self, url: str) -> ProbeResponse:
-        return _probe_response(
-            url,
-            "OPTIONS",
-            {
-                "Origin": _PROBE_ORIGIN,
-                "Access-Control-Request-Method": "GET",
-                "Access-Control-Request-Headers": ", ".join(_REQUIRED_REQUEST),
-            },
-        )
+        return self._options(url, _PROBE_ORIGIN, exact=False)
+
+    def preflight_hop(self, url: str, origin: str) -> ProbeResponse:
+        """The preflight a browser sends to a redirect's target, with the ``Origin`` it has there."""
+        return self._options(url, origin, exact=True)
+
+    def _options(self, url: str, origin: str, *, exact: bool) -> ProbeResponse:
+        headers = {
+            "Origin": origin,
+            "Access-Control-Request-Method": "GET",
+            "Access-Control-Request-Headers": ", ".join(_REQUIRED_REQUEST),
+        }
+        return _probe_response(url, "OPTIONS", headers, exact=exact)
 
 
 def _assets_with_hrefs(graph: CatalogGraph) -> Iterator[tuple[Node, str, dict[str, Any]]]:
@@ -471,7 +490,7 @@ def _off_https_finding(
 def _unanswered(target: _Target, response: ProbeResponse, probe: str) -> Finding | None:
     """The finding for a response that does not come from the file, or None when it does.
 
-    An off-https redirect, a missing file, and a failing server say nothing about hosting policy.
+    A redirect nobody follows, a missing file, and a failing server say nothing about range support.
     """
     location = response.off_https()
     if location is not None:
@@ -482,6 +501,8 @@ def _unanswered(target: _Target, response: ProbeResponse, probe: str) -> Finding
             result=_ProbeRedirect(probe, target.url, location),
             severity=target.severity,
         )
+    if response.stopped is not None:
+        return _check_reads(target, response.chain())[0]
     # A query can hold a signature, so the message leaves it out.
     url = containment_href(target.url)
     answered = f"{target.subject}: {probe} {url} returned {response.status}"
@@ -522,36 +543,64 @@ def _check_range(rep: _Target, response: ProbeResponse) -> list[Finding]:
 
 
 def _allows_origin(response: ProbeResponse) -> bool:
-    """Whether the response lets the probe's origin read it: ``*`` or that exact origin."""
+    """Whether the response lets the origin that asked read it: ``*`` or that exact origin."""
     allowed = (response.header("access-control-allow-origin") or "").strip()
-    return allowed in ("*", _PROBE_ORIGIN)
+    return allowed in ("*", response.origin)
+
+
+def _cors_block(hops: tuple[ProbeResponse, ...]) -> tuple[ProbeResponse, str] | None:
+    """The first answer of a chain at which a browser gives up, and why; None when it reads on.
+
+    Fetch runs the CORS check on every response, each redirect included, before it goes further.
+    """
+    for hop in hops:
+        # A redirect can carry a signature in its query, so only the path is named.
+        named = containment_href(hop.url or "")
+        at = f" from {named}" if named else ""
+        allowed = hop.header("access-control-allow-origin")
+        if allowed is None:
+            return (
+                hop,
+                f"no Access-Control-Allow-Origin in the answer to a request with an Origin header{at}",
+            )
+        if not _allows_origin(hop):
+            sent = " that a browser sends after a redirect" if hop.origin == "null" else ""
+            return hop, (
+                f"Access-Control-Allow-Origin '{allowed}'{at} does not permit the requesting"
+                f" origin {hop.origin}{sent}"
+            )
+        if hop.stopped is not None:
+            return hop, f"a browser stops at a redirect{at}: {hop.stopped}"
+    return None
+
+
+def _check_reads(rep: _Target, hops: tuple[ProbeResponse, ...]) -> list[Finding]:
+    """PTL-LIV-003 for the first of ``hops`` that stops a browser from another origin."""
+    block = _cors_block(hops)
+    if block is None:
+        return []
+    hop, reason = block
+    followed = hop.stopped is None or not _allows_origin(hop)
+    return [
+        rep.server_finding(
+            LIV_CORS_ORIGIN,
+            message=reason,
+            fix_hint=(
+                "allow every origin to read, e.g. Access-Control-Allow-Origin: *"
+                if followed
+                else "redirect once, to a plain https URL"
+            ),
+            expected="*" if followed else None,
+            actual=hop.header("access-control-allow-origin"),
+        )
+    ]
 
 
 def _check_cors(rep: _Target, response: ProbeResponse) -> list[Finding]:
-    allowed = response.header("access-control-allow-origin")
-    if allowed is not None and not _allows_origin(response):
-        return [
-            rep.server_finding(
-                LIV_CORS_ORIGIN,
-                message=(
-                    f"Access-Control-Allow-Origin '{allowed}' does not permit the requesting"
-                    f" origin {_PROBE_ORIGIN}"
-                ),
-                fix_hint="allow every origin to read, e.g. Access-Control-Allow-Origin: *",
-                expected="*",
-                actual=allowed,
-            )
-        ]
-    if allowed is None:
-        # CORS is off entirely; the exposed-headers MUST is subsumed — one
-        # finding for the root cause, not two for the same absent policy.
-        return [
-            rep.server_finding(
-                LIV_CORS_ORIGIN,
-                message="no Access-Control-Allow-Origin on a GET carrying an Origin header",
-                fix_hint="enable a read-permitting CORS policy, e.g. Access-Control-Allow-Origin: *",
-            )
-        ]
+    blocked = _check_reads(rep, response.chain())
+    if blocked:
+        # One finding for the root cause: without the read, the exposed headers do not matter.
+        return blocked
     exposed = _header_set(response.header("access-control-expose-headers"))
     if not rep.partial_read or "*" in exposed:
         return []
@@ -567,7 +616,32 @@ def _check_cors(rep: _Target, response: ProbeResponse) -> list[Finding]:
     ]
 
 
-def _check_preflight(rep: _Target, response: ProbeResponse) -> list[Finding]:
+def _check_hop_preflights(rep: _Target, ranged: ProbeResponse, prober: Prober) -> list[Finding]:
+    """The first redirect target whose preflight fails: a browser preflights each one again."""
+    # Optional, because a prober that a caller supplies may not know about redirects.
+    preflight_hop = getattr(prober, "preflight_hop", None)
+    if preflight_hop is None:
+        return []
+    for hop in ranged.chain()[1:]:
+        url = hop.url or rep.url
+        named = containment_href(url)
+        _trace.count("live.preflights")
+        try:
+            response = preflight_hop(url, hop.origin)
+        except Exception as exc:  # the redirect target is down, not the host that redirects
+            reason = str(exc).replace(url, named)
+            message = (
+                f"{containment_href(rep.url)}: CORS preflight of the redirect target {named}"
+                f" failed: {reason}"
+            )
+            return [_unavailable(message, str(rep.node.path))]
+        findings = _check_preflight(rep, response, f" of the redirect target {named}")
+        if findings:
+            return findings
+    return []
+
+
+def _check_preflight(rep: _Target, response: ProbeResponse, at: str = "") -> list[Finding]:
     problems: list[str] = []
     if not _store.is_success(response.status):
         problems.append(f"preflight returned {response.status}, expected 2xx")
@@ -577,6 +651,7 @@ def _check_preflight(rep: _Target, response: ProbeResponse) -> list[Finding]:
             "no Access-Control-Allow-Origin"
             if origin is None
             else f"Access-Control-Allow-Origin '{origin}' does not permit the requesting origin"
+            f" {response.origin}"
         )
     allowed = _header_set(response.header("access-control-allow-headers"))
     if "*" not in allowed:
@@ -588,7 +663,7 @@ def _check_preflight(rep: _Target, response: ProbeResponse) -> list[Finding]:
     return [
         rep.server_finding(
             LIV_CORS_PREFLIGHT,
-            message="CORS preflight failed: " + "; ".join(problems),
+            message=f"CORS preflight{at} failed: " + "; ".join(problems),
             fix_hint=(
                 "answer the preflight with 2xx, allow every origin, and allow the "
                 + ", ".join(_REQUIRED_REQUEST)
@@ -769,6 +844,15 @@ def _check_heads(
     return findings
 
 
+def _unranged(rep: _Target, ranged: ProbeResponse) -> list[Finding]:
+    """Why the file did not answer the ranged GET, and the redirect before it that blocks a read."""
+    unanswered = _unanswered(rep, ranged, "a ranged GET of")
+    if unanswered is None:
+        return []
+    blocked = [] if unanswered.rule_id == LIV_CORS_ORIGIN else _check_reads(rep, ranged.redirects)
+    return [unanswered, *blocked]
+
+
 def _probe_host(
     host: str, rep: _Target, prober: Prober, heads: _HeadCache
 ) -> _HostProbe | _HostDown:
@@ -781,8 +865,8 @@ def _probe_host(
     try:
         _trace.count("live.range_probes")
         ranged = prober.get_range(rep.url)
-        unanswered = _unanswered(rep, ranged, "a ranged GET of")
-        if rep.partial_read and unanswered is None:
+        unanswered = _unranged(rep, ranged)
+        if rep.partial_read and not unanswered:
             _trace.count("live.preflights")
             preflighted = prober.preflight(rep.url)
     except Exception as exc:  # an unreachable host is reported once
@@ -794,7 +878,7 @@ def _probe_host(
 
 
 def _check_server(
-    rep: _Target, ranged: ProbeResponse, preflighted: ProbeResponse | None
+    rep: _Target, ranged: ProbeResponse, preflighted: ProbeResponse | None, prober: Prober
 ) -> list[Finding]:
     """The host-level range and CORS checks, read off ``rep``'s probes."""
     if ranged.access_denied():
@@ -804,11 +888,14 @@ def _check_server(
                 str(rep.node.path),
             )
         ]
+        findings.extend(_check_reads(rep, ranged.redirects))
     else:
         findings = _check_range(rep, ranged) if rep.partial_read else []
         findings.extend(_check_cors(rep, ranged))
     if preflighted is not None:
-        findings.extend(_check_preflight(rep, preflighted))
+        findings.extend(
+            _check_preflight(rep, preflighted) or _check_hop_preflights(rep, ranged, prober)
+        )
     return findings
 
 
@@ -825,12 +912,12 @@ def _check_host(
     probed = _probe_host(host, first, prober, heads)
     if isinstance(probed, _HostDown):
         return [probed.warning]
-    if probed.unanswered is None:
-        findings = _check_server(first, probed.ranged, probed.preflighted)
+    if not probed.unanswered:
+        findings = _check_server(first, probed.ranged, probed.preflighted, prober)
         findings.extend(_check_heads(host, targets, heads))
         return findings
-    head_findings = _check_heads(host, targets, heads, reported=(first, probed.unanswered))
-    findings = [probed.unanswered]
+    head_findings = _check_heads(host, targets, heads, reported=(first, probed.unanswered[0]))
+    findings = list(probed.unanswered)
     if host in heads.failed:
         findings.extend(_range_refused(first, probed.ranged, heads))
     else:
@@ -866,11 +953,11 @@ def _check_stand_ins(
             )
             return [*findings, *([] if served else refused), probed.warning]
         refused = refused or _range_refused(rep, probed.ranged, heads)
-        if probed.unanswered is not None:
-            findings.append(probed.unanswered)
+        if probed.unanswered:
+            findings.extend(probed.unanswered)
             skipped = f"the ranged GET of every asset tried {_NO_ANSWER}"
             continue
-        findings.extend(_check_server(rep, probed.ranged, probed.preflighted))
+        findings.extend(_check_server(rep, probed.ranged, probed.preflighted, prober))
         if rep.partial_read == first.partial_read:
             return findings
         unchecked.remove("CORS")
@@ -990,9 +1077,9 @@ def _check_metadata_host(
         probed = _probe_host(host, rep, prober, heads)
         if isinstance(probed, _HostDown):
             return [*findings, probed.warning]
-        if probed.unanswered is None:
-            return findings + _check_server(rep, probed.ranged, None)
-        findings.append(probed.unanswered)
+        if not probed.unanswered:
+            return findings + _check_server(rep, probed.ranged, None, prober)
+        findings.extend(probed.unanswered)
     if findings:
         skipped = f"the GET of every document tried {_NO_ANSWER}"
         message = f"CORS probes against host '{host}' did not run: {skipped}"
@@ -1060,35 +1147,36 @@ def _check_zarr_cors(stores: list[tuple[Node, str, str]], prober: Prober) -> lis
         host = href_host(url)
         if host in failed:
             continue  # the host is dead; it was reported at its first store
+        named = containment_href(url)
         _trace.count("live.zarr_probes")
         try:
             response = prober.get_range(url)
         except Exception as exc:  # an unreachable host is reported once
             failed[host] = exc
             findings.append(
-                _zarr_unjudged(node, key, f"the Zarr CORS probe of {url} failed: {exc}")
+                _zarr_unjudged(node, key, f"the Zarr CORS probe of {named} failed: {exc}")
             )
             continue
-        if response.status >= HTTPStatus.BAD_REQUEST or response.off_https() is not None:
+        block = _cors_block(response.redirects)
+        unread = response.status >= HTTPStatus.BAD_REQUEST or response.off_https() is not None
+        if block is None and unread:
             findings.append(
                 _zarr_unjudged(
                     node,
                     key,
-                    f"the Zarr CORS probe of {url} returned {response.status},"
+                    f"the Zarr CORS probe of {named} returned {response.status},"
                     " so the store's cross-origin policy was not checked",
                 )
             )
             continue
-        if response.header("access-control-allow-origin") is not None:
+        block = block or _cors_block((response,))
+        if block is None:
             continue
         findings.append(
             Finding(
                 rule_id=ZAR_CORS,
                 severity=Severity.WARNING,
-                message=(
-                    f"asset '{key}': GET {url} carrying an Origin header returned no"
-                    " Access-Control-Allow-Origin, so a browser cannot read the store"
-                ),
+                message=(f"asset '{key}': a browser cannot read the store at {named}: {block[1]}"),
                 path=str(node.path),
                 object_id=node.id,
                 json_pointer=json_pointer("assets", key, "href"),
