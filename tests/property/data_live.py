@@ -70,6 +70,14 @@ def catalog_specs() -> st.SearchStrategy[list[Spec]]:
     return st.lists(_SPECS, min_size=1, max_size=3, unique_by=lambda spec: spec.name)
 
 
+def _write_members(store: Path) -> None:
+    """Give each node of a fixture store its own document, as a Zarr writer does."""
+    root = json.loads((store / "zarr.json").read_text(encoding="utf-8"))
+    for name, member in root.get("consolidated_metadata", {}).get("metadata", {}).items():
+        (store / name).mkdir(parents=True, exist_ok=True)
+        (store / name / "zarr.json").write_text(json.dumps(member), encoding="utf-8")
+
+
 def write_catalog(root: Path, specs: list[Spec]) -> Path:
     """Write a valid catalog holding ``specs`` at ``root`` and return it."""
     CatalogBuilder(root).write()
@@ -108,6 +116,7 @@ def add_collection(root: Path, spec: Spec) -> Path:
     if spec.kind == "zarr":
         CollectionBuilder(cid, 0, title, assets={"data": zarr_asset()}).write(directory)
         shutil.copytree(STORES / spec.store, directory / "data.zarr")
+        _write_members(directory / "data.zarr")
     else:
         vector = spec.kind == "vector"
         href, media_type = (
@@ -458,6 +467,7 @@ _ZARR_ASSET_EDITS: dict[str, dict[str, Any]] = {
     ids.ZAR_DISPLAY_RANGE: {"bands": [{"name": "temp", "nodata": -9999}]},
     ids.ZAR_NODATA: {"bands": [{"name": "temp", "statistics": {"minimum": 0, "maximum": 1}}]},
     ids.ZAR_VARIABLES: {"bands": [{"name": "temp"}, {"name": "prec"}]},
+    ids.ZAR_SHAPE: {"proj:shape": [300, 200]},
 }
 
 

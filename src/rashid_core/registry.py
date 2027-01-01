@@ -633,6 +633,15 @@ _PASS_CHECKS: tuple[CheckInfo, ...] = (
         stage="data",
     ),
     CheckInfo(
+        ids.ZAR_SHAPE,
+        "proj:shape is the spatial shape of a data array at some level of the store",
+        Severity.WARNING,
+        (),
+        stage="data",
+        spec_note="The projection extension defines proj:shape; the Zarr profile has no sentence"
+        " that compares it with the store.",
+    ),
+    CheckInfo(
         ids.LIV_UNAVAILABLE,
         "the live pass could reach a host to probe",
         Severity.WARNING,
