@@ -171,7 +171,8 @@ def _check_consistency(
         return [], None, expected == "parquet"
 
     defects: list[DataDefect] = []
-    epsg_claim = declared_epsg(node, asset)
+    # A PMTiles header gives its bounds in degrees, not the CRS of the tiles.
+    epsg_claim = declared_epsg(node, asset) if expected != "pmtiles" else None
     if epsg_claim is not None and geo.epsg is not None and epsg_claim.value != geo.epsg:
         defects.append(epsg_defect(node, key, epsg_claim, geo.epsg))
 
