@@ -429,6 +429,8 @@ class CollectionDataRule(Rule):
             return
         if any(_has_data_asset(item) for item in graph.items_of(node)):
             return
+        if graph.is_incomplete(node):
+            return  # An item that the crawl did not read may hold the data.
         yield self.finding(
             node,
             "collection refers to no primary data: no asset with the data role on the"
@@ -501,9 +503,9 @@ class PMTilesDataRule(Rule):
         if node.kind == "item":
             # Collection checks visit their own items; retain orphan diagnostics.
             if graph.enclosing_collection_of(node) is None:
-                yield from self._check_assets(node, False)
+                yield from self._check_assets(node, graph.is_below_lost(node.path))
             return
-        reference = _has_geoparquet_reference(node, graph)
+        reference = _has_geoparquet_reference(node, graph) or graph.is_incomplete(node)
         for owner in [node, *graph.items_of(node)]:
             yield from self._check_assets(owner, reference)
 

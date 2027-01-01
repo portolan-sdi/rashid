@@ -57,7 +57,7 @@ class RequiredFilesRule(Rule):
             )
             for required in _REQUIRED:
                 path = directory / required
-                if graph.file_exists(path):
+                if graph.file_exists(path) or path in graph.unread:
                     continue
                 message = (
                     f"rashid did not find {required} in the {where};"

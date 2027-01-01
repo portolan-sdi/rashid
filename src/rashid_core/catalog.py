@@ -14,6 +14,7 @@ from urllib.parse import quote
 
 from rashid_core import _json
 from rashid_core._href import (
+    crawl_mirror_path,
     has_host_drive,
     host_path,
     is_absolute_href,
@@ -158,6 +159,12 @@ def _is_within(path: PurePosixPath, prefix: PurePosixPath) -> bool:
     return path.parts[: len(prefix.parts)] == prefix.parts
 
 
+def _links(node: Node) -> list[dict[str, Any]]:
+    """The well-formed entries of the object's ``links``."""
+    links = node.data.get("links")
+    return [link for link in links if isinstance(link, dict)] if isinstance(links, list) else []
+
+
 @dataclass
 class CatalogGraph:
     """The catalog file tree in memory, which must not change after load: queries index it once.
@@ -170,6 +177,10 @@ class CatalogGraph:
     dir_listing: dict[PurePosixPath, set[str]] = field(default_factory=dict)
     base_url: str | None = None
     live_base_url: str | None = field(default=None, init=False)
+    #: Linked paths that a crawl did not read, so their absence from the tree says nothing.
+    unread: frozenset[PurePosixPath] = field(default=frozenset(), init=False)
+    #: Linked paths for which the host answered a crawl with no document, such as a 404.
+    absent: frozenset[PurePosixPath] = field(default=frozenset(), init=False)
     _translation_roots: list[Node] | None = field(default=None, repr=False, compare=False)
     _by_kinds: dict[frozenset[Kind], list[Node]] = field(
         default_factory=dict, repr=False, compare=False
@@ -182,6 +193,19 @@ class CatalogGraph:
     )
     _items: dict[PurePosixPath, list[Node]] | None = field(default=None, repr=False, compare=False)
     _organizing: set[PurePosixPath] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _queries: dict[PurePosixPath, set[str]] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _linked: dict[PurePosixPath, set[PurePosixPath]] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+    _incomplete: dict[PurePosixPath, bool] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _lost: set[PurePosixPath] | None = field(default=None, init=False, repr=False, compare=False)
+    _linked_items: set[PurePosixPath] | None = field(
         default=None, init=False, repr=False, compare=False
     )
 
@@ -381,14 +405,119 @@ class CatalogGraph:
         return resolve_local_href(from_node.path, href)
 
     def resolve_structural_link(self, node: Node, href: str) -> tuple[bool, Node | None]:
-        """Resolve structural links using the language tree's published prefix."""
+        """(whether the link can be judged, its target), using the language tree's published prefix.
+
+        A link cannot be judged when it leaves the published base or its target was not read.
+        """
+        placed, path = self._structural_path(node, href)
+        if path is None:
+            return placed, None
+        return not self._is_unread(path), self.nodes.get(path)
+
+    def _structural_path(self, node: Node, href: str) -> tuple[bool, PurePosixPath | None]:
+        """(whether the published prefix places the link, its path in the tree if it has one)."""
         if not is_absolute_href(href):
-            return True, self.resolve_link(node, href)
+            return True, self.local_path(node, href)
         root = self.language_root_of(node)
         relative = structural_prefix(href, self_link_base(root))
-        if relative is None:
+        if relative is None or root is None:
             return False, None
-        return True, self.resolve_link(root, relative) if root is not None else None
+        if relative.startswith("/"):
+            return True, None  # An empty segment names no file of the tree.
+        # The crawl wrote each document below its own URL, so that base comes first.
+        return True, self.crawled_path(href) or self.local_path(root, f"./{relative}")
+
+    def path_of(self, node: Node, href: str) -> PurePosixPath | None:
+        """The path in the tree for an href that is relative or under either published base.
+
+        The crawl wrote each document below its own URL, so that base comes first.
+        """
+        return self.crawled_path(href) or self._structural_path(node, href)[1]
+
+    def has_other_request(self, path: PurePosixPath) -> bool:
+        """True when links of a crawl name one path with two queries; the crawl asked for one."""
+        if self.base_url is None:
+            return False
+        if self._queries is None:
+            self._queries = {ROOT_CATALOG: {""}}  # The crawl asks for the root first.
+            for node in self.nodes.values():
+                for link in _links(node):
+                    href = link.get("href")
+                    named = self.path_of(node, href) if isinstance(href, str) else None
+                    if named is not None and isinstance(href, str):
+                        query = href.split("#")[0].partition("?")[2]
+                        self._queries.setdefault(named, set()).add(query)
+        return len(self._queries.get(path, ())) > 1
+
+    def unread_target(self, node: Node, href: str) -> PurePosixPath | None:
+        """The path of a structural link when the crawl did not read that document."""
+        path = self._structural_path(node, href)[1]
+        return path if path is not None and self._is_unread(path) else None
+
+    def _is_unread(self, path: PurePosixPath) -> bool:
+        """True for a lost document, and for one below a lost container, which no crawl can reach."""
+        if not self.unread or self.file_exists(path):
+            return False
+        if path in self.absent or crawl_mirror_path(path.as_posix()) is None:
+            return False  # The host answered, or the href names a path that no crawl reads.
+        return path.name.endswith(".json") and (path in self.unread or self.is_below_lost(path))
+
+    def is_below_lost(self, path: PurePosixPath) -> bool:
+        """True when a container at or above this path was not read, so the real parent is unknown."""
+        return bool(self.unread) and any(self._lost_containers(above) for above in path.parents)
+
+    def _lost_containers(self, directory: PurePosixPath) -> bool:
+        """True for the directory of a lost catalog or collection, and not of an item with its name."""
+        if not self.unread:
+            return False
+        if self._lost is None:
+            self._lost = {path.parent for path in self.unread if self._is_container(path)}
+        return directory in self._lost
+
+    def _is_container(self, path: PurePosixPath) -> bool:
+        """True for a file with the name of a catalog or a collection that no ``item`` link names."""
+        if self._linked_items is None:
+            self._linked_items = {
+                target
+                for node in self.iter("catalog", "collection")
+                for target in self._linked_paths(node, "item")
+            }
+        return path.name in _STRUCTURAL_NAMES and path not in self._linked_items
+
+    def lost_translations(self, path: PurePosixPath) -> set[PurePosixPath]:
+        """The directories above ``path`` of translation roots that were not read or parsed."""
+        root = self.root
+        found: set[PurePosixPath] = set()
+        for link in _links(root) if root is not None else ():
+            href = link.get("href")
+            if link.get("rel") != "alternate" or link.get("type") != "application/json":
+                continue
+            target = (
+                self.path_of(root, href) if root is not None and isinstance(href, str) else None
+            )
+            if target is None or target.name != ROOT_CATALOG.name:
+                continue
+            node = self.nodes.get(target)
+            lost = target in self.unread or (node is not None and node.parse_error is not None)
+            if lost and _is_within(path, target.parent):
+                found.add(target.parent)
+        return found
+
+    def is_incomplete(self, node: Node, *, containers: bool = False) -> bool:
+        """True when a STAC document below ``node`` was not read, so what it contains is unknown.
+
+        ``containers`` asks about catalogs and collections only.
+        """
+        if self._incomplete is None:
+            below: dict[PurePosixPath, bool] = {}
+            for path in self.unread:
+                if path.name.endswith(".json"):
+                    structural = self._is_container(path)
+                    for above in (a for a in path.parents if a in self.dir_listing):
+                        below[above] = below.get(above, False) or structural
+            self._incomplete = below
+        found = self._incomplete.get(node.path.parent)
+        return found is True if containers else found is not None
 
     def parent_of(self, node: Node) -> Node | None:
         """The container of ``node``: in the nearest directory above it, or an item's own directory.
@@ -416,6 +545,10 @@ class CatalogGraph:
                 and candidate.kind != "item"
                 and candidate.path != node.path
             ]
+            if self._lost_containers(current):
+                if node.kind == "item" and found and found[-1].kind == "collection":
+                    return found[-1]  # It outranks a lost catalog beside it.
+                return next((n for n in found if self._links_to(n, node)), None)
             if len(found) > 1:
                 # An unreadable file contains nothing while a readable one is beside it.
                 wanted = (
@@ -424,12 +557,38 @@ class CatalogGraph:
                     or (node.kind == "catalog" and self._organizes_items(node))
                     else "catalog"
                 )
+                if node.kind == "catalog" and self.is_incomplete(node):
+                    # What it organizes is unknown, so the object that links it decides.
+                    linking = [n.kind for n in found if self._links_to(n, node)]
+                    wanted = linking[0] if len(linking) == 1 else wanted
                 found.sort(key=lambda n: (n.kind == "unknown", n.kind != wanted))
             if found:
                 return found[0]
             if str(current) == ".":
                 return None
             current = current.parent
+
+    def _links_to(self, node: Node, child: Node) -> bool:
+        """True when ``node`` has a child or item link to ``child``, relative or under either base."""
+        if node.path not in self._linked:
+            self._linked[node.path] = self._linked_paths(node, "child", "item")
+        return child.path in self._linked[node.path]
+
+    def _linked_paths(self, node: Node, *rels: str) -> set[PurePosixPath]:
+        return {
+            path
+            for link in _links(node)
+            if link.get("rel") in rels and isinstance(href := link.get("href"), str)
+            if (path := self.path_of(node, href))
+        }
+
+    def crawled_path(self, href: str) -> PurePosixPath | None:
+        """The path of an absolute href under the URL that the tree was read from."""
+        relative = structural_prefix(href, self.base_url) if is_absolute_href(href) else None
+        root = self.root
+        if not relative or relative.startswith("/") or root is None:
+            return None
+        return self.local_path(root, f"./{relative}")
 
     def _organizes_items(self, catalog: Node) -> bool:
         """True when the catalog's directory holds items and no collection, at any depth.

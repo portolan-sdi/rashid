@@ -220,6 +220,12 @@ def _bucket_access(
     if reader.locate(node, BUCKET_PROBE) is None:
         return None
     entry = _storage_scheme(node, graph, scheme, bucket)
+    named = entry is not None and bucket in (entry.get("bucket"), entry.get("container"))
+    if not named and graph is not None and _is_cut_off(node, graph):
+        return _glob_note(
+            Severity.INFO,
+            "not listed: a catalog above, which can describe the bucket, was not read",
+        )
     kind = entry.get("type") if entry else _DEFAULT_TYPES.get(scheme)
     if entry and entry.get("requester_pays") is True:
         return _glob_note(Severity.INFO, "not listed: the bucket is requester pays")
@@ -333,6 +339,16 @@ def _storage_scheme(
                 fallback = entry
         current = graph.parent_of(current) if graph is not None else None
     return fallback
+
+
+def _is_cut_off(node: Node, graph: CatalogGraph) -> bool:
+    """True when a container above ``node`` was not read or parsed, so its fields are unknown."""
+    top, parent = node, graph.parent_of(node)
+    while parent is not None:
+        if parent.parse_error is not None:
+            return True
+        top, parent = parent, graph.parent_of(parent)
+    return graph.is_below_lost(top.path)
 
 
 def _evenly_spaced(items: list[_T], count: int) -> list[_T]:

@@ -9,7 +9,7 @@ import os
 import shutil
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import pytest
@@ -216,6 +216,35 @@ def test_mirror_row_without_an_item_is_flagged(catalog_root: Path) -> None:
     _rewrite_mirror(catalog_root, [*_ITEM_IDS, "scene-c"])
     messages = [f.message for f in _mirror_findings(catalog_root)]
     assert any("1 mirror row(s) with no item" in m and "scene-c" in m for m in messages)
+
+
+@pytest.mark.parametrize("lost", [False, True])
+def test_rows_are_not_counted_against_a_partial_crawl(catalog_root: Path, lost: bool) -> None:
+    graph = CatalogGraph.load(catalog_root)
+    item = PurePosixPath("scenes/scene-b/scene-b.json")
+    del graph.nodes[item]
+    graph.unread = frozenset({item} if lost else ())
+    assert (DAT_MIRROR in {f.rule_id for f in validate_data(graph)}) is not lost
+
+
+@pytest.mark.parametrize(
+    ("rows", "message"),
+    [
+        (["scene-b"], "1 item(s) absent from the mirror"),
+        (["scene-a", "scene-a", "scene-b"], "holds 2 row(s) for 1 item(s)"),
+        (["scene-a", "", "scene-b"], "holds 2 row(s) for 1 item(s)"),
+        (["scene-a", "scene-b", "scene-b"], "holds 2 row(s) for 1 item(s)"),
+    ],
+)
+def test_a_known_item_is_compared_in_a_partial_crawl(
+    catalog_root: Path, rows: list[str], message: str
+) -> None:
+    _rewrite_mirror(catalog_root, rows)
+    graph = CatalogGraph.load(catalog_root)
+    item = PurePosixPath("scenes/scene-b/scene-b.json")
+    del graph.nodes[item]
+    graph.unread = frozenset({item})
+    assert any(message in f.message for f in validate_data(graph) if f.rule_id == DAT_MIRROR)
 
 
 def test_duplicate_rows_for_one_item_are_flagged(catalog_root: Path) -> None:

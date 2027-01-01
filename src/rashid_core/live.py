@@ -163,18 +163,8 @@ class ProbeResponse:
         return self.status in (HTTPStatus.NOT_FOUND, HTTPStatus.GONE)
 
     def unreachable(self) -> bool:
-        """The host, or the target of its redirect, did not answer the request, which settles nothing.
-
-        A 501 settles it: the host does not support the request.
-        """
-        if self.failed is not None:
-            return True
-        if self.status == HTTPStatus.NOT_IMPLEMENTED:
-            return False
-        return (
-            self.status == HTTPStatus.TOO_MANY_REQUESTS
-            or self.status >= HTTPStatus.INTERNAL_SERVER_ERROR
-        )
+        """The host, or the target of its redirect, did not answer the request, which settles nothing."""
+        return self.failed is not None or _store.is_unreachable(self.status)
 
     def chain(self) -> tuple[ProbeResponse, ...]:
         """Every answer of the probe in order, this one last."""

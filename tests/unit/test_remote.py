@@ -6,6 +6,7 @@ A test can drop a document from the host but not the tree, the fault URL mode ex
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import unquote, urlsplit
@@ -36,8 +37,18 @@ from rashid_core.remote import (
     crawl,
 )
 from rashid_core.report import Report
+from rashid_core.rules.collections import CollectionIdRule
 from tests._https import HttpsServer, Route
-from tests.conftest import CatalogBuilder, mutate_json
+from tests.conftest import (
+    CatalogBuilder,
+    add_catalog_beside_collection,
+    default_asset,
+    findings_for,
+    mirror_providers,
+    mutate_json,
+    write_language_trees,
+    write_organizing_catalog_layout,
+)
 from tests.unit.test_live import FakeProber, StatusProber
 
 pytestmark = pytest.mark.unit
@@ -68,7 +79,7 @@ class DirFetcher:
     def get(self, url: str) -> Fetched:
         self.calls.append(url)
         assert url.startswith(self.base), url
-        rel = unquote(urlsplit(url[len(self.base) :]).path)
+        rel = unquote(urlsplit(url).path.removeprefix(urlsplit(self.base).path))
         if rel in self.broken:
             raise FetchError(f"GET {url}: connection refused")
         if rel in self.missing:
@@ -325,8 +336,6 @@ def test_crawl_normalizes_absolute_hrefs_like_relative_ones(
 def test_crawl_follows_json_alternates_for_language_trees(
     catalog: CatalogBuilder, tmp_path: Path
 ) -> None:
-    from tests.conftest import write_language_trees
-
     root = write_language_trees(catalog)
     dest = tmp_path / "dest"
     result = crawl(_BASE, dest, DirFetcher(root))
@@ -677,10 +686,520 @@ def test_url_mode_child_transport_failure_is_a_warning(catalog: CatalogBuilder) 
     assert [f.severity for f in notes if "connection refused" in f.message] == [Severity.WARNING]
 
 
+class _Answers(DirFetcher):
+    """Serve a tree, and answer some paths with a fixed status."""
+
+    def __init__(self, root: Path, statuses: dict[str, int]) -> None:
+        super().__init__(root)
+        self.fixed = statuses
+
+    def get(self, url: str) -> Fetched:
+        answer = super().get(url)
+        status = self.fixed.get(url.removeprefix(self.base))
+        return answer if status is None else Fetched(status=status)
+
+
+@pytest.mark.parametrize(
+    ("status", "rules"),
+    [
+        (404, {"PTL-LNK-006"}),
+        (403, {"PTL-LNK-006"}),
+        (501, {"PTL-LNK-006"}),
+        (429, set()),
+        (503, set()),
+    ],
+)
+def test_only_an_answer_shows_that_a_linked_document_is_missing(
+    catalog: CatalogBuilder, status: int, rules: set[str]
+) -> None:
+    """A throttled or failed request warns that the document was not read."""
+    root = _nested(catalog)
+    lost = "sector-1/roads/collection.json"
+    report = _check_url(root, _Answers(root, {lost: status}), live=False)
+    assert {f.rule_id for f in report.findings if f.severity is Severity.ERROR} == rules
+    warned = [f.message for f in report.findings if f.severity is Severity.WARNING]
+    expected = f"document could not be read: {_BASE}{lost}: GET {_BASE}{lost} returned {status}"
+    assert warned == ([] if rules else [expected])
+
+
+def test_the_live_pass_asks_again_for_a_document_that_the_crawl_lost(
+    catalog: CatalogBuilder,
+) -> None:
+    root = _nested(catalog)
+    prober = StatusProber()
+    report = _check_url(root, _Answers(root, {"sector-1/catalog.json": 503}), live_prober=prober)
+    assert f"{_BASE}sector-1/catalog.json" in prober.head_calls
+    assert report.passed
+
+
+@pytest.mark.parametrize("nested", [True, False])
+def test_an_object_below_a_lost_container_has_no_known_parent(
+    catalog: CatalogBuilder, nested: bool
+) -> None:
+    """An alternate link leads past the lost catalog, and the crawl reads what is below it."""
+    outer = catalog.subcatalog("outer")
+    (outer.subcatalog("inner") if nested else outer).collection("roads").item("seg1")
+    root = catalog.write()
+    href = f"./outer/{'inner/' if nested else ''}roads/collection.json"
+    link = {"rel": "alternate", "href": href, "type": "application/json"}
+    mutate_json(root / "catalog.json", lambda data: data["links"].append(link))
+    report = _check_url(root, DirFetcher(root, broken={"outer/catalog.json"}), live=False)
+    assert report.files_checked == 3
+    assert {f.rule_id for f in report.findings} == {GEN_PARTIAL_TREE}
+
+
+@pytest.mark.parametrize("absolute", [False, True])
+def test_a_lost_catalog_beside_a_collection_hides_no_missing_item(
+    catalog: CatalogBuilder, absolute: bool
+) -> None:
+    """The collection links its items, and a 404 is an answer wherever the item is."""
+    roads = catalog.collection("roads")
+    for item in ("seg1", "seg2"):
+        roads.item(item)
+    root = catalog.write()
+    add_catalog_beside_collection(root, root / "roads")
+    if absolute:
+        mutate_json(
+            root / "roads" / "collection.json",
+            lambda data: data["links"][-2].update(href=f"{_BASE}roads/seg1/seg1.json"),
+        )
+    fetcher = DirFetcher(root, broken={"roads/catalog.json"}, missing={"roads/seg2/seg2.json"})
+    report = _check_url(root, fetcher, live=False)
+    errors = [(f.rule_id, f.actual) for f in report.findings if f.severity is Severity.ERROR]
+    assert errors == [("PTL-LNK-006", "./seg2/seg2.json")]
+
+
+def test_an_unlinked_item_keeps_its_collection_beside_a_lost_catalog(
+    catalog: CatalogBuilder,
+) -> None:
+    catalog.collection("roads").item("seg1")
+    root = catalog.write()
+    add_catalog_beside_collection(root, root / "roads")
+    mutate_json(
+        root / "roads" / "collection.json",
+        lambda data: data.update(links=[k for k in data["links"] if k["rel"] != "item"]),
+    )
+    link = {"rel": "alternate", "href": "./roads/seg1/seg1.json", "type": "application/json"}
+    mutate_json(root / "catalog.json", lambda data: data["links"].append(link))
+    report = _check_url(root, DirFetcher(root, broken={"roads/catalog.json"}), live=False)
+    errors = [(f.rule_id, f.path) for f in report.findings if f.severity is Severity.ERROR]
+    assert errors == [("PTL-LNK-002", "roads/collection.json")]
+
+
+@pytest.mark.parametrize("base", [None, _BASE], ids=["self-link", "crawl"])
+def test_a_url_with_an_empty_segment_names_no_path(tmp_path: Path, base: str | None) -> None:
+    links = [] if base else [{"rel": "self", "href": f"{_BASE}catalog.json"}]
+    graph = CatalogGraph.from_documents(
+        tmp_path, {"catalog.json": {"type": "Catalog", "links": links}}
+    )
+    graph.base_url = base
+    root = graph.nodes[PurePosixPath("catalog.json")]
+    assert graph.path_of(root, f"{_BASE}/roads/collection.json") is None
+    assert graph.path_of(root, f"{_BASE}roads/collection.json") is not None
+
+
+def test_a_child_link_with_an_empty_segment_hides_no_missing_child(
+    catalog: CatalogBuilder,
+) -> None:
+    catalog.collection("found")
+    catalog.collection("roads")
+    root = catalog.write()
+    bad = f"{_BASE}/roads/collection.json"
+
+    def edit(data: dict[str, Any]) -> None:
+        kept = [k for k in data["links"] if k["rel"] != "child"]
+        child = {"rel": "child", "href": bad, "type": "application/json", "title": "Roads"}
+        data["links"] = [*kept, child, {"rel": "self", "href": f"{_BASE}catalog.json"}]
+
+    mutate_json(root / "catalog.json", edit)
+    report = validate(root, options=ValidationOptions(data=False))
+    assert [f.actual for f in findings_for(report, "PTL-LNK-006")] == [bad]
+    assert len(findings_for(report, "PTL-LNK-002")) == 2
+
+
+@pytest.mark.parametrize("claimed", ["https://data.example.org/", f"{_BASE}old/"])
+def test_an_absolute_link_names_the_document_that_the_crawl_wrote(
+    tmp_path: Path, claimed: str
+) -> None:
+    links = [{"rel": "self", "href": f"{claimed}catalog.json"}]
+    graph = CatalogGraph.from_documents(
+        tmp_path, {"catalog.json": {"type": "Catalog", "links": links}}
+    )
+    graph.base_url = _BASE
+    root = graph.nodes[PurePosixPath("catalog.json")]
+    path = graph.path_of(root, f"{_BASE}old/collection.json")
+    assert path == PurePosixPath("old/collection.json")
+
+
+def test_a_child_below_both_bases_is_found_where_the_crawl_wrote_it(
+    catalog: CatalogBuilder,
+) -> None:
+    catalog.collection("old")
+    root = catalog.write()
+
+    def claim(data: dict[str, Any]) -> None:
+        data["links"].append({"rel": "self", "href": f"{_BASE}old/catalog.json"})
+        child = next(link for link in data["links"] if link["rel"] == "child")
+        child["href"] = f"{_BASE}old/collection.json"
+
+    mutate_json(root / "catalog.json", claim)
+    assert findings_for(_check_url(root, live=False), "PTL-LNK-006") == []
+
+
+def test_an_organizer_that_two_containers_link_stays_in_the_collection(
+    catalog: CatalogBuilder,
+) -> None:
+    """A lost item does not change what the known items say about the organizing catalog."""
+    root = write_organizing_catalog_layout(catalog)
+    add_catalog_beside_collection(root, root / "roads")
+    link = {"rel": "child", "href": "./2024/catalog.json", "type": "application/json"}
+    mutate_json(root / "roads" / "catalog.json", lambda data: data["links"].append(link))
+    lost = {"rel": "item", "href": "./lost.json", "type": "application/geo+json"}
+    mutate_json(root / "roads" / "2024" / "catalog.json", lambda d: d["links"].append(lost))
+    fetcher = DirFetcher(root, broken={"roads/2024/lost.json"})
+    found = findings_for(_check_url(root, fetcher, live=False), "PTL-LNK-006")
+    assert [f.path for f in found] == ["roads/catalog.json"]
+
+
+def test_the_answer_for_one_query_hides_no_other(catalog: CatalogBuilder) -> None:
+    root = catalog.write()
+    signed = {"rel": "alternate", "href": "./x.json?sig=old", "type": "application/json"}
+    plain = {"rel": "about", "href": "./x.json", "type": "application/json"}
+    mutate_json(root / "catalog.json", lambda data: data["links"].extend([signed, plain]))
+    fetcher = DirFetcher(root, missing={"x.json"})
+    assert findings_for(_check_url(root, fetcher, live=False), "PTL-LNK-006") == []
+
+
+def test_a_collection_link_to_a_lost_item_beside_the_collection_is_wrong(
+    catalog: CatalogBuilder,
+) -> None:
+    catalog.collection("roads").item("seg1")
+    root = catalog.write()
+    lost = {"rel": "item", "href": "./b.json", "type": "application/geo+json", "title": "B"}
+    mutate_json(root / "roads" / "collection.json", lambda data: data["links"].append(lost))
+    mutate_json(
+        root / "roads" / "seg1" / "seg1.json",
+        lambda data: next(k for k in data["links"] if k["rel"] == "collection").update(
+            href="../b.json"
+        ),
+    )
+    report = _check_url(root, _Answers(root, {"roads/b.json": 503}), live=False)
+    [finding] = findings_for(report, "PTL-LNK-006")
+    assert finding.message.endswith("the container of this object is roads/collection.json")
+
+
+def test_a_document_that_is_not_stac_is_reported_beside_a_lost_catalog(
+    catalog: CatalogBuilder,
+) -> None:
+    catalog.collection("roads").item("seg1")
+    root = catalog.write()
+    add_catalog_beside_collection(root, root / "roads")
+    (root / "roads" / "seg1" / "seg1.json").write_text("{}", encoding="utf-8")
+    report = _check_url(root, DirFetcher(root, broken={"roads/catalog.json"}), live=False)
+    [finding] = [f for f in report.findings if f.severity is Severity.ERROR]
+    assert (finding.rule_id, finding.actual) == ("PTL-LNK-006", "./seg1/seg1.json")
+
+
+def test_a_lost_catalog_excuses_no_collection_link_and_no_image(catalog: CatalogBuilder) -> None:
+    """Neither link can be right, whatever the lost catalog holds."""
+    catalog.collection("roads")
+    root = catalog.write()
+    add_catalog_beside_collection(root, root / "roads")
+    links = [
+        {"rel": "collection", "href": "./collection.json", "type": "application/json"},
+        {"rel": "child", "href": "./map.tif", "type": "application/json", "title": "Map"},
+    ]
+    mutate_json(root / "roads" / "collection.json", lambda data: data["links"].extend(links))
+    report = _check_url(root, DirFetcher(root, broken={"roads/catalog.json"}), live=False)
+    found = [f.actual for f in findings_for(report, "PTL-LNK-006")]
+    assert sorted(found) == ["./collection.json", "./map.tif"]
+
+
+@pytest.mark.parametrize("broken", [True, False], ids=["transport", "status"])
+def test_a_partial_tree_warning_hides_a_signature(catalog: CatalogBuilder, broken: bool) -> None:
+    root = catalog.write()
+    link = {"rel": "alternate", "href": "./x.json?token=secret", "type": "application/json"}
+    mutate_json(root / "catalog.json", lambda data: data["links"].append(link))
+
+    class Fetcher(DirFetcher):
+        def get(self, url: str) -> Fetched:
+            if "x.json" not in url:
+                return super().get(url)
+            assert url.endswith("?token=secret")
+            if broken:
+                raise FetchError(f"GET {url}: connection refused")
+            return Fetched(status=503)
+
+    report = _check_url(root, Fetcher(root), live=False)
+    [finding] = [f for f in report.findings if "could not be read" in f.message]
+    assert f"{_BASE}x.json" in finding.message
+    assert "secret" not in json.dumps(finding.to_dict())
+
+
+def test_an_encoded_slash_past_the_limit_is_a_broken_link(catalog: CatalogBuilder) -> None:
+    root = catalog.write()
+    links = [
+        {"rel": "child", "href": href, "title": "A"}
+        for href in ("./a/catalog.json", "./a/b%2Fcollection.json")
+    ]
+    mutate_json(root / "catalog.json", lambda data: data["links"].extend(links))
+    report = _check_url(root, max_documents=1, live=False)
+    assert [f.actual for f in findings_for(report, "PTL-LNK-006")] == [links[1]["href"]]
+    messages = [f.message for f in findings_for(report, GEN_PARTIAL_TREE)]
+    assert any("; 1 more linked document(s)" in message for message in messages)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows filenames cannot contain a colon")
+def test_an_absolute_child_with_a_colon_in_its_directory_resolves(catalog: CatalogBuilder) -> None:
+    catalog.collection("region")
+    root = catalog.write()
+    child = f"{_BASE}region:eu/collection.json"
+
+    def absolute(data: dict[str, Any]) -> None:
+        data["links"].append({"rel": "self", "href": f"{_BASE}catalog.json"})
+        for link in data["links"]:
+            if link["rel"] == "child":
+                link["href"] = child
+
+    mutate_json(root / "catalog.json", absolute)
+    (root / "region").rename(root / "region:eu")
+    report = _check_url(root, live=False)
+    assert report.files_checked == 2
+    assert findings_for(report, "PTL-LNK-006") == findings_for(report, "PTL-LNK-002") == []
+
+
+@pytest.mark.parametrize("target", ["roads", "other"])
+def test_an_item_past_a_lost_catalog_names_a_collection_above_it(
+    catalog: CatalogBuilder, target: str
+) -> None:
+    catalog.collection("other")
+    root = write_organizing_catalog_layout(catalog, f"../../../{target}/collection.json")
+    item = "./roads/2024/roads-2024/roads-2024.json"
+    link = {"rel": "alternate", "href": item, "type": "application/json"}
+    mutate_json(root / "catalog.json", lambda data: data["links"].append(link))
+    report = _check_url(root, DirFetcher(root, broken={"roads/2024/catalog.json"}), live=False)
+    assert report.files_checked == 4
+    wrong = {"PTL-LNK-006"} if target == "other" else set()
+    assert {f.rule_id for f in report.findings} == {GEN_PARTIAL_TREE, *wrong}
+
+
+def test_an_item_of_a_lost_collection_is_no_orphan(catalog: CatalogBuilder) -> None:
+    """The collection that was not read holds the GeoParquet of the item's PMTiles."""
+    media = {"href": "./a.pmtiles", "type": "application/vnd.pmtiles", "roles": ["visual"]}
+    tiles = {**default_asset(), **media}
+    catalog.collection("roads").item("seg1", assets={"data": default_asset(), "tiles": tiles})
+    root = catalog.write()
+    link = {"rel": "alternate", "href": "./roads/seg1/seg1.json", "type": "application/json"}
+    mutate_json(root / "catalog.json", lambda data: data["links"].append(link))
+    report = _check_url(root, DirFetcher(root, broken={"roads/collection.json"}), live=False)
+    assert report.files_checked == 2
+    assert {f.rule_id for f in report.findings} == {GEN_PARTIAL_TREE}
+
+
+@pytest.mark.parametrize("tag", ["ro", "tr"], ids=["sorts-first", "sorts-last"])
+def test_a_lost_translation_root_makes_no_duplicate_ids(catalog: CatalogBuilder, tag: str) -> None:
+    """The collections of a translation keep their IDs, and its root says that it is one."""
+    root = write_language_trees(catalog, tag)
+    href = f"../{tag}/roads/collection.json"
+    link = {"rel": "alternate", "href": href, "type": "application/json"}
+    mutate_json(root / "roads" / "collection.json", lambda data: data["links"].append(link))
+    report = _check_url(root, DirFetcher(root, broken={f"{tag}/catalog.json"}), live=False)
+    assert report.files_checked == 3
+    assert {f.rule_id for f in report.findings} == {GEN_PARTIAL_TREE}
+
+
+def test_a_lost_item_named_collection_json_is_no_lost_container(tmp_path: Path) -> None:
+    graph = CatalogGraph.from_documents(
+        tmp_path,
+        {
+            "catalog.json": {"type": "Catalog"},
+            "roads/collection.json": {
+                "type": "Collection",
+                "links": [
+                    {"rel": "item", "href": "./first/collection.json"},
+                    {"rel": "item", "href": "./first/second/second.json"},
+                ],
+            },
+            "roads/first/second/second.json": {"type": "Feature", "stac_version": "1.1.0"},
+        },
+    )
+    graph.unread = frozenset({PurePosixPath("roads/first/collection.json")})
+    second = graph.nodes[PurePosixPath("roads/first/second/second.json")]
+    assert graph.parent_of(second) is graph.nodes[PurePosixPath("roads/collection.json")]
+
+
+def test_a_lost_catalog_that_is_no_translation_hides_no_duplicate_id(
+    catalog: CatalogBuilder,
+) -> None:
+    catalog.collection("roads")
+    catalog.subcatalog("sub").collection("roads")
+    root = catalog.write()
+    link = {"rel": "child", "href": "./roads/catalog.json", "type": "application/json"}
+    mutate_json(root / "catalog.json", lambda data: data["links"].append(link))
+    report = _check_url(root, _Answers(root, {"roads/catalog.json": 503}), live=False)
+    assert len(findings_for(report, "PTL-COL-003")) == 1
+
+
+def test_two_collections_below_one_lost_translation_share_no_id(tmp_path: Path) -> None:
+    alternate = {"rel": "alternate", "type": "application/json"}
+    for name, count in (("ro/catalog.json", 1), ("ro/metadata.json", 2)):
+        graph = CatalogGraph.from_documents(
+            tmp_path,
+            {
+                "catalog.json": {"type": "Catalog", "links": [{**alternate, "href": name}]},
+                **{
+                    f"{where}/collection.json": {"type": "Collection", "id": "roads"}
+                    for where in ("ro/a", "ro/b", "roads")
+                },
+            },
+        )
+        graph.unread = frozenset({PurePosixPath(name)})
+        found = [f for n in graph.iter("collection") for f in CollectionIdRule().check(n, graph)]
+        assert len(found) == count
+
+
+def test_a_root_link_to_a_lost_collection_is_wrong(catalog: CatalogBuilder) -> None:
+    catalog.collection("roads")
+    root = catalog.write()
+
+    def repoint(data: dict[str, Any]) -> None:
+        next(k for k in data["links"] if k["rel"] == "root")["href"] = "./roads/collection.json"
+
+    mutate_json(root / "catalog.json", repoint)
+    fetcher = DirFetcher(root, broken={"roads/collection.json"})
+    [finding] = findings_for(_check_url(root, fetcher, live=False), "PTL-LNK-006")
+    assert finding.message.endswith("the root of this object is catalog.json")
+
+
+def test_a_lost_item_named_collection_json_hides_no_mirror_without_a_sync_time(
+    catalog: CatalogBuilder,
+) -> None:
+    roads = catalog.collection(
+        "roads", providers=mirror_providers(), updated="2026-07-01T00:00:00Z"
+    )
+    roads.item("seg1")
+    root = catalog.write()
+    (root / "roads" / "seg1" / "seg1.json").rename(root / "roads" / "seg1" / "collection.json")
+    mutate_json(
+        root / "roads" / "collection.json",
+        lambda data: next(k for k in data["links"] if k["rel"] == "item").update(
+            href="./seg1/collection.json"
+        ),
+    )
+    fetcher = DirFetcher(root, broken={"roads/seg1/collection.json"})
+    found = findings_for(_check_url(root, fetcher, live=False), "PTL-PRO-003")
+    assert [f.path for f in found] == ["catalog.json"]
+
+
+def test_a_link_to_a_lost_collection_elsewhere_is_wrong(catalog: CatalogBuilder) -> None:
+    catalog.collection("roads").item("seg1")
+    catalog.collection("rivers")
+    root = catalog.write()
+
+    def repoint(data: dict[str, Any]) -> None:
+        for link in data["links"]:
+            if link["rel"] in ("collection", "parent"):
+                link["href"] = "../../rivers/collection.json"
+
+    mutate_json(root / "roads" / "seg1" / "seg1.json", repoint)
+    report = _check_url(root, _Answers(root, {"rivers/collection.json": 503}), live=False)
+    found = findings_for(report, "PTL-LNK-006")
+    assert [f.path for f in found] == ["roads/seg1/seg1.json"] * 2
+    assert all("roads/collection.json" in f.message for f in found)
+
+
+def test_a_failed_write_keeps_the_file_that_was_there(
+    catalog: CatalogBuilder, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = catalog.write()
+    dest = tmp_path / "download"
+    dest.mkdir()
+    (dest / "AGENTS.md").write_text("Kept.", encoding="utf-8")
+    write = Path.write_bytes
+
+    def refuse(path: Path, body: bytes) -> int:
+        if body == (root / "AGENTS.md").read_bytes():
+            raise PermissionError("denied")
+        return write(path, body)
+
+    monkeypatch.setattr(Path, "write_bytes", refuse)
+    crawled = crawl(_BASE, dest, DirFetcher(root))
+    assert "AGENTS.md" in crawled.unread
+    assert (dest / "AGENTS.md").read_text(encoding="utf-8") == "Kept."
+
+
+def test_a_root_that_cannot_be_written_is_reported_with_its_cause(
+    catalog: CatalogBuilder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = catalog.write()
+
+    def full_disk(_path: Path, _body: bytes) -> int:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(Path, "write_bytes", full_disk)
+    [finding] = _check_url(root, live=False).findings
+    assert finding.rule_id == GEN_MISSING_ROOT
+    assert "No space left on device" in finding.message
+
+
+def test_a_lost_child_does_not_hide_a_missing_child_link(catalog: CatalogBuilder) -> None:
+    """The lost path is known, so it cannot stand in for the object that has no link."""
+    catalog.collection("found")
+    catalog.collection("lost")
+    root = catalog.write()
+    mutate_json(
+        root / "catalog.json",
+        lambda data: data["links"][-2].update(rel="alternate"),
+    )
+    fetcher = DirFetcher(root, broken={"lost/collection.json"})
+    found = findings_for(_check_url(root, fetcher, live=False), "PTL-LNK-002")
+    assert [f.message for f in found] == [
+        "contained object 'found/collection.json' has no child link"
+    ]
+
+
+def test_a_lost_item_does_not_hide_a_mirror_without_a_sync_time(catalog: CatalogBuilder) -> None:
+    roads = catalog.collection(
+        "roads", providers=mirror_providers(), updated="2026-07-01T00:00:00Z"
+    )
+    roads.item("seg1")
+    root = catalog.write()
+    fetcher = DirFetcher(root, broken={"roads/seg1/seg1.json"})
+    found = findings_for(_check_url(root, fetcher, live=False), "PTL-PRO-003")
+    assert [f.path for f in found] == ["catalog.json"]
+
+
+def test_a_document_that_is_cut_short_on_disk_is_not_validated(
+    catalog: CatalogBuilder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _nested(catalog)
+    whole = Path.write_bytes
+    sector = (root / "sector-1" / "catalog.json").read_bytes()
+
+    def full_disk(path: Path, body: bytes) -> int:
+        if body == sector:
+            whole(path, body[:10])
+            raise OSError(28, "No space left on device")
+        return whole(path, body)
+
+    monkeypatch.setattr(Path, "write_bytes", full_disk)
+    report = _check_url(root, live=False)
+    assert {f.rule_id for f in report.findings} == {GEN_PARTIAL_TREE}
+    assert any("No space left on device" in f.message for f in report.findings)
+
+
+def test_a_lost_sidecar_is_not_reported_as_absent(catalog: CatalogBuilder) -> None:
+    root = _nested(catalog)
+    lost = {"sector-1/AGENTS.md", "sector-1/README.md"}
+    report = _check_url(root, DirFetcher(root, broken=lost), live=False)
+    assert {f.rule_id for f in report.findings} == {GEN_PARTIAL_TREE}
+    assert report.passed
+
+
 def test_url_mode_says_that_a_refused_sidecar_was_not_found(catalog: CatalogBuilder) -> None:
     """A host can refuse a file that is there, so no message says that it does not exist."""
     root = _nested(catalog)
-    report = _check_url(root, DirFetcher(root, broken={"sector-1/AGENTS.md"}), live=False)
+    report = _check_url(root, _Answers(root, {"sector-1/AGENTS.md": 403}), live=False)
     found = {f.rule_id: f for f in report.findings if f.rule_id.startswith("PTL-FIL")}
     assert set(found) == {"PTL-FIL-001", "PTL-FIL-002"}
     for finding in found.values():
@@ -694,9 +1213,10 @@ def test_url_mode_reports_a_capped_crawl(catalog: CatalogBuilder) -> None:
     root = catalog.write()
     report = _check_url(root, max_documents=3, live=False)
     notes = [f for f in report.findings if f.rule_id == GEN_PARTIAL_TREE]
-    assert [f.severity for f in notes if "stopped at 3 documents" in f.message] == [
-        Severity.WARNING
-    ]
+    [gap] = [f for f in notes if "stopped at 3 documents" in f.message]
+    assert gap.severity is Severity.WARNING
+    assert "4 more linked document(s) were not read" in gap.message
+    assert report.passed
 
 
 def test_url_mode_accepts_the_directory_url(catalog: CatalogBuilder) -> None:

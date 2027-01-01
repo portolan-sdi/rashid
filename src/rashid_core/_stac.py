@@ -105,7 +105,7 @@ def _sidecar_gaps(
     if graph.local_path(node, href) != expected:
         problem = f"does not resolve to the sibling {target}"
         hint = f'set the href to "./{target}" and make sure that file exists next to this object'
-    elif not graph.file_exists(expected):
+    elif not graph.file_exists(expected) and expected not in graph.unread:
         problem = f"names {expected}, which rashid did not find"
         hint = missing_file_hint(expected, case_variant(graph, expected))
     if problem is not None:

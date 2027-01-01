@@ -405,7 +405,7 @@ def _mosaic_items(node: Node, graph: CatalogGraph) -> int:
     """
     extents = bboxes_of(node)
     extent = _bbox_area(extents[0][1]) if extents else None
-    if extent is None:
+    if extent is None or graph.is_incomplete(node):
         return 0
     boxes: list[Any] = [
         item.data.get("bbox")

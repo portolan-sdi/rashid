@@ -110,6 +110,8 @@ class MirrorUpdatedRule(Rule):
             if provenances[node.path] == "mirror":
                 yield from self._check_updated(node)
         for catalog in graph.iter("catalog"):
+            if graph.is_incomplete(catalog, containers=True):
+                continue  # A collection that the crawl did not read may be official.
             under = _collections_under(graph, catalog)
             if under and all(provenances.get(c.path) == "mirror" for c in under):
                 yield from self._check_updated(catalog)

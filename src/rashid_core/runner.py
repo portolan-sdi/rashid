@@ -6,11 +6,17 @@ import dataclasses
 import logging
 import tempfile
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from rashid_core import _store, _trace
-from rashid_core._href import is_catalog_url, normalize_live_base, shown_url, split_catalog_url
+from rashid_core._href import (
+    is_catalog_url,
+    normalize_live_base,
+    shown_text,
+    shown_url,
+    split_catalog_url,
+)
 from rashid_core._jsonschema import SchemaError
 from rashid_core._profile import declared_schema_uris
 from rashid_core.catalog import ROOT_CATALOG, CatalogGraph
@@ -273,11 +279,15 @@ def _validate_url(
             )
         graph = _load(Path(tmp))
         graph.base_url = base
+        graph.unread = frozenset(PurePosixPath(path) for path in crawled.unread)
+        graph.absent = frozenset(PurePosixPath(path) for path in crawled.absent)
         return _validate_graph(
             graph,
             config,
             options,
-            known_statuses=crawled.statuses,
+            known_statuses={
+                url: answer for url, answer in crawled.statuses.items() if url not in crawled.errors
+            },
             preamble=_partial_tree_findings(crawled, root_url),
         )
 
@@ -319,8 +329,9 @@ def _partial_tree_findings(crawled: Crawl, root_url: str) -> list[Finding]:
                 rule_id=GEN_PARTIAL_TREE,
                 severity=Severity.WARNING,
                 message=(
-                    f"crawl stopped at {crawled.documents} documents; the links past that"
-                    " point were not followed"
+                    f"crawl stopped at {crawled.documents} documents;"
+                    f" {crawled.over_limit} more linked document(s) were"
+                    " not read, and rashid does not judge the links to them"
                 ),
                 path=".",
                 fix_hint="sync the tree to disk and run rashid check on the directory",
@@ -331,7 +342,7 @@ def _partial_tree_findings(crawled: Crawl, root_url: str) -> list[Finding]:
             Finding(
                 rule_id=GEN_PARTIAL_TREE,
                 severity=Severity.WARNING,
-                message=f"document could not be read: {shown_url(failed_url)}: {error}",
+                message=f"document could not be read: {shown_url(failed_url)}: {shown_text(error, failed_url)}",
                 path=str(ROOT_CATALOG),
                 fix_hint=f"check that the host serves {shown_url(failed_url)} as a plain https document",
             )

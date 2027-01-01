@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import Any
 
-from rashid_core._href import is_absolute_href, is_iri_reference
+from rashid_core._href import containment_href, is_absolute_href, is_iri_reference
 from rashid_core._stac import STRUCTURAL_RELS, assets_of, indexed_links_of, links_of
 from rashid_core.catalog import (
     CatalogGraph,
@@ -101,7 +101,7 @@ class ChildLinkCompletenessRule(Rule):
             if isinstance(href, str) and href:
                 judgeable, target = graph.resolve_structural_link(node, href)
                 if not judgeable:
-                    unjudged = True
+                    unjudged = unjudged or graph.unread_target(node, href) is None
                 elif target is not None:
                     linked.add(target.path)
         if unjudged:
@@ -164,6 +164,21 @@ def _unresolved_message(node: Node, graph: CatalogGraph, rel: str, href: str) ->
     return message, hint
 
 
+def _other_container(node: Node, graph: CatalogGraph, rel: str, href: str) -> Node | None:
+    """The known container, when a link to a document that was not read names another directory."""
+    path = graph.unread_target(node, href)
+    known = {"parent": graph.parent_of, "collection": graph.enclosing_collection_of}.get(rel)
+    if rel == "root" and not graph.lost_translations(node.path):
+        known = graph.language_root_of
+    container = known(node) if known is not None and path is not None else None
+    if container is None or path is None or container.path == path:
+        return None
+    shared = container.path.parent == path.parent
+    if rel != "root" and shared and path.name in ("catalog.json", "collection.json"):
+        return None  # A catalog and a collection can share a directory.
+    return container
+
+
 def _wrong_target(node: Node, graph: CatalogGraph, rel: str, target: Node) -> str | None:
     """Explain which structural relationship the target violates."""
     parent = graph.parent_of(node) if rel == "parent" else None
@@ -176,7 +191,16 @@ def _wrong_target(node: Node, graph: CatalogGraph, rel: str, target: Node) -> st
         return "must point to the containing object" + (
             f" ({parent.path})" if parent is not None else ""
         )
-    if rel == "collection" and (target.kind != "collection" or target is not enclosing):
+    # Past a container that was not read, any collection above the item may be the nearest one.
+    unknown = (
+        enclosing is None
+        and node.kind == "item"
+        and graph.is_below_lost(node.path)
+        and node.path.is_relative_to(target.path.parent)
+    )
+    if rel == "collection" and (
+        target.kind != "collection" or not (unknown or target is enclosing)
+    ):
         return "must point to the item's enclosing collection" + (
             f" ({enclosing.path})" if enclosing is not None else ""
         )
@@ -239,6 +263,17 @@ class LinkResolutionRule(Rule):
             if not is_iri_reference(href):
                 continue  # The syntax finding above names this exact href.
             judgeable, target = graph.resolve_structural_link(node, href)
+            container = None if judgeable else _other_container(node, graph, str(rel), href)
+            if container is not None:
+                yield self.finding(
+                    node,
+                    f"link rel:'{rel}' href '{containment_href(href)}' points to the wrong object:"
+                    f" the {'root' if rel == 'root' else 'container'} of this object is"
+                    f" {container.path}",
+                    json_pointer=pointer,
+                    fix_hint=f"repoint the href to {container.path}",
+                    actual=containment_href(href),
+                )
             if not judgeable:
                 # The spec permits absolute structural links; without a published base from
                 # the root self link (PORTO-CORE-081) this pass cannot judge one.

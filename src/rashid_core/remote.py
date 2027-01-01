@@ -5,8 +5,11 @@ The crawl sees only linked objects; sidecars come by convention so a wrong link 
 
 from __future__ import annotations
 
+import contextlib
 import logging
+import os
 import posixpath
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -73,16 +76,32 @@ class _StoreFetcher:
 
 @dataclass
 class Crawl:
-    """What a crawl found: every URL asked, and how the tree was assembled.
+    """What a crawl asked for and read.
 
-    A fetch that raised is in ``errors``, not ``statuses``; ``capped`` means the limit stopped it.
+    ``errors`` says why a path is in ``unread``, except past the limit; ``absent`` paths got an answer.
     """
 
     base: str
     statuses: dict[str, int] = field(default_factory=dict)
     errors: dict[str, str] = field(default_factory=dict)
+    unread: set[str] = field(default_factory=set)
+    absent: set[str] = field(default_factory=set)
     documents: int = 0
-    capped: bool = False
+    over_limit: int = 0
+
+    @property
+    def capped(self) -> bool:
+        """Whether the document limit stopped the crawl."""
+        return self.over_limit > 0
+
+    def lose(self, url: str, path: str, reason: str) -> None:
+        """Record a document that was asked for and not read; without the root there is no crawl."""
+        if path == ROOT_CATALOG.name:
+            raise FetchError(reason)
+        self.errors[url] = reason
+        # A path that the mirror refuses is a fault of the href, and it stays a broken link.
+        if crawl_mirror_path(path) is not None:
+            self.unread.add(path)
 
 
 def crawl(
@@ -118,18 +137,20 @@ def crawl(
         next_level: list[str] = []
         for rel, outcome in zip(level, outcomes, strict=True):
             url = _href.wire_url(base, rel)
+            path = containment_href(rel)
             if isinstance(outcome, str):
-                result.errors[url] = outcome
-                if rel == root:
-                    raise FetchError(outcome)
+                result.lose(url, path, outcome)
                 continue
             result.statuses[url] = outcome.status
             if not outcome.ok:
+                if _store.is_unreachable(outcome.status):
+                    result.lose(url, path, f"GET {url} returned {outcome.status}")
+                elif rel == path:  # The answer for one query says nothing about another.
+                    result.absent.add(path)
                 continue
-            path = containment_href(rel)
             written = _write(dest, path, outcome.body)
             if written is not None:
-                result.errors[url] = written
+                result.lose(url, path, written)
                 continue
             if not path.endswith(".json"):
                 continue
@@ -157,9 +178,11 @@ class _CrawlQueue:
             if identity in self.seen:
                 continue
             self.seen.add(identity)
-            if containment_href(follow).endswith(".json"):
+            if identity.endswith(".json"):
                 if self.queued_documents >= self.max_documents:
-                    result.capped = True
+                    if crawl_mirror_path(identity) is not None:
+                        result.over_limit += 1
+                        result.unread.add(identity)
                     continue
                 self.queued_documents += 1
             next_level.append(follow)
@@ -182,6 +205,7 @@ def _write(dest: Path, rel: str, body: bytes) -> str | None:
         return "unsafe document path or encoded '/' separator cannot be mirrored"
     root = dest.resolve()
     target = root.joinpath(*path.split("/"))
+    part: Path | None = None
     try:
         target.relative_to(root)
     except ValueError:  # pragma: no cover - guarded upstream
@@ -190,8 +214,16 @@ def _write(dest: Path, rel: str, body: bytes) -> str | None:
         target.parent.mkdir(parents=True, exist_ok=True)
         if target.exists() and not target.is_file():
             return "a directory already occupies the path"
-        target.write_bytes(body)
+        # A truncated document must not be validated, so the file gets its name when it is whole.
+        handle, name = tempfile.mkstemp(dir=root, prefix=".rashid-")
+        os.close(handle)
+        part = Path(name)
+        part.write_bytes(body)
+        part.replace(target)
     except OSError as exc:
+        if part is not None:
+            with contextlib.suppress(OSError):
+                part.unlink()
         return f"cannot write the document to the temporary tree: {exc.strerror or exc}"
     return None
 

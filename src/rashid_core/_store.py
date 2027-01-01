@@ -81,6 +81,16 @@ def is_success(status: int) -> bool:
     return HTTPStatus.OK <= status < HTTPStatus.MULTIPLE_CHOICES
 
 
+def is_unreachable(status: int) -> bool:
+    """Whether the host throttled the request or failed to answer it, which settles nothing.
+
+    A 501 settles it: the host does not support the request.
+    """
+    if status == HTTPStatus.NOT_IMPLEMENTED:
+        return False
+    return status == HTTPStatus.TOO_MANY_REQUESTS or status >= HTTPStatus.INTERNAL_SERVER_ERROR
+
+
 class StoreError(OSError):
     """A failed request; ``status`` is its HTTP status, if any. An OSError: the data pass reads it as unread.
 
