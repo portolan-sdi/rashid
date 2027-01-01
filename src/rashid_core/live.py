@@ -697,8 +697,8 @@ def _check_head(target: _Target, response: ProbeResponse) -> list[Finding]:
                 actual=response.status,
             )
         ]
-    length = response.header("content-length")
-    if length is None or not length.isdigit():
+    length = _store.content_length(response.header("content-length"))
+    if length is None:
         return [
             Finding(
                 rule_id=LIV_HEAD_LENGTH,
@@ -708,10 +708,10 @@ def _check_head(target: _Target, response: ProbeResponse) -> list[Finding]:
                 object_id=target.node.id,
                 json_pointer=pointer,
                 fix_hint="HEAD requests MUST return an accurate Content-Length",
-                actual=length,
+                actual=response.header("content-length"),
             )
         ]
-    if target.declared_size is not None and int(length) != target.declared_size:
+    if target.declared_size is not None and length != target.declared_size:
         return [
             Finding(
                 rule_id=LIV_HEAD_LENGTH,
@@ -724,7 +724,7 @@ def _check_head(target: _Target, response: ProbeResponse) -> list[Finding]:
                 object_id=target.node.id,
                 json_pointer=pointer,
                 fix_hint="regenerate file:size at publish time so it matches the hosted bytes",
-                expected=int(length),
+                expected=length,
                 actual=target.declared_size,
             )
         ]

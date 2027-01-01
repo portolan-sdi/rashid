@@ -165,3 +165,36 @@ def test_each_asset_is_judged_by_its_status_first(assets: list[_Served], *, base
         if rule == LIV_NOT_SERVED:
             assert own[0].json_pointer == f"/assets/a{index}/href"
             assert own[0].severity is (Severity.ERROR if based else Severity.WARNING)
+
+
+_LENGTHS = st.one_of(
+    st.text(),
+    st.text(st.characters(categories=["N"]), min_size=1),
+    st.integers(min_value=0, max_value=6000).map(lambda digits: "9" * digits),
+    st.integers(min_value=0, max_value=30).map(lambda zeros: "0" * zeros + "100"),
+)
+
+
+@example(length="\N{SUPERSCRIPT TWO}")
+@example(length="9" * 5000)
+@example(length="\u0661\u0660\u0660")  # Arabic digits, which int reads as 100
+@example(length="0" * 17 + "100")
+@given(length=_LENGTHS)
+def test_any_content_length_is_judged_and_none_raises(length: str) -> None:
+    """The header is foreign text: it either states the declared size or gives one finding."""
+    url = f"{_BASE}0.bin"
+    served = _Served(True, 100, 200, None)
+
+    class _Stated(_Host):
+        def head(self, url: str) -> ProbeResponse:
+            return ProbeResponse(200, {"content-length": length})
+
+    with TemporaryDirectory() as tmp:
+        catalog = CatalogBuilder(Path(tmp))
+        catalog.collection("roads", assets={"a0": _declare(served, url)})
+        graph = CatalogGraph.load(catalog.write())
+        findings = validate_live(graph, _Stated({url: served}))
+
+    warned = [f.rule_id for f in findings if f.severity is not Severity.INFO]
+    states_100 = length.endswith("100") and not length[:-3].strip("0")
+    assert warned == ([] if states_100 else [LIV_HEAD_LENGTH])

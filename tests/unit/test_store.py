@@ -236,6 +236,16 @@ def test_head_size_reads_content_length(https_server: HttpsServer) -> None:
     assert https_server.seen[0].headers["user-agent"] == _AGENT
 
 
+@pytest.mark.parametrize("length", ["\N{SUPERSCRIPT TWO}", "9" * 5000])
+def test_head_size_over_urllib_refuses_a_length_that_is_no_number(
+    https_server: HttpsServer, length: str
+) -> None:
+    https_server.routes["/a//b.bin"] = Route(length=False, headers={"Content-Length": length})
+    with pytest.raises(_store.StoreError, match="Content-Length") as raised:
+        _store.head_size(https_server.url("a//b.bin"))
+    assert raised.value.refused
+
+
 def test_head_size_reports_the_status(https_server: HttpsServer) -> None:
     with pytest.raises(_store.StoreError, match="returned 404") as raised:
         _store.head_size(https_server.url("missing.bin"))

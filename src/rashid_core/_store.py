@@ -403,6 +403,15 @@ def _fallback(method: str, url: str, reason: object) -> None:
     log.debug("%s %s: over urllib: %s", method, url, str(reason).splitlines()[0])
 
 
+def content_length(header: str | None) -> int | None:
+    """The byte count a ``Content-Length`` header states; None when it states none.
+
+    ``str.isdigit`` takes characters that ``int`` refuses, and ``int`` refuses very long numbers.
+    """
+    stated = re.fullmatch(r"0*([0-9]{1,19})", header or "")
+    return None if stated is None else int(stated[1])
+
+
 def head_size(url: str) -> int:
     """The ``Content-Length`` a HEAD of ``url`` answers.
 
@@ -426,10 +435,10 @@ def head_size(url: str) -> int:
                     raise error from exc
         _fallback("HEAD", url, "obstore cannot request this path")
         with _urlopen(url, "HEAD") as response:
-            length = response.headers.get("Content-Length")
-        if length is None or not length.isdigit():
+            length = content_length(response.headers.get("Content-Length"))
+        if length is None:
             raise StoreError(f"HEAD {url} returned no Content-Length", refused=True)
-        return int(length)
+        return length
 
 
 def get_range(url: str, start: int, end: int) -> bytes:
