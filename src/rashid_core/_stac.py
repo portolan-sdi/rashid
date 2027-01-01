@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import os.path
+import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import PurePosixPath
 from typing import Any, Literal, TypeGuard
 from urllib.parse import quote
 
 from rashid_core._href import (
+    href_host,
     is_absolute_href,
     is_iri_reference,
     local_path,
@@ -39,6 +42,20 @@ def links_of(node: Node) -> list[dict[str, Any]]:
 
 
 _MARKDOWN = "text/markdown"
+
+
+def case_variant(graph: CatalogGraph, path: PurePosixPath) -> str | None:
+    """A file beside ``path`` whose name differs from it in letter case only (PORTO-CORE-005)."""
+    wanted = path.name.casefold()
+    listing = graph.dir_listing.get(path.parent, set())
+    return min((n for n in listing if n != path.name and n.casefold() == wanted), default=None)
+
+
+def missing_file_hint(path: PurePosixPath, variant: str | None) -> str:
+    """How to supply a file that rashid did not find: rename its case variant, or create it."""
+    if variant is not None:
+        return f"rename '{path.with_name(variant)}' to '{path}'"
+    return f"create {path}, or make sure that rashid can read it"
 
 
 @dataclass(frozen=True)
@@ -84,12 +101,19 @@ def _sidecar_gaps(
         )
         return gaps
     expected = node.path.parent / target
-    if graph.local_path(node, href) != expected or not graph.file_exists(expected):
+    problem, hint = None, ""
+    if graph.local_path(node, href) != expected:
+        problem = f"does not resolve to the sibling {target}"
+        hint = f'set the href to "./{target}" and make sure that file exists next to this object'
+    elif not graph.file_exists(expected):
+        problem = f"names {expected}, which rashid did not find"
+        hint = missing_file_hint(expected, case_variant(graph, expected))
+    if problem is not None:
         gaps.append(
             SidecarLinkGap(
-                f"rel:{rel!r} link href {href!r} does not resolve to the sibling {target}",
+                f"rel:{rel!r} link href {href!r} {problem}",
                 json_pointer("links", index, "href"),
-                f'set the href to "./{target}" and make sure that file exists next to this object',
+                hint,
                 f"./{target}",
                 href,
             )
@@ -174,15 +198,17 @@ def _is_https_url(href: object) -> bool:
     return True
 
 
+def _https_alternates(asset: dict[str, Any]) -> Iterator[str]:
+    """Every https URL in the asset's ``alternate`` field, in declaration order."""
+    alternates = asset.get("alternate")
+    for alt in alternates.values() if isinstance(alternates, dict) else ():
+        if isinstance(alt, dict) and _is_https_url(alt.get("href")):
+            yield str(alt["href"])
+
+
 def https_alternate(asset: dict[str, Any]) -> str | None:
     """The first https URL in the asset's ``alternate`` field (PORTO-CORE-087)."""
-    alternates = asset.get("alternate")
-    if not isinstance(alternates, dict):
-        return None
-    for alt in alternates.values():
-        if isinstance(alt, dict) and _is_https_url(alt.get("href")):
-            return str(alt["href"])
-    return None
+    return next(_https_alternates(asset), None)
 
 
 def read_target(asset: dict[str, Any]) -> str | None:
@@ -249,6 +275,24 @@ def asset_refers_to_self(node: Node, href: str, graph: CatalogGraph | None = Non
     )
 
 
+def _serving_host(href: str) -> str:
+    """The host key without user information; a scheme-relative href is read as https."""
+    return href_host(f"https:{href}" if href.startswith("//") else href).rpartition("@")[2]
+
+
+def is_on_another_host(asset: dict[str, Any], graph: CatalogGraph) -> bool:
+    """Whether no host that serves the asset is known to be the catalog's.
+
+    An href that names no host, such as a relative one, is the publisher's own file.
+    """
+    hrefs = (asset.get("href"), *_https_alternates(asset))
+    hosts = {_serving_host(href) for href in hrefs if isinstance(href, str)}
+    if not hosts or "" in hosts:
+        return False
+    bases = (graph.base_url, graph.published_base())
+    return hosts.isdisjoint(_serving_host(base) for base in bases if base is not None)
+
+
 # Column names that identify geometry. ``shape`` is the Esri default and
 # ``wkb_*`` (for example ``wkb_geometry``) the GDAL/OGR default.
 _GEOMETRY_COLUMN_NAMES = frozenset({"geometry", "geom", "geography", "geog", "shape"})
@@ -258,22 +302,84 @@ _GEOMETRY_COLUMN_PREFIX = "wkb_"
 # Parquet binary column, and publishers often declare that physical type.
 _BYTE_COLUMN_TYPES = frozenset({"byte_array", "bytes", "blob", "wkb"})
 
+# Text, number, boolean, and date or time types, as Arrow, SQL engines, and dataframes spell them.
+# None can hold geometry, so a name such as ``geography`` on one is only a label.
+_TEXT_TYPES = (
+    "string utf8 large_string large_str large_utf8 string_view utf8_view str text varchar char character"
+    " nvarchar nchar bpchar varchar2 tinytext mediumtext longtext uuid"
+    " esrifieldtypestring esrifieldtypeguid esrifieldtypeglobalid"
+)
+_NUMBER_TYPES = (
+    "int integer tinyint smallint mediumint bigint hugeint long short"
+    " utinyint usmallint uinteger ubigint uhugeint"
+    " int8 int16 int32 int64 int96 uint8 uint16 uint32 uint64 int2 int4 integer64"
+    " float double real number numeric decimal half_float halffloat float16 float32 float64"
+    " float4 float8 decimal32 decimal64 decimal128 decimal256 bignumeric"
+    " i1 i2 i4 i8 u1 u2 u4 u8 f2 f4 f8"
+    " esrifieldtypeinteger esrifieldtypesmallinteger esrifieldtypebiginteger esrifieldtypeoid"
+    " esrifieldtypedouble esrifieldtypesingle"
+)
+_TIME_TYPES = (
+    "date date32 date64 time timetz time32 time64 timestamp timestamptz datetime datetime64"
+    " timestamp_s timestamp_ms timestamp_ns esrifieldtypedate"
+    " duration interval month_day_nano_interval timedelta64"
+)
+_SCALAR_COLUMN_TYPES = frozenset(
+    {
+        *_TEXT_TYPES.split(),
+        *_NUMBER_TYPES.split(),
+        *_TIME_TYPES.split(),
+        "boolean",
+        "bool",
+        "enum",
+        "character varying",
+        "char varying",
+        "double precision",
+        "time with time zone",
+        "time without time zone",
+        "timestamp with time zone",
+        "timestamp without time zone",
+    }
+)
+# A length, the unit of a time, or a pandas backend: ``timestamp[us, tz=UTC]``, ``string[pyarrow]``.
+# Other brackets stay: ``double[2]`` and ``date[]`` are arrays, and an array is not a scalar.
+_TYPE_PARAMETERS = re.compile(
+    r"\([^()]*\)|\[(?:python|pyarrow\w*)\]"
+    r"|\b(date|time|datetime|timestamp|duration|timedelta)(32|64)? ?\[(?! ?\d* ?\])[^\[\]]*\]"
+)
+_DICTIONARY_PREFIX = "dictionary<values="
+# The labels of an enum are free text, at any depth: ``struct(kind enum('geometry', 'other'))``.
+_QUOTED_LABEL = re.compile(r"""("[^"]*")|'[^']*'""")
+
 
 def _column_field(column: dict[str, Any], key: str) -> str:
     return str(column.get(key, "")).strip().casefold()
 
 
+def _is_scalar_type(ctype: str) -> bool:
+    """Whether the whole type is one scalar: ``string`` is, ``linestring`` and ``double[]`` are not.
+
+    An Arrow dictionary is its value type: ``dictionary<values=string, indices=int32, ordered=0>``.
+    """
+    ctype = " ".join(ctype.split())
+    if ctype.startswith(_DICTIONARY_PREFIX):
+        ctype = ctype.removeprefix(_DICTIONARY_PREFIX).rpartition("indices=")[0].rstrip(", ")
+    plain = " ".join(_TYPE_PARAMETERS.sub(r"\1\2", ctype).split())
+    return plain.removesuffix(" unsigned") in _SCALAR_COLUMN_TYPES
+
+
 def names_a_geometry_column(columns: list[dict[str, Any]]) -> bool:
-    """Whether a column is positively a geometry column, by its name or its type."""
+    """Whether a column is positively a geometry column, by its type or its name.
+
+    A name counts unless the declared type is a scalar, which cannot hold geometry.
+    """
     for column in columns:
+        ctype = _QUOTED_LABEL.sub(r"\1", _column_field(column, "type"))
+        if "geometry" in ctype or "geography" in ctype:
+            return True
         name = _column_field(column, "name")
-        ctype = _column_field(column, "type")
-        if (
-            name in _GEOMETRY_COLUMN_NAMES
-            or name.startswith(_GEOMETRY_COLUMN_PREFIX)
-            or "geometry" in ctype
-            or "geography" in ctype
-        ):
+        named = name in _GEOMETRY_COLUMN_NAMES or name.startswith(_GEOMETRY_COLUMN_PREFIX)
+        if named and not _is_scalar_type(ctype):
             return True
     return False
 

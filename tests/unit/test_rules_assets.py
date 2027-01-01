@@ -5,7 +5,7 @@ from typing import Any
 
 import pytest
 
-from rashid_core import validate
+from rashid_core import ValidationOptions, validate
 from rashid_core.model import Finding, Severity
 from tests.conftest import (
     VALID_MULTIHASH,
@@ -173,6 +173,90 @@ def test_missing_checksum(catalog: CatalogBuilder) -> None:
     assert report.passed
     # AST-004 does not double-report the absence
     assert findings_for(report, "PTL-AST-004") == []
+
+
+_SELF_LINK = {"rel": "self", "href": "https://pub.example.org/catalog/catalog.json"}
+_METADATA_ONLY = ValidationOptions(data=False)
+
+
+@pytest.mark.parametrize(
+    ("self_link", "location", "severity"),
+    [
+        (True, {"href": "https://upstream.example.org/x.zip"}, Severity.INFO),
+        (True, {"href": "s3://upstream/x.zip"}, Severity.INFO),
+        (False, {"href": "https://pub.example.org/catalog/x.zip"}, Severity.INFO),
+        (True, {"href": "https://pub.example.org/elsewhere/x.zip"}, Severity.WARNING),
+        (True, {"href": "https://PUB.example.org:443/x.zip"}, Severity.WARNING),
+        (True, {"href": "//pub.example.org:443/x.zip"}, Severity.WARNING),
+        (True, {"href": "//upstream.example.org/x.zip"}, Severity.INFO),
+        (True, {"href": "https://user@pub.example.org/x.zip"}, Severity.WARNING),
+        (True, {"href": "./x.zip"}, Severity.WARNING),
+        (False, {"href": "./x.zip"}, Severity.WARNING),
+        # These name no host, so they name no other host.
+        (True, {"href": "/catalog/x.zip"}, Severity.WARNING),
+        (True, {"href": "file:///catalog/x.zip"}, Severity.WARNING),
+        # The publisher serves the same bytes from its own host.
+        (
+            True,
+            {
+                "href": "s3://bucket/x.zip",
+                "alternate": {"https": {"href": "https://pub.example.org/x.zip"}},
+            },
+            Severity.WARNING,
+        ),
+        (
+            True,
+            {
+                "href": "https://upstream.example.org/x.zip",
+                "alternate": {
+                    "upstream": {"href": "https://cdn.example.org/x.zip"},
+                    "copy": {"href": "https://pub.example.org/x.zip"},
+                },
+            },
+            Severity.WARNING,
+        ),
+    ],
+)
+@pytest.mark.parametrize("role", ["data", "source"])
+def test_absent_file_fields_follow_the_asset_host(
+    catalog: CatalogBuilder,
+    self_link: bool,
+    location: dict[str, Any],
+    severity: Severity,
+    role: str,
+) -> None:
+    """PORTO-CORE-028: both fields are optional for data that the publisher does not host."""
+    asset = _asset(**location, roles=[role])
+    del asset["file:size"], asset["file:checksum"]
+    catalog.collection("roads", assets={"original": asset})
+    root = catalog.write()
+    if self_link:
+        mutate_json(root / "catalog.json", lambda d: d["links"].append(_SELF_LINK))
+    findings = findings_for(validate(root, options=_METADATA_ONLY), "PTL-AST-003")
+    assert [f.severity for f in findings] == [severity] * 2
+
+
+def test_a_scheme_relative_self_link_names_the_publisher_host(catalog: CatalogBuilder) -> None:
+    asset = _asset(href="//pub.example.org:443/x.zip", **{"file:size": None})
+    catalog.collection("roads", assets={"own": asset})
+    root = catalog.write()
+    self_link = {"rel": "self", "href": "//pub.example.org:443/catalog/catalog.json"}
+    mutate_json(root / "catalog.json", lambda d: d["links"].append(self_link))
+    (finding,) = findings_for(validate(root, options=_METADATA_ONLY), "PTL-AST-003")
+    assert finding.severity is Severity.WARNING
+
+
+@pytest.mark.parametrize(
+    "invalid", [{"file:size": -5}, {"file:size": None}, {"file:checksum": None}]
+)
+def test_an_invalid_field_on_another_host_still_warns(
+    catalog: CatalogBuilder, invalid: dict[str, Any]
+) -> None:
+    """A null is a present value of the wrong type, not an omitted field."""
+    asset = {**default_asset(), "href": "https://upstream.example.org/x.zip", **invalid}
+    catalog.collection("roads", assets={"original": asset})
+    findings = findings_for(validate(catalog.write(), options=_METADATA_ONLY), "PTL-AST-003")
+    assert [f.severity for f in findings] == [Severity.WARNING]
 
 
 def test_raw_sha256_checksum_is_rejected(catalog: CatalogBuilder) -> None:
@@ -883,6 +967,8 @@ def test_a_geography_column_is_a_geoparquet_reference(
         # Any binary column can hold WKB, so the list does not exclude geometry.
         ([{"name": "footprint", "type": "binary"}], 0),
         ([{"name": "name", "type": "string"}, {"name": "area", "type": "double"}], 1),
+        # A text column cannot hold geometry, whatever its name.
+        ([{"name": "geography", "type": "string"}], 1),
     ],
 )
 def test_pmtiles_reference_reads_wkb_geometry_columns(

@@ -242,6 +242,13 @@ def _add_collections(catalog: CatalogBuilder) -> None:
                     ]
                 },
             ),
+            # A list in its place, because PTL-CLS-003 skips one that PTL-CLS-005 reports.
+            "placed": _asset(
+                href="./placed.tif",
+                type=_COG_TYPE,
+                nodata=255,
+                **{"classification:classes": [{"value": 0, "name": "no-data", "nodata": True}]},
+            ),
         },
     )
 

@@ -268,14 +268,14 @@ def _missing_root(detail: str) -> Report:
 
 
 def _partial_tree_findings(crawled: Crawl, root_url: str) -> list[Finding]:
-    """What a tree assembled from links cannot show, said once at the root.
+    """What a tree assembled from links cannot show: one info, and a warning per gap in the crawl.
 
-    A crawl misses unlinked objects (``PTL-LNK-002``) and scene files (``PTL-COL-005``).
+    Every crawl misses unlinked objects (``PTL-LNK-002``) and scene files (``PTL-COL-005``).
     """
     findings = [
         Finding(
             rule_id=GEN_PARTIAL_TREE,
-            severity=Severity.WARNING,
+            severity=Severity.INFO,
             message=(
                 f"catalog read by following links from {root_url}: {crawled.documents}"
                 " document(s); a file no link names is invisible, so PTL-LNK-002 cannot"

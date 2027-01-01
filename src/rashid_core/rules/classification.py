@@ -242,10 +242,39 @@ def _same_number(nodata: Any, value: int) -> bool:
     return nodata == value
 
 
+_CLASSIFIED_RASTERS = (
+    "https://github.com/portolan-sdi/portolan-spec/blob/main/specs/portolan/formats.md"
+    "#classified-rasters"
+)
+
+
+def _nodata_hint(advice: str, value: float) -> str:
+    """``advice``, then the shape the spec requires: nodata beside the list, and on its class."""
+    return (
+        f"{advice}. Expected shape when the nodata is {value}, which a band can also inherit:"
+        f' {{"nodata": {value}, "{CLASSES_FIELD}":'
+        f' [{{"value": {value}, "name": "no-data", "title": "No data", "nodata": true}}]}}.'
+        f" See {_CLASSIFIED_RASTERS}"
+    )
+
+
+def _mismatch_hint(nodata: Any, value: int) -> str:
+    """The repair for a nodata class whose value differs; only an integer nodata can have a class."""
+    drop = "drop the class's nodata flag"
+    if nodata is None:
+        return _nodata_hint(f'set "nodata": {value} in place of null, or {drop}', value)
+    if not is_integer(nodata):
+        return (
+            f"{drop}: a class value is an integer, so no class has this nodata."
+            f" See {_CLASSIFIED_RASTERS}"
+        )
+    return _nodata_hint(f"make the nodata class's value equal the band's nodata, or {drop}", nodata)
+
+
 class NodataClassRule(Rule):
     """A class is marked ``nodata`` if and only if its value is the band's nodata.
 
-    A viewer draws nodata pixels as empty, so an unmarked class there shows in the legend only.
+    A list that PTL-CLS-005 calls misplaced is skipped: the nodata beside it is the wrong one.
     """
 
     id = "PTL-CLS-003"
@@ -255,8 +284,8 @@ class NodataClassRule(Rule):
     spec_ids = ("PORTO-FMT-057",)
 
     def check(self, node: Node, graph: CatalogGraph) -> Iterable[Finding]:
-        for found in class_lists(node):
-            if found.source:
+        for found, misplaced in _placements(node):
+            if misplaced is not None:
                 continue
             for pointer, entry in found.entries():
                 value = entry.get("value")
@@ -269,17 +298,20 @@ class NodataClassRule(Rule):
                             f"class {pointer} has value {value}, its band's nodata, but is not"
                             " marked nodata",
                             json_pointer=_field_at(pointer, entry, "nodata"),
-                            fix_hint="set nodata to true on the class",
+                            fix_hint=_nodata_hint("set nodata to true on the class", value),
                             expected=True,
                         )
                     continue
                 if found.nodata is ABSENT:
+                    holder = found.pointer.rpartition("/")[0]
                     yield self.finding(
                         node,
-                        f"class {pointer} is marked nodata, but its band declares no nodata value",
+                        f"class {pointer} is marked nodata, but {holder} declares no nodata value",
                         json_pointer=json_pointer("nodata", prefix=pointer),
-                        fix_hint=f"set the band's nodata to {value}, or drop the class's"
-                        " nodata flag",
+                        fix_hint=_nodata_hint(
+                            f'set "nodata": {value} on {holder}, or drop the class\'s nodata flag',
+                            value,
+                        ),
                         expected=value,
                     )
                 elif not _same_number(found.nodata, value):
@@ -288,8 +320,7 @@ class NodataClassRule(Rule):
                         f"class {pointer} is marked nodata with value {value}, but its band's"
                         f" nodata is {found.nodata!r}",
                         json_pointer=json_pointer("value", prefix=pointer),
-                        fix_hint="make the nodata class's value equal the band's nodata, or"
-                        " drop the class's nodata flag",
+                        fix_hint=_mismatch_hint(found.nodata, value),
                         expected=found.nodata,
                         actual=value,
                     )
@@ -310,6 +341,35 @@ def _misplaced(asset: dict[str, Any], found: ClassList) -> str | None:
     return f"bands/{found.band_index}" if multi else "the asset"
 
 
+_DATA_ASSET = "the data asset"
+
+
+def _placement_hint(advice: str, found: ClassList) -> str:
+    """``advice``, then the expected shape, with a nodata class only when the list marks one."""
+    values = (e.get("value") for _, e in found.entries() if e.get("nodata") is True)
+    marked = next((value for value in values if is_integer(value)), None)
+    if marked is not None:
+        return _nodata_hint(advice, marked)
+    return (
+        f'{advice}. Expected shape: {{"{CLASSES_FIELD}":'
+        ' [{"value": 1, "name": "water", "title": "Water"}]}.'
+        f" See {_CLASSIFIED_RASTERS}"
+    )
+
+
+def _placements(node: Node) -> Iterator[tuple[ClassList, str | None]]:
+    """Each class list, and where it belongs when it is misplaced (PORTO-FMT-050).
+
+    PORTO-FMT-045: format rules skip upstream source files.
+    """
+    for pointer, container in _containers(node):
+        is_asset = container is not node.data and container is not node.data.get("properties")
+        if is_asset and is_source_asset(container):
+            continue
+        for found in asset_class_lists(pointer, container):
+            yield found, _misplaced(container, found) if is_asset else _DATA_ASSET
+
+
 class BandPlacementRule(Rule):
     """A class list sits on a single-band data asset, or on its band in ``bands``.
 
@@ -326,20 +386,17 @@ class BandPlacementRule(Rule):
     spec_ids = ("PORTO-FMT-050",)
 
     def check(self, node: Node, graph: CatalogGraph) -> Iterable[Finding]:
-        for pointer, container in _containers(node):
-            is_asset = container is not node.data and container is not node.data.get("properties")
-            if is_asset and is_source_asset(container):
-                continue  # PORTO-FMT-045: format rules skip upstream source files
-            for found in asset_class_lists(pointer, container):
-                target = _misplaced(container, found) if is_asset else "the data asset"
-                if target is None:
-                    continue
-                yield self.finding(
-                    node,
-                    f"{found.pointer} is not on {target}",
-                    json_pointer=found.pointer,
-                    fix_hint=f"move the list onto {target}, next to its nodata",
-                )
+        for found, target in _placements(node):
+            if target is None:
+                continue
+            band = ", or onto its bands entry if it has more bands" if target == _DATA_ASSET else ""
+            advice = f"move the list onto {target}{band}, next to its nodata"
+            yield self.finding(
+                node,
+                f"{found.pointer} is not on {target}",
+                json_pointer=found.pointer,
+                fix_hint=_placement_hint(advice, found),
+            )
 
 
 def _same_place(template: ClassList, found: ClassList) -> bool:

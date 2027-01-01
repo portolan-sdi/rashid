@@ -571,7 +571,7 @@ def test_url_mode_says_once_what_it_cannot_see(catalog: CatalogBuilder) -> None:
     root = _nested(catalog)
     report = _check_url(root)
     [note] = [f for f in report.findings if f.rule_id == GEN_PARTIAL_TREE]
-    assert note.severity is Severity.WARNING
+    assert note.severity is Severity.INFO
     assert note.path == "."
     assert "5 document(s)" in note.message
     assert "PTL-LNK-002" in note.message
@@ -673,7 +673,18 @@ def test_url_mode_child_transport_failure_is_a_warning(catalog: CatalogBuilder) 
     root = _nested(catalog)
     report = _check_url(root, DirFetcher(root, broken={"sector-1/catalog.json"}))
     notes = [f for f in report.findings if f.rule_id == GEN_PARTIAL_TREE]
-    assert any("connection refused" in f.message for f in notes)
+    assert [f.severity for f in notes if "connection refused" in f.message] == [Severity.WARNING]
+
+
+def test_url_mode_says_that_a_refused_sidecar_was_not_found(catalog: CatalogBuilder) -> None:
+    """A host can refuse a file that is there, so no message says that it does not exist."""
+    root = _nested(catalog)
+    report = _check_url(root, DirFetcher(root, broken={"sector-1/AGENTS.md"}), live=False)
+    found = {f.rule_id: f for f in report.findings if f.rule_id.startswith("PTL-FIL")}
+    assert set(found) == {"PTL-FIL-001", "PTL-FIL-002"}
+    for finding in found.values():
+        assert "rashid did not find" in finding.message
+        assert finding.fix_hint == "create sector-1/AGENTS.md, or make sure that rashid can read it"
 
 
 def test_url_mode_reports_a_capped_crawl(catalog: CatalogBuilder) -> None:
@@ -682,7 +693,9 @@ def test_url_mode_reports_a_capped_crawl(catalog: CatalogBuilder) -> None:
     root = catalog.write()
     report = _check_url(root, max_documents=3, live=False)
     notes = [f for f in report.findings if f.rule_id == GEN_PARTIAL_TREE]
-    assert any("stopped at 3 documents" in f.message for f in notes)
+    assert [f.severity for f in notes if "stopped at 3 documents" in f.message] == [
+        Severity.WARNING
+    ]
 
 
 def test_url_mode_accepts_the_directory_url(catalog: CatalogBuilder) -> None:
