@@ -6,6 +6,7 @@ import contextlib
 import glob as globmodule
 import math
 import re
+from http import HTTPStatus
 from pathlib import Path
 from typing import Any
 
@@ -90,6 +91,22 @@ class AssetFiles:
                     height, width = overview.height, overview.width
             shapes.append((height, width))
         return shapes
+
+    def reaches(self, position: int) -> bool:
+        """Whether the file has a byte at ``position``. A remote file of unknown size is asked for it.
+
+        The length that a HEAD states can be that of a compressed answer.
+        """
+        size = self.located.size
+        if size is None and self.located.is_remote:
+            try:
+                url = self.located.source
+                return bool(_store.get_range(url, position, position + 1, or_whole=False))
+            except _store.StoreError as exc:
+                if exc.status == HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE:
+                    return False
+                raise
+        return position < (Path(self.located.source).stat().st_size if size is None else size)
 
     def close(self) -> None:
         # One close that raises must not leave the other handles open.

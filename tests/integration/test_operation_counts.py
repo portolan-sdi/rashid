@@ -5,17 +5,19 @@ Each run follows a warm-up run, so one-time schema parsing cannot make counts de
 
 from __future__ import annotations
 
+import shutil
 import sys
 import tracemalloc
 from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 import rashid_core
 from rashid_core import _trace
-from rashid_core.model import Finding
+from rashid_core.model import Finding, Severity
 from tests import scenarios
 from tests._https import DOCUMENT_SUFFIXES, Seen, ServedTree
 
@@ -118,15 +120,61 @@ def test_remote_data_requests_per_asset(cache_dir: Path) -> None:
     expected: Counter[tuple[str, str]] = Counter({("GET", "/layers/thumbnail.png"): 1})
     for i in range(2):
         for name in (f"points-{i:03d}/data.parquet", f"raster-{i:03d}/data.tif"):
-            # One HEAD for the size, one GET streaming the whole object for
-            # the checksum, and one range GET for the footer or the header.
+            # One HEAD for the size, one GET for the checksum, one for the footer or the header, and
+            # for a raster, one for the last byte of its last block.
             expected[("HEAD", f"/layers/{name}")] = 1
-            expected[("GET", f"/layers/{name}")] = 2
+            expected[("GET", f"/layers/{name}")] = 3 if name.endswith(".tif") else 2
         # GDAL 3.11 reads an ArcGIS raster attribute table from a .vat.dbf
         # sidecar, and offers no option to skip the lookup.
         if tuple(int(n) for n in rasterio.__gdal_version__.split(".")[:2]) >= (3, 11):
             expected[("HEAD", f"/layers/raster-{i:03d}/data.tif.vat.dbf")] = 1
     assert per_request == expected
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="GDAL's Schannel backend cannot check revocation for the local trustme CA certificates",
+)
+def test_a_remote_cog_cut_off_part_way_is_an_error(cache_dir: Path, tmp_path: Path) -> None:
+    pytest.importorskip("pyarrow")
+    pytest.importorskip("rasterio")
+    root = tmp_path / "catalog"
+    shutil.copytree(scenarios.cached("data", "small", cache_dir=cache_dir), root)
+    raster = root / "layers" / "raster-000" / "data.tif"
+    raster.write_bytes(raster.read_bytes()[:-1024])
+    with scenarios._remote_data(root) as target:
+        findings = rashid_core.validate(target.location, options=target.options).findings
+    cut = [f for f in findings if f.rule_id == "PTL-DAT-004"]
+    assert [(f.object_id, f.severity) for f in cut] == [("raster-000", Severity.ERROR)]
+    assert "cut short" in cut[0].message
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="GDAL's Schannel backend cannot check revocation for the local trustme CA certificates",
+)
+def test_a_huge_sparse_remote_raster_costs_few_requests(tmp_path: Path) -> None:
+    """Its block index has 152,881 entries, and only the first lists a block."""
+    pytest.importorskip("pyarrow")
+    np, rasterio = pytest.importorskip("numpy"), pytest.importorskip("rasterio")
+    from rashid_core.data.formats import checks, raster
+    from rashid_core.data.formats._files import AssetFiles
+    from rashid_core.data.reader import Locator
+
+    shape: dict[str, Any] = {"height": 200_000, "width": 200_000, "count": 1, "dtype": "uint8"}
+    tiles = {"tiled": True, "blockxsize": 512, "blockysize": 512, "SPARSE_OK": True}
+    with rasterio.open(tmp_path / "a.tif", "w", **shape, **tiles) as out:
+        out.write(np.ones((1, 512, 512), "uint8"), window=((0, 512), (0, 512)))
+    with scenarios._remote_data(tmp_path) as target:
+        located = Locator(is_remote=True, source=target.server.url("a.tif"))
+        with rasterio.Env(**checks._REMOTE_GDAL), AssetFiles(located) as files:
+            found = raster.check_raster("data", {}, located, files)
+        gets = [seen for seen in target.server.seen() if seen.method == "GET"]
+    assert not [d for d in found if "cut short" in d.message or "index" in d.message]
+    assert not [d for d in found if "could not" in d.message]
+    assert 1 <= len(gets) <= 4
+    ranges = [seen.headers["range"].removeprefix("bytes=").split("-") for seen in gets]
+    assert sum(int(last) - int(first) for first, last in ranges) < 512 * 512  # no image block
 
 
 def test_remote_data_reads_in_parallel(cache_dir: Path) -> None:

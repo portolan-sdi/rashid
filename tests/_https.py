@@ -136,8 +136,10 @@ class _Handler(BaseHTTPRequestHandler):
         if byte_range and route.honor_range and status == 200:
             first, last = byte_range.removeprefix("bytes=").split("-")
             start, end = int(first), min(int(last), len(body) - 1)
-            headers["Content-Range"] = f"bytes {start}-{end}/{len(body)}"
-            body, status = body[start : end + 1], 206
+            total = len(body)
+            served = f"{start}-{end}" if start < total else "*"
+            headers["Content-Range"] = f"bytes {served}/{total}"
+            body, status = body[start : end + 1], 206 if start < total else 416
         self.send_response(status)
         for name, value in headers.items():
             self.send_header(name, value)

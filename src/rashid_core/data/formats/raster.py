@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 import contextlib
+import itertools
+import math
 import re
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from fractions import Fraction
 from typing import Any
 
+import numpy as np
 import rasterio
 from pyproj import CRS
 from rasterio.enums import ColorInterp, MaskFlags
+from rasterio.windows import Window
 from rio_cogeo.cogeo import cog_validate
 
 from rashid_core import _trace
+from rashid_core._href import containment_href
 from rashid_core._media import is_overview_asset
 from rashid_core._stac import (
     SENTINEL_MAGNITUDE,
@@ -89,12 +94,134 @@ def check_raster(
     # GDAL_PAM_ENABLED=NO ignores any .aux.xml sidecar, so only what is
     # embedded in the file counts — as the spec requires.
     with rasterio.Env(GDAL_PAM_ENABLED="NO"):
+        defects.extend(_check_length(key, files))
         defects.extend(_check_cog_stats(key, files))
         defects.extend(_check_overviews(key, files))
         defects.extend(_check_tile_size(key, files))
         defects.extend(_check_class_placement(key, asset, files))
         defects.extend(_check_class_colors(key, asset, files))
     return defects
+
+
+def _check_length(key: str, files: AssetFiles) -> list[DataDefect]:
+    """A COG MUST hold every block it lists (PORTO-FMT-023); ``cog_validate`` compares no sizes.
+
+    Reads the block index, or its end when remote. Bytes past the image, such as a mask, go unchecked.
+    """
+    try:
+        src = files.raster()
+        if src.driver != "GTiff":
+            return []  # not a TIFF: cog_validate reports it
+        partial = files.located.is_remote and _block_count(src) > _REMOTE_INDEX_ENTRIES
+        entries = itertools.islice(_block_ends(src), _REMOTE_INDEX_ENTRIES if partial else None)
+        end = _last_block_end(src, entries)
+    except Exception as exc:
+        return [
+            _length_defect(
+                key, Severity.INFO, f"block index could not be read ({_reason(exc, files)})"
+            )
+        ]
+    if end is None:  # past the limit, entries remain that may still list a block
+        return [] if partial else _check_empty_index(key, src, files)
+    try:
+        complete = files.reaches(end - 1)
+    except OSError as exc:
+        detail = f"last image block could not be read ({_reason(exc, files)})"
+        return [_length_defect(key, Severity.INFO, detail)]
+    detail = f"is cut short: the file ends before its last image block, which ends at byte {end}"
+    return [] if complete else [_length_defect(key, Severity.ERROR, detail)]
+
+
+# GDAL requests 2,048 entries or more at once, and a sparse raster can have millions.
+_REMOTE_INDEX_ENTRIES = 4096
+
+
+def _last_block_end(src: Any, entries: Iterable[int | None]) -> int | None:
+    """Where the last block of the full-resolution image ends; None when no entry lists one.
+
+    The GDAL ghost area can state the block order. Without it, every one of ``entries`` is read.
+    """
+    ends = (end for end in entries if end is not None)
+    ghost = src.get_tag_item("GDAL_STRUCTURAL_METADATA", "TIFF") or ""
+    return next(ends, None) if "BLOCK_ORDER=ROW_MAJOR" in ghost else max(ends, default=None)
+
+
+def _block_count(src: Any) -> int:
+    height, width = src.block_shapes[0]
+    bands = 1 if src.tags(ns="IMAGE_STRUCTURE").get("INTERLEAVE") == "PIXEL" else src.count
+    return int(math.ceil(src.height / height) * math.ceil(src.width / width) * bands)
+
+
+def _block_ends(src: Any) -> Iterator[int | None]:
+    """Where each block ends, from the last one in COG order; None for a sparse block."""
+    height, width = src.block_shapes[0]
+    layout = src.tags(ns="IMAGE_STRUCTURE").get("INTERLEAVE")
+    bands = [1] if layout == "PIXEL" else range(src.count, 0, -1)  # one block holds all bands
+    rows = range(math.ceil(src.height / height) - 1, -1, -1)
+    columns = range(math.ceil(src.width / width) - 1, -1, -1)
+    blocks = (
+        ((band, row, column) for row in rows for column in columns for band in bands)
+        if layout == "TILE"
+        else ((band, row, column) for band in bands for row in rows for column in columns)
+    )
+    for band, row, column in blocks:
+        where = f"{column}_{row}"
+        offset = src.get_tag_item(f"BLOCK_OFFSET_{where}", "TIFF", bidx=band)
+        size = offset and src.get_tag_item(f"BLOCK_SIZE_{where}", "TIFF", bidx=band)
+        yield int(offset) + int(size) if size else None
+
+
+def _block_bytes(src: Any) -> int:
+    """The size of the largest decoded block, which holds all bands when they share it."""
+    sizes = [
+        math.prod(shape) * np.dtype(_COMPLEX_INTEGER.get(dtype, dtype)).itemsize
+        for shape, dtype in zip(src.block_shapes, src.dtypes, strict=True)
+    ]
+    shared = src.tags(ns="IMAGE_STRUCTURE").get("INTERLEAVE") == "PIXEL"
+    return sum(sizes) if shared else max(sizes)
+
+
+# NumPy has no complex integers, and rasterio reads them as complex floats.
+_COMPLEX_INTEGER = {"complex_int16": "complex64"}
+
+# One raster takes at most 256 MiB beside GDAL's block cache. GDAL holds a block and a copy of it
+# for the bands, of the base and of one overview, and the comparison needs the rest.
+_MAX_BLOCK_BYTES = 2**28 // 5
+_TOO_LARGE = "blocks too large to decode in 256 MiB of memory"
+
+
+def _check_empty_index(key: str, src: Any, files: AssetFiles) -> list[DataDefect]:
+    """A file that lists no block is wholly sparse, or its index is past the cut.
+
+    GDAL fills a sparse block, and cannot read a block whose index entry it cannot load.
+    """
+    if _block_bytes(src) > _MAX_BLOCK_BYTES:
+        detail = f"block index was not checked, because of {_TOO_LARGE}"
+        return [_length_defect(key, Severity.INFO, detail)]
+    try:
+        src.read(1, window=Window(0, 0, 1, 1))
+    except Exception as exc:
+        if files.located.is_remote:  # the network can also be the cause
+            return [
+                _length_defect(
+                    key, Severity.INFO, f"block index could not be read ({_reason(exc, files)})"
+                )
+            ]
+        return [_length_defect(key, Severity.ERROR, "is cut short: its block index is incomplete")]
+    return []
+
+
+def _reason(exc: BaseException, files: AssetFiles) -> str:
+    """What ``exc`` or its cause says, without the query of the asset's URL, which can be secret."""
+    url, text = files.located.source, str(exc.__cause__ or exc)
+    query = url.removeprefix(containment_href(url)) if files.located.is_remote else ""
+    for part in (query, query.rpartition("/")[2]):  # GDAL can name only what follows the last slash
+        text = text.replace(part, "") if part else text
+    return text
+
+
+def _length_defect(key: str, severity: Severity, detail: str) -> DataDefect:
+    return DataDefect(DAT_COG, severity, f"asset '{key}' {detail}", key)
 
 
 _COLOR_HINT = re.compile(r"^[0-9A-Fa-f]{6}$")
