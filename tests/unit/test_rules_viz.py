@@ -228,6 +228,20 @@ def test_declared_columns_without_geometry_mark_tabular(catalog: CatalogBuilder)
     assert findings_for(validate(catalog.write()), "PTL-VIZ-001") == []
 
 
+@pytest.mark.parametrize(
+    ("column_type", "severities"), [("string", []), ("binary", [Severity.ERROR])]
+)
+def test_text_column_with_a_geometry_name_marks_tabular(
+    catalog: CatalogBuilder, column_type: str, severities: list[Severity]
+) -> None:
+    """A source table can name a text column ``geography``; text cannot hold geometry."""
+    asset = default_asset()
+    asset["table:columns"] = [{"name": "geography", "type": column_type}]
+    catalog.collection("health", assets={"data": asset})
+    findings = findings_for(validate(catalog.write()), "PTL-VIZ-001")
+    assert [f.severity for f in findings] == severities
+
+
 @pytest.mark.parametrize("name", ["Shape", "wkb_geometry"])
 def test_wkb_geometry_column_names_mark_geospatial(catalog: CatalogBuilder, name: str) -> None:
     """Esri and GDAL/OGR default geometry column names identify geometry."""

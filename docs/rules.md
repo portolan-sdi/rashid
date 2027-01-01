@@ -82,7 +82,7 @@ The following metadata signals identify a geospatial collection:
 - A `table:primary_geometry` value on the collection or any non-`source` asset.
 - A geometry column in `table:columns` on the collection or any non-`source` asset.
 
-A geometry column has a type that contains `geometry` or `geography`, or one of these names, in any case: `geometry`, `geom`, `geography`, `geog`, `shape`, or a name that starts with `wkb_`. Esri exports use `Shape`, and GDAL/OGR uses `wkb_geometry`.
+A geometry column has a type that contains `geometry` or `geography`, or one of these names, in any case: `geometry`, `geom`, `geography`, `geog`, `shape`, or a name that starts with `wkb_`. Esri exports use `Shape`, and GDAL/OGR uses `wkb_geometry`. A name does not count when the declared type is text, a number, a boolean, a date, or a time, because those types cannot hold geometry. The quoted labels of an `enum` type are text, so `enum('geometry', 'other')` is not a geometry type.
 
 A declared column list without a geometry column identifies a tabular collection. The collection is then exempt from the thumbnail requirement. A binary column, such as type `binary` or `byte_array`, can hold WKB geometry. If the list has one, metadata cannot decide, and the rule reports the uncertainty. Set `table:primary_geometry` to name the geometry column.
 

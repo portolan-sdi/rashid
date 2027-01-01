@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os.path
+import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime
@@ -258,22 +259,84 @@ _GEOMETRY_COLUMN_PREFIX = "wkb_"
 # Parquet binary column, and publishers often declare that physical type.
 _BYTE_COLUMN_TYPES = frozenset({"byte_array", "bytes", "blob", "wkb"})
 
+# Text, number, boolean, and date or time types, as Arrow, SQL engines, and dataframes spell them.
+# None can hold geometry, so a name such as ``geography`` on one is only a label.
+_TEXT_TYPES = (
+    "string utf8 large_string large_str large_utf8 string_view utf8_view str text varchar char character"
+    " nvarchar nchar bpchar varchar2 tinytext mediumtext longtext uuid"
+    " esrifieldtypestring esrifieldtypeguid esrifieldtypeglobalid"
+)
+_NUMBER_TYPES = (
+    "int integer tinyint smallint mediumint bigint hugeint long short"
+    " utinyint usmallint uinteger ubigint uhugeint"
+    " int8 int16 int32 int64 int96 uint8 uint16 uint32 uint64 int2 int4 integer64"
+    " float double real number numeric decimal half_float halffloat float16 float32 float64"
+    " float4 float8 decimal32 decimal64 decimal128 decimal256 bignumeric"
+    " i1 i2 i4 i8 u1 u2 u4 u8 f2 f4 f8"
+    " esrifieldtypeinteger esrifieldtypesmallinteger esrifieldtypebiginteger esrifieldtypeoid"
+    " esrifieldtypedouble esrifieldtypesingle"
+)
+_TIME_TYPES = (
+    "date date32 date64 time timetz time32 time64 timestamp timestamptz datetime datetime64"
+    " timestamp_s timestamp_ms timestamp_ns esrifieldtypedate"
+    " duration interval month_day_nano_interval timedelta64"
+)
+_SCALAR_COLUMN_TYPES = frozenset(
+    {
+        *_TEXT_TYPES.split(),
+        *_NUMBER_TYPES.split(),
+        *_TIME_TYPES.split(),
+        "boolean",
+        "bool",
+        "enum",
+        "character varying",
+        "char varying",
+        "double precision",
+        "time with time zone",
+        "time without time zone",
+        "timestamp with time zone",
+        "timestamp without time zone",
+    }
+)
+# A length, the unit of a time, or a pandas backend: ``timestamp[us, tz=UTC]``, ``string[pyarrow]``.
+# Other brackets stay: ``double[2]`` and ``date[]`` are arrays, and an array is not a scalar.
+_TYPE_PARAMETERS = re.compile(
+    r"\([^()]*\)|\[(?:python|pyarrow\w*)\]"
+    r"|\b(date|time|datetime|timestamp|duration|timedelta)(32|64)? ?\[(?! ?\d* ?\])[^\[\]]*\]"
+)
+_DICTIONARY_PREFIX = "dictionary<values="
+# The labels of an enum are free text, at any depth: ``struct(kind enum('geometry', 'other'))``.
+_QUOTED_LABEL = re.compile(r"""("[^"]*")|'[^']*'""")
+
 
 def _column_field(column: dict[str, Any], key: str) -> str:
     return str(column.get(key, "")).strip().casefold()
 
 
+def _is_scalar_type(ctype: str) -> bool:
+    """Whether the whole type is one scalar: ``string`` is, ``linestring`` and ``double[]`` are not.
+
+    An Arrow dictionary is its value type: ``dictionary<values=string, indices=int32, ordered=0>``.
+    """
+    ctype = " ".join(ctype.split())
+    if ctype.startswith(_DICTIONARY_PREFIX):
+        ctype = ctype.removeprefix(_DICTIONARY_PREFIX).rpartition("indices=")[0].rstrip(", ")
+    plain = " ".join(_TYPE_PARAMETERS.sub(r"\1\2", ctype).split())
+    return plain.removesuffix(" unsigned") in _SCALAR_COLUMN_TYPES
+
+
 def names_a_geometry_column(columns: list[dict[str, Any]]) -> bool:
-    """Whether a column is positively a geometry column, by its name or its type."""
+    """Whether a column is positively a geometry column, by its type or its name.
+
+    A name counts unless the declared type is a scalar, which cannot hold geometry.
+    """
     for column in columns:
+        ctype = _QUOTED_LABEL.sub(r"\1", _column_field(column, "type"))
+        if "geometry" in ctype or "geography" in ctype:
+            return True
         name = _column_field(column, "name")
-        ctype = _column_field(column, "type")
-        if (
-            name in _GEOMETRY_COLUMN_NAMES
-            or name.startswith(_GEOMETRY_COLUMN_PREFIX)
-            or "geometry" in ctype
-            or "geography" in ctype
-        ):
+        named = name in _GEOMETRY_COLUMN_NAMES or name.startswith(_GEOMETRY_COLUMN_PREFIX)
+        if named and not _is_scalar_type(ctype):
             return True
     return False
 

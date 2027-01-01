@@ -883,6 +883,8 @@ def test_a_geography_column_is_a_geoparquet_reference(
         # Any binary column can hold WKB, so the list does not exclude geometry.
         ([{"name": "footprint", "type": "binary"}], 0),
         ([{"name": "name", "type": "string"}, {"name": "area", "type": "double"}], 1),
+        # A text column cannot hold geometry, whatever its name.
+        ([{"name": "geography", "type": "string"}], 1),
     ],
 )
 def test_pmtiles_reference_reads_wkb_geometry_columns(
