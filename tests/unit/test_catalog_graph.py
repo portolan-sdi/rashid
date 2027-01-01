@@ -9,6 +9,7 @@ from pathlib import Path, PurePosixPath
 
 import pytest
 
+from rashid_core import ValidationOptions, validate
 from rashid_core.catalog import CatalogGraph, Node
 from tests.conftest import (
     CatalogBuilder,
@@ -125,6 +126,81 @@ def test_enclosing_collection_walks_past_intermediate_catalogs(catalog: CatalogB
     # nothing above these is a collection
     assert graph.enclosing_collection_of(collection) is None
     assert graph.enclosing_collection_of(root) is None
+
+
+@pytest.mark.parametrize("text", ["{not json", '{"type": "collection"}'], ids=["json", "type"])
+def test_two_unreadable_files_in_one_directory_do_not_contain_each_other(
+    catalog: CatalogBuilder, text: str
+) -> None:
+    """Each as the other's parent would make the walk up from an item below it endless."""
+    catalog.collection("roads").item("roads-2024")
+    root = catalog.write()
+    for name in ("catalog.json", "collection.json"):
+        (root / "roads" / name).write_text(text)
+    graph = CatalogGraph.load(root)
+
+    # Asserted before validate, which would hang on a cycle.
+    for name in ("catalog.json", "collection.json"):
+        assert graph.parent_of(graph.nodes[PurePosixPath("roads") / name]) is graph.root
+    item = graph.nodes[PurePosixPath("roads/roads-2024/roads-2024.json")]
+    assert graph.enclosing_collection_of(item) is None
+    report = validate(root, options=ValidationOptions(data=False))
+    assert str(item.path) in {f.path for f in report.findings}
+
+
+@pytest.mark.parametrize(
+    ("item", "beside"),
+    [("catalog.json", "collection.json"), ("collection.json", "catalog.json")],
+)
+def test_an_item_with_a_structural_filename_belongs_to_the_container_beside_it(
+    tmp_path: Path, item: str, beside: str
+) -> None:
+    stac_type = "Catalog" if beside == "catalog.json" else "Collection"
+    graph = CatalogGraph.from_documents(
+        tmp_path,
+        {
+            "catalog.json": {"type": "Catalog"},
+            f"roads/{item}": {"type": "Feature", "stac_version": "1.1.0"},
+            f"roads/{beside}": {"type": stac_type},
+        },
+    )
+    container = graph.nodes[PurePosixPath("roads") / beside]
+    assert graph.parent_of(graph.nodes[PurePosixPath("roads") / item]) is container
+    assert graph.parent_of(container) is graph.root
+
+
+def test_an_object_below_an_item_belongs_to_the_container_above_the_item(tmp_path: Path) -> None:
+    feature = {"type": "Feature", "stac_version": "1.1.0"}
+    graph = CatalogGraph.from_documents(
+        tmp_path,
+        {
+            "roads/collection.json": {"type": "Collection"},
+            "roads/first/collection.json": feature,
+            "roads/first/second/second.json": feature,
+        },
+    )
+    below = graph.nodes[PurePosixPath("roads/first/second/second.json")]
+    assert graph.parent_of(below) is graph.nodes[PurePosixPath("roads/collection.json")]
+
+
+@pytest.mark.parametrize("unreadable", [{"foo": 1}, None], ids=["not-stac", "not-an-object"])
+@pytest.mark.parametrize("name", ["catalog.json", "collection.json"])
+def test_an_unreadable_file_beside_a_container_contains_nothing(
+    tmp_path: Path, name: str, unreadable: object
+) -> None:
+    documents: dict[str, object] = {
+        "catalog.json": {"type": "Catalog"},
+        "roads/catalog.json": {"type": "Catalog"},
+        "roads/collection.json": {"type": "Collection"},
+        "roads/years/catalog.json": {"type": "Catalog"},
+        "roads/years/a/a.json": {"type": "Feature", "stac_version": "1.1.0"},
+        "roads/b/b.json": {"type": "Feature", "stac_version": "1.1.0"},
+    }
+    documents[f"roads/{name}"] = unreadable
+    graph = CatalogGraph.from_documents(tmp_path, documents)
+    ignored = graph.nodes[PurePosixPath("roads") / name]
+    assert ignored.kind == "unknown"
+    assert graph.children_of(ignored) == []
 
 
 def test_items_of_reaches_items_under_an_organizing_catalog(catalog: CatalogBuilder) -> None:

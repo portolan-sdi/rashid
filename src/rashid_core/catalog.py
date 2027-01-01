@@ -27,6 +27,7 @@ from rashid_core._href import (
 Kind = Literal["catalog", "collection", "item", "unknown"]
 
 ROOT_CATALOG = PurePosixPath("catalog.json")
+_STRUCTURAL_NAMES = ("catalog.json", "collection.json")
 
 
 @dataclass
@@ -289,7 +290,7 @@ class CatalogGraph:
         self, rel: PurePosixPath, data: object, parse_error: str | None = None
     ) -> None:
         """Keep one parsed JSON file if it is a STAC object, as :meth:`load` describes."""
-        structural = rel.name in ("catalog.json", "collection.json")
+        structural = rel.name in _STRUCTURAL_NAMES
         if not isinstance(data, dict):
             if structural:
                 self.nodes[rel] = Node(
@@ -381,9 +382,9 @@ class CatalogGraph:
         return True, self.resolve_link(root, relative) if root is not None else None
 
     def parent_of(self, node: Node) -> Node | None:
-        """The object containing ``node``: the nearest ancestor-directory object.
+        """The container of ``node``: the nearest file above it that is not an item.
 
-        An item's search starts at its own directory, a catalog's or collection's one above.
+        An item's search starts in its own directory, every other file's one directory up.
         """
         key = (node.path, node.kind)
         if key not in self._parents:
@@ -394,16 +395,21 @@ class CatalogGraph:
         if node.path == ROOT_CATALOG:
             return None
         start = node.path.parent
-        if node.kind in ("catalog", "collection"):
+        # Not by container kind, because a file that does not parse or has a wrong type has none.
+        if node.kind != "item":
             start = start.parent
         current = start
         while True:
-            for name in ("catalog.json", "collection.json"):
-                candidate = self.nodes.get(current / name)
-                if candidate is None and str(current) == ".":
-                    candidate = self.nodes.get(PurePosixPath(name))
-                if candidate is not None and candidate.path != node.path:
-                    return candidate
+            found = [
+                candidate
+                for name in _STRUCTURAL_NAMES
+                if (candidate := self.nodes.get(current / name)) is not None
+                and candidate.kind != "item"
+                and candidate.path != node.path
+            ]
+            if found:
+                # An unreadable file contains nothing while a readable one is beside it.
+                return min(found, key=lambda container: container.kind == "unknown")
             if str(current) == ".":
                 return None
             current = current.parent
