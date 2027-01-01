@@ -30,7 +30,7 @@ from rashid_core import _store
 class Route:
     """One canned answer. ``length=False`` omits ``Content-Length``; ``latency`` delays the status.
 
-    ``delay`` paces body bytes; the first ``fail_first`` requests (matching ``fail_agent``) get 503.
+    The first ``fail_first`` requests (matching ``fail_agent``) get 503. ``echo_origin`` allows any.
     """
 
     status: int = 200
@@ -42,6 +42,7 @@ class Route:
     latency: float = 0.0
     fail_first: int = 0
     fail_agent: str = ""
+    echo_origin: bool = False  # answer the request's own Origin in Access-Control-Allow-Origin
 
 
 @dataclass
@@ -54,7 +55,7 @@ class Seen:
 class HttpsServer:
     """The routes to answer, and what the server saw.
 
-    ``peak_in_flight`` is peak concurrency over ``counted`` paths; ``ca_pem`` signs the server cert.
+    A route key is a path, or ``METHOD path``. ``peak_in_flight`` is peak concurrency over ``counted`` paths; ``ca_pem`` signs the server cert.
     """
 
     def __init__(self) -> None:
@@ -113,7 +114,12 @@ class _Handler(BaseHTTPRequestHandler):
         params = parse_qs(query)
         if params.get("list-type") == ["2"] and path in self.state.buckets:
             return Route(body=_list_bucket(self.state.buckets[path], params))
-        return self.state.routes.get(self.path, Route(status=404))
+        by_method = self.state.routes.get(f"{self.command} {self.path}")
+        return by_method or self.state.routes.get(self.path, Route(status=404))
+
+    def _headers_of(self, route: Route) -> dict[str, str]:
+        origin = self.headers.get("Origin") if route.echo_origin else None
+        return {**route.headers, **({"Access-Control-Allow-Origin": origin} if origin else {})}
 
     def _respond(self, send_body: bool) -> None:
         self.state.seen.append(
@@ -125,7 +131,7 @@ class _Handler(BaseHTTPRequestHandler):
         body, status = route.body, route.status
         if self.state.take_failure(route, self.headers.get("User-Agent", "")):
             body, status = b"", 503
-        headers = dict(route.headers)
+        headers = self._headers_of(route)
         byte_range = self.headers.get("Range")
         if byte_range and route.honor_range and status == 200:
             first, last = byte_range.removeprefix("bytes=").split("-")

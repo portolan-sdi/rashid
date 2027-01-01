@@ -383,17 +383,6 @@ def test_a_storage_scheme_on_a_parent_names_the_bucket(tmp_path: Path) -> None:
 # --- the bucket region lookup ------------------------------------------------------
 
 
-class _Answer:
-    def __init__(self, headers: dict[str, str]) -> None:
-        self.headers = headers
-
-    def __enter__(self) -> _Answer:
-        return self
-
-    def __exit__(self, *_: object) -> None:
-        return None
-
-
 def _message(**values: str) -> Message:
     message = Message()
     for name, value in values.items():
@@ -404,9 +393,9 @@ def _message(**values: str) -> Message:
 def test_bucket_region_reads_the_header(monkeypatch: pytest.MonkeyPatch) -> None:
     sent: list[tuple[str, str]] = []
 
-    def answer(url: str, method: str, _headers: dict[str, str]) -> _Answer:
+    def answer(url: str, method: str, _headers: dict[str, str]) -> list[_store.Hop]:
         sent.append((method, url))
-        return _Answer({"x-amz-bucket-region": "eu-north-1"})
+        return [_store.Hop(url, None, 200, [("x-amz-bucket-region", "eu-north-1")])]
 
     monkeypatch.setattr(_store, "probe", answer)
     assert _store.bucket_region("my bucket") == "eu-north-1"
@@ -414,10 +403,12 @@ def test_bucket_region_reads_the_header(monkeypatch: pytest.MonkeyPatch) -> None
 
 
 def test_bucket_region_reads_a_denied_answer(monkeypatch: pytest.MonkeyPatch) -> None:
-    def denied(url: str, _method: str, _headers: dict[str, str]) -> None:
-        raise HTTPError(url, 403, "Forbidden", _message(x_amz_bucket_region="us-west-2"), None)
+    denied = HTTPError("", 403, "Forbidden", _message(x_amz_bucket_region="us-west-2"), None)
 
-    monkeypatch.setattr(_store, "probe", denied)
+    def refuse(_request: object, *, timeout: float) -> None:  # noqa: ARG001 - network opener signature
+        raise denied
+
+    monkeypatch.setattr(_store._probe_opener(), "open", refuse)
     assert _store.bucket_region("bkt") == "us-west-2"
 
 
@@ -427,7 +418,7 @@ def test_bucket_region_is_none_without_an_answer(monkeypatch: pytest.MonkeyPatch
 
     monkeypatch.setattr(_store, "probe", unreachable)
     assert _store.bucket_region("bkt") is None
-    monkeypatch.setattr(_store, "probe", lambda *_: _Answer({}))
+    monkeypatch.setattr(_store, "probe", lambda url, *_: [_store.Hop(url, None, 200, [])])
     assert _store.bucket_region("bkt") is None
 
 

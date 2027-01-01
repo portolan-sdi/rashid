@@ -11,6 +11,7 @@ import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import timedelta
 from functools import cache
 from http import HTTPStatus
@@ -20,7 +21,15 @@ from urllib.error import HTTPError
 from urllib.parse import quote
 
 from rashid_core import _trace
-from rashid_core._href import iri_to_uri, is_https_href, object_location
+from rashid_core._href import (
+    has_credentials,
+    iri_to_uri,
+    is_https_href,
+    object_location,
+    off_https_reference,
+    redirect_url,
+    same_origin,
+)
 from rashid_core._http import user_agent
 
 if TYPE_CHECKING:
@@ -129,10 +138,10 @@ def _urllib_can_read(exc: Exception) -> bool:
 # --- the urllib transport ----------------------------------------------------
 
 
-def _build_opener(*, refuse: bool) -> OpenerDirector:
+def _build_opener(*, follow: bool) -> OpenerDirector:
     """A urllib opener with the store's TLS options that never steps off https.
 
-    An off-https redirect raises :class:`StoreError` if ``refuse``, else an ``HTTPError``.
+    With ``follow``, an off-https redirect raises :class:`StoreError`; without, every 3xx is an error.
     """
     import ssl
     from urllib.request import HTTPRedirectHandler, HTTPSHandler, build_opener
@@ -142,37 +151,46 @@ def _build_opener(*, refuse: bool) -> OpenerDirector:
             self, req: Request, fp: Any, code: int, msg: str, headers: Any, newurl: str
         ) -> Request | None:
             if not is_https_href(newurl):
-                if refuse:
-                    raise StoreError(f"redirect to a non-https URL refused: {newurl}", refused=True)
-                return None
+                raise StoreError(f"redirect to a non-https URL refused: {newurl}", refused=True)
             return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+    class _NoRedirects(HTTPRedirectHandler):
+        def http_error_302(self, *_args: Any) -> None:
+            """Leave the answer to urllib's default handler, which raises it."""
+
+        http_error_301 = http_error_303 = http_error_302  # type: ignore[assignment]
+        http_error_307 = http_error_308 = http_error_302  # type: ignore[assignment]
 
     context = ssl.create_default_context()
     if CLIENT_OPTIONS.get("allow_invalid_certificates"):
         context.check_hostname = False
         context.verify_mode = ssl.CERT_NONE
-    return build_opener(_HttpsRedirects(), HTTPSHandler(context=context))
+    return build_opener(
+        _HttpsRedirects() if follow else _NoRedirects(), HTTPSHandler(context=context)
+    )
 
 
 @cache
 def _opener() -> OpenerDirector:
-    return _build_opener(refuse=True)
+    return _build_opener(follow=True)
 
 
 @cache
 def _probe_opener() -> OpenerDirector:
-    """The live prober's urllib opener: the same TLS options, and no step off https.
+    """The probes' urllib opener: the same TLS options, and every redirect is an answer."""
+    return _build_opener(follow=False)
 
-    An off-https redirect is the answer, raised as an ``HTTPError`` with status and ``Location``.
+
+def _request(
+    url: str, method: str, headers: dict[str, str] | None, *, exact: bool = False
+) -> Request:
+    """Build every urllib request with the shared agent and HTTPS policy.
+
+    ``exact`` keeps the escapes of a redirect target, which the server wrote for itself.
     """
-    return _build_opener(refuse=False)
-
-
-def _request(url: str, method: str, headers: dict[str, str] | None) -> Request:
-    """Build every urllib request with the shared agent and HTTPS policy."""
     from urllib.request import Request
 
-    located = _locate(url)
+    located = None if exact else _locate(url)
     if located is not None:
         store, path = located
         # Match obstore's path-segment encoding, including literal sub-delimiters.
@@ -183,12 +201,69 @@ def _request(url: str, method: str, headers: dict[str, str] | None) -> Request:
     return Request(url, method=method, headers={"User-Agent": user_agent(), **(headers or {})})
 
 
-def probe(url: str, method: str, headers: dict[str, str]) -> Any:
-    """Open one probe, preserving HTTP errors and off-HTTPS redirects for the caller.
+# Fetch: the statuses a browser follows, and how many redirects it follows in one chain.
+_REDIRECTS = (301, 302, 303, 307, 308)
+_MAX_REDIRECTS = 20
 
-    Unlike object reads, probes inspect denied responses and do not retry them.
+
+@dataclass(frozen=True)
+class Hop:
+    """One answer of a probe's redirect chain, and the request that got it.
+
+    ``stopped`` says why a browser gives up at this redirect instead of following it.
     """
-    return _probe_opener().open(_request(url, method, headers), timeout=_IDLE.total_seconds())
+
+    url: str
+    origin: str | None  # the Origin header sent
+    status: int
+    headers: list[tuple[str, str]]
+    stopped: str | None = None
+
+
+def _send_probe(request: Request) -> tuple[int, Any]:
+    """The status and headers of one answer; an HTTP error is an answer like any other."""
+    try:
+        with _probe_opener().open(request, timeout=_IDLE.total_seconds()) as response:
+            return response.status, response.headers
+    except HTTPError as exc:
+        with exc:
+            return exc.code, exc.headers
+
+
+def _next_url(url: str, location: str, followed: int) -> tuple[str | None, str | None]:
+    """The URL a browser requests next after a redirect, or why it stops there."""
+    target = redirect_url(url, location)
+    if target is None:
+        return None, "the redirect names no valid https URL"
+    if has_credentials(target):
+        return None, "the redirect names a URL with credentials"
+    if followed >= _MAX_REDIRECTS:
+        return None, f"the chain has more than {_MAX_REDIRECTS} redirects"
+    return target, None
+
+
+def probe(url: str, method: str, headers: dict[str, str], *, exact: bool = False) -> list[Hop]:
+    """Every answer to one probe: each https redirect it followed, then the last one.
+
+    An ``Origin`` becomes ``null`` once the chain changes origin, as Fetch says. Nothing is retried.
+    """
+    hops: list[Hop] = []
+    while True:
+        request = _request(url, method, headers, exact=exact or bool(hops))
+        url = request.full_url  # a relative Location resolves against the URL sent
+        status, answered = _send_probe(request)
+        target, stopped = None, None
+        location = answered.get("location")
+        # A preflight never follows a redirect, and no probe follows one off https.
+        moved = status in _REDIRECTS and method != "OPTIONS" and location is not None
+        if moved and not off_https_reference(location):
+            target, stopped = _next_url(url, location, len(hops))
+        hops.append(Hop(url, headers.get("Origin"), status, list(answered.items()), stopped))
+        if target is None:
+            return hops
+        if "Origin" in headers and not same_origin(url, target):
+            headers = {**headers, "Origin": "null"}
+        url = target
 
 
 def bucket_region(bucket: str) -> str | None:
@@ -199,16 +274,12 @@ def bucket_region(bucket: str) -> str | None:
     url = f"https://s3.amazonaws.com/{quote(bucket, safe='')}"
     _trace.count("http.heads")
     try:
-        with _trace.span("http.head"), probe(url, "HEAD", {}) as response:
-            headers = response.headers
-    except HTTPError as exc:
-        with exc:
-            headers = exc.headers
+        with _trace.span("http.head"):
+            headers = dict(probe(url, "HEAD", {})[-1].headers)
     except OSError as exc:
         log.debug("bucket region of %s: %s", bucket, exc)
         return None
-    region = headers.get("x-amz-bucket-region")
-    return str(region) if region else None
+    return {k.lower(): v for k, v in headers.items()}.get("x-amz-bucket-region") or None
 
 
 def list_objects(
@@ -332,6 +403,15 @@ def _fallback(method: str, url: str, reason: object) -> None:
     log.debug("%s %s: over urllib: %s", method, url, str(reason).splitlines()[0])
 
 
+def content_length(header: str | None) -> int | None:
+    """The byte count a ``Content-Length`` header states; None when it states none.
+
+    ``str.isdigit`` takes characters that ``int`` refuses, and ``int`` refuses very long numbers.
+    """
+    stated = re.fullmatch(r"0*([0-9]{1,19})", header or "")
+    return None if stated is None else int(stated[1])
+
+
 def head_size(url: str) -> int:
     """The ``Content-Length`` a HEAD of ``url`` answers.
 
@@ -355,10 +435,10 @@ def head_size(url: str) -> int:
                     raise error from exc
         _fallback("HEAD", url, "obstore cannot request this path")
         with _urlopen(url, "HEAD") as response:
-            length = response.headers.get("Content-Length")
-        if length is None or not length.isdigit():
+            length = content_length(response.headers.get("Content-Length"))
+        if length is None:
             raise StoreError(f"HEAD {url} returned no Content-Length", refused=True)
-        return int(length)
+        return length
 
 
 def get_range(url: str, start: int, end: int) -> bytes:
