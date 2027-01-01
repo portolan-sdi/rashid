@@ -101,13 +101,13 @@ def expected_links(graph: CatalogGraph, node: Node) -> tuple[ExpectedLink, ...]:
         return ()
     targets = list(required_link_targets(graph, node).items())
     if node.kind in ("catalog", "collection"):
-        root = graph.language_root_of(node)
+        home = graph.language_directory(node.path)
         targets.extend(
             ("item" if child.kind == "item" else "child", child)
             for child in graph.children_of(node)
             if child.kind != "unknown"
             and child.parse_error is None
-            and graph.language_root_of(child) is root
+            and graph.language_directory(child.path) == home
         )
     return tuple(
         ExpectedLink(
@@ -214,6 +214,9 @@ class CatalogGraph:
         default=None, repr=False, compare=False
     )
     _items: dict[PurePosixPath, list[Node]] | None = field(default=None, repr=False, compare=False)
+    _grouping: set[PurePosixPath] = field(
+        default_factory=set, init=False, repr=False, compare=False
+    )
     _organizing: set[PurePosixPath] | None = field(
         default=None, init=False, repr=False, compare=False
     )
@@ -248,6 +251,12 @@ class CatalogGraph:
         default_factory=dict, init=False, repr=False, compare=False
     )
     _linked_items: set[PurePosixPath] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _lost_roots: set[PurePosixPath] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _unparsed: dict[PurePosixPath, set[str]] | None = field(
         default=None, init=False, repr=False, compare=False
     )
 
@@ -304,10 +313,13 @@ class CatalogGraph:
 
         A node outside any translation tree answers with the catalog's own root.
         """
+        return self._language_root_at(node.path)
+
+    def _language_root_at(self, path: PurePosixPath) -> Node | None:
         best: Node | None = None
         for translation in self.translation_roots():
             prefix = translation.path.parent
-            if not _is_within(node.path, prefix):
+            if not _is_within(path, prefix):
                 continue
             if best is None or len(prefix.parts) > len(best.path.parent.parts):
                 best = translation
@@ -619,15 +631,70 @@ class CatalogGraph:
 
     def _is_unread(self, path: PurePosixPath) -> bool:
         """True for a lost document, and for one below a lost container, which no crawl can reach."""
-        if not self.unread or self.file_exists(path):
+        if (self.base_url is None and not self.unread) or self.file_exists(path):
             return False
         if path in self.absent or crawl_mirror_path(path.as_posix()) is None:
             return False  # The host answered, or the href names a path that no crawl reads.
         return path.name.endswith(".json") and (path in self.unread or self.is_below_lost(path))
 
     def is_below_lost(self, path: PurePosixPath) -> bool:
-        """True when a container at or above this path was not read, so the real parent is unknown."""
-        return bool(self.unread) and any(self._lost_containers(above) for above in path.parents)
+        """True when a container above this path, in its language tree, was not read or parsed."""
+        return any(
+            self._unparsed_names(up) or self._lost_containers(up)
+            for up in self._language_parents(path)
+        )
+
+    def has_lost_collection(self, node: Node) -> bool:
+        """True when a nearer collection than the known one can enclose ``node``, and was not read."""
+        known = self.enclosing_collection_of(node)
+        for above in self._language_parents(node.path):
+            if known is not None and above == known.path.parent:
+                return False
+            names = self._unparsed_names(above)
+            # The walk of a local tree finds each collection below a catalog that does not parse.
+            lost = bool(names) if self.base_url is not None else "collection.json" in names
+            if lost or self._lost_containers(above):
+                return True
+        return False
+
+    def may_belong_beside(self, container: Node, child: Node) -> bool:
+        """True when the file beside ``container`` does not parse and can hold ``child`` instead."""
+        names = self._unparsed_names(container.path.parent) - {container.path.name}
+        if not names:
+            return False
+        organizer = child.kind == "catalog" and self._organizes_items(child)
+        groups = child.path.parent in self._grouping
+        # A lost item makes an organizer of a catalog, and a lost collection makes it a group.
+        unsure = not groups and self.is_incomplete(child, containers=organizer)
+        if child.kind == "catalog" and unsure:
+            return bool(names)  # The file that it lost can be an item or a collection.
+        wanted = "collection.json" if self.is_item(child) or organizer else "catalog.json"
+        return wanted in names
+
+    def _unparsed_names(self, directory: PurePosixPath) -> set[str]:
+        """The names of the catalog and collection files in a directory that do not parse."""
+        if self._unparsed is None:
+            unparsed: dict[PurePosixPath, set[str]] = {}
+            for node in self.nodes.values():
+                if node.parse_error is not None and self._is_container(node.path):
+                    unparsed.setdefault(node.path.parent, set()).add(node.path.name)
+            self._unparsed = unparsed
+        return self._unparsed.get(directory, set())
+
+    def is_below_unread(self, path: PurePosixPath) -> bool:
+        """True when a container above this path, in its language tree, was not read."""
+        return any(map(self._lost_containers, self._language_parents(path)))
+
+    def _language_parents(self, path: PurePosixPath) -> list[PurePosixPath]:
+        """The directories above a path, to the root of its language tree."""
+        top = self.language_directory(path)
+        return [above for above in path.parents if _is_within(above, top)]
+
+    def language_directory(self, path: PurePosixPath) -> PurePosixPath:
+        """The directory of the language tree that holds a path, also when its root was lost."""
+        root = self._language_root_at(path)
+        tops = [root.path.parent] if root is not None else [PurePosixPath(".")]
+        return max([*tops, *self.lost_translations(path)], key=lambda top: len(top.parts))
 
     def _lost_containers(self, directory: PurePosixPath) -> bool:
         """True for the directory of a lost catalog or collection, and not of an item with its name."""
@@ -636,6 +703,10 @@ class CatalogGraph:
         if self._lost is None:
             self._lost = {path.parent for path in self.unread if self._is_container(path)}
         return directory in self._lost
+
+    def is_item(self, node: Node) -> bool:
+        """True for an item, also when its file does not parse."""
+        return node.kind == "item" or node.path in self._failed_items
 
     def _is_container(self, path: PurePosixPath) -> bool:
         """True for a file with the name of a catalog or a collection that no ``item`` link names."""
@@ -655,6 +726,11 @@ class CatalogGraph:
 
     def lost_translations(self, path: PurePosixPath) -> set[PurePosixPath]:
         """The directories above ``path`` of translation roots that were not read or parsed."""
+        if self._lost_roots is None:
+            self._lost_roots = self._find_lost_translations()
+        return {top for top in self._lost_roots if _is_within(path, top)}
+
+    def _find_lost_translations(self) -> set[PurePosixPath]:
         root = self.root
         found: set[PurePosixPath] = set()
         for link in _links(root) if root is not None else ():
@@ -668,7 +744,7 @@ class CatalogGraph:
                 continue
             node = self.nodes.get(target)
             lost = target in self.unread or (node is not None and node.parse_error is not None)
-            if lost and _is_within(path, target.parent):
+            if lost and self._is_container(target):
                 found.add(target.parent)
         return found
 
@@ -683,7 +759,7 @@ class CatalogGraph:
             for path in self.unread | unparsed | (self._unclear - self.nodes.keys()):
                 if path.name.endswith(".json"):
                     structural = self._is_container(path)
-                    for above in (a for a in path.parents if a in self.dir_listing):
+                    for above in self.dir_listing.keys() & self._language_parents(path):
                         below[above] = below.get(above, False) or structural
             self._incomplete = below
         found = self._incomplete.get(node.path.parent)
@@ -704,7 +780,7 @@ class CatalogGraph:
             return None
         start = node.path.parent
         # Not by container kind, because a file that does not parse or has a wrong type has none.
-        is_item = node.kind == "item" or node.path in self._failed_items
+        is_item = self.is_item(node)
         if not is_item:
             start = start.parent
         current = start
@@ -723,12 +799,14 @@ class CatalogGraph:
                 return next((n for n in found if self._links_to(n, node)), None)
             if len(found) > 1:
                 # An unreadable file contains nothing while a readable one is beside it.
-                wanted = (
-                    "collection"
-                    if is_item or (node.kind == "catalog" and self._organizes_items(node))
-                    else "catalog"
-                )
-                if node.kind == "catalog" and self.is_incomplete(node):
+                organizes = node.kind == "catalog" and self._organizes_items(node)
+                wanted = "collection" if is_item or organizes else "catalog"
+                # A collection below a catalog shows that the catalog organizes no items.
+                if (
+                    node.kind == "catalog"
+                    and self.is_incomplete(node, containers=organizes)
+                    and node.path.parent not in self._grouping
+                ):
                     # What it organizes is unknown, so the object that links it decides.
                     linking = [n.kind for n in found if self._links_to(n, node)]
                     wanted = linking[0] if len(linking) == 1 else wanted
@@ -768,18 +846,15 @@ class CatalogGraph:
         """
         if self._organizing is None:
             # Built aside and assigned whole, as in children_of.
-            self._organizing = self._directories_above("item") - self._directories_above(
-                "collection"
-            )
+            self._grouping = self._directories_above("collection")
+            self._organizing = self._directories_above("item") - self._grouping
         return catalog.path.parent in self._organizing
 
     def _directories_above(self, kind: Kind) -> set[PurePosixPath]:
         """Every directory that holds a node of ``kind`` from its own language tree, at any depth."""
         found: set[PurePosixPath] = set()
-        for node in self.iter(kind):
-            root = self.language_root_of(node)
-            top = root.path.parent if root is not None else PurePosixPath(".")
-            found.update(above for above in node.path.parents if _is_within(above, top))
+        for node in filter(self.is_item, self.iter()) if kind == "item" else self.iter(kind):
+            found.update(self._language_parents(node.path))
         return found
 
     def enclosing_collection_of(self, node: Node) -> Node | None:
@@ -787,9 +862,9 @@ class CatalogGraph:
 
         A collection beside a catalog on the way up counts. The walk stays in one language tree.
         """
-        home = self.language_root_of(node)
+        home = self.language_directory(node.path)
         current = self.parent_of(node)
-        while current is not None and self.language_root_of(current) is home:
+        while current is not None and self.language_directory(current.path) == home:
             for name in _STRUCTURAL_NAMES:
                 found = self.nodes.get(current.path.with_name(name))
                 if found is not None and found.kind == "collection" and found is not node:

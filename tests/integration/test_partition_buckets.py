@@ -410,6 +410,15 @@ def test_a_bucket_below_a_catalog_that_was_not_read_is_not_listed(
     assert "was not read" in access.message
 
 
+def test_an_unparseable_collection_beside_the_root_hides_no_bucket(tmp_path: Path) -> None:
+    catalog = CatalogBuilder(tmp_path)
+    catalog.collection("buildings", **{"partition:glob": "s3://bkt/parts/*.parquet"})
+    root = catalog.write()
+    (root / "collection.json").write_text("{", encoding="utf-8")
+    graph = CatalogGraph.load(root)
+    assert not partitions._is_cut_off(next(graph.iter("collection")), graph)
+
+
 # --- the bucket region lookup ------------------------------------------------------
 
 

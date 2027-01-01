@@ -96,8 +96,8 @@ def _nearest_collection_above(graph: CatalogGraph, node: Node) -> Node | None:
     for directory in _directories_above(node):
         for found in _files_in(graph, directory):
             if found.kind == "collection" and found is not node:
-                same_tree = graph.language_root_of(found) is graph.language_root_of(node)
-                return found if same_tree else None
+                homes = {graph.language_directory(one.path) for one in (found, node)}
+                return found if len(homes) == 1 else None
     return None
 
 

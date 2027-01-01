@@ -173,7 +173,9 @@ class DeclaredColumns:
         shared = _shared_declaration(self.node)
         in_path = self._path_keys()
         # A lost container above can declare a partition key, which is a column only in the path.
-        certain = self.graph is None or not self.graph.is_below_lost(self.node.path)
+        certain = self.node.kind == "collection" or not (
+            self.graph and self.graph.has_lost_collection(self.node)
+        )
         found: list[DataDefect] = []
         columns: list[_File] = []  # the files that the shared list describes
         geometry: list[_File] = []  # the files that the shared primary geometry describes

@@ -619,7 +619,7 @@ class PMTilesDataRule(Rule):
         if node.kind == "item":
             # Collection checks visit their own items; retain orphan diagnostics.
             if graph.enclosing_collection_of(node) is None:
-                yield from self._check_assets(node, graph.is_below_lost(node.path))
+                yield from self._check_assets(node, graph.has_lost_collection(node))
             return
         reference = _has_geoparquet_reference(node, graph) or graph.is_incomplete(node)
         for owner in [node, *graph.items_of(node)]:

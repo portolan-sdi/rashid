@@ -113,6 +113,21 @@ def test_a_lost_collection_can_explain_a_key_that_no_list_has(tmp_path: Path, ow
         assert [f for f in validate_data(graph) if f.rule_id == DAT_COLUMN_SCHEMA] == []
 
 
+@pytest.mark.parametrize("name", ["catalog.json", "p/collection.json"])
+def test_only_a_nearer_collection_can_declare_the_key_of_an_item(tmp_path: Path, name: str) -> None:
+    columns = table_columns(_columns(**_GEO, gone="string"))
+    asset = _asset("data.parquet", **columns)
+    catalog = CatalogBuilder(tmp_path)
+    catalog.collection("roads", assets={}).item("p", assets={"d": asset})
+    catalog.write()
+    assets.write_geoparquet(tmp_path / "roads" / "p" / "data.parquet")
+    (tmp_path / "roads" / name).write_text("{", encoding="utf-8")
+    found = [
+        f for f in validate_data(CatalogGraph.load(tmp_path)) if f.rule_id == DAT_COLUMN_SCHEMA
+    ]
+    assert len(found) == (name == "catalog.json")
+
+
 def test_a_lost_catalog_can_hold_items_that_the_shared_list_describes(tmp_path: Path) -> None:
     root = _vector(tmp_path, **{"table:columns": _columns(**_GEO, gone="string")})
     for lost in (False, True):

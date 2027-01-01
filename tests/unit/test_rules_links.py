@@ -954,3 +954,22 @@ def test_many_absolute_links_read_the_self_link_once(
     monkeypatch.setattr("rashid_core.catalog.self_link_base", counted)
     validate(root, options=ValidationOptions(data=False))
     assert len(reads) < 10
+
+
+@pytest.mark.parametrize("parsed", [True, False])
+def test_a_group_with_items_and_a_failed_collection_can_belong_to_the_failed_catalog(
+    catalog: CatalogBuilder, parsed: bool
+) -> None:
+    catalog.collection("roads").item("seg")
+    catalog.subcatalog("roads/2024")
+    root = catalog.write()
+    roads = root / "roads"
+    (roads / "seg").rename(roads / "2024" / "seg")
+    (roads / "catalog.json").write_text("{", encoding="utf-8")
+    mutate_json(roads / "collection.json", lambda data: data.update(links=[]))
+    if not parsed:
+        (roads / "2024" / "x").mkdir()
+        (roads / "2024" / "x" / "collection.json").write_text("{", encoding="utf-8")
+    found = [f.message for f in findings_for(validate(root), "PTL-LNK-002")]
+    missing = "contained object 'roads/2024/catalog.json' has no child link"
+    assert (missing in found) is parsed

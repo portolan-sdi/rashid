@@ -30,7 +30,14 @@ class SubcatalogFanoutRule(Rule):
     kinds = ("catalog", "collection")
 
     def check(self, node: Node, graph: CatalogGraph) -> Iterable[Finding]:
-        ungrouped = [child for child in graph.children_of(node) if child.kind != "catalog"]
+        home = graph.language_directory(node.path)
+        children = [
+            child
+            for child in graph.children_of(node)
+            if not graph.may_belong_beside(node, child)
+            and graph.language_directory(child.path) == home
+        ]
+        ungrouped = [c for c in children if c.kind == "collection" or graph.is_item(c)]
         if len(ungrouped) < _FANOUT_THRESHOLD:
             return
         yield self.finding(

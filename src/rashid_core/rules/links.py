@@ -126,6 +126,8 @@ class ChildLinkCompletenessRule(Rule):
         for expected in expected_links(graph, node):
             if expected.rel not in ("child", "item") or expected.target.path in linked:
                 continue
+            if graph.may_belong_beside(node, expected.target):
+                continue
             yield self.finding(
                 node,
                 f"contained object '{expected.target.path}' has no {expected.rel} link",
@@ -213,7 +215,21 @@ def _other_container(node: Node, graph: CatalogGraph, rel: str, href: str) -> No
     shared = container.path.parent == path.parent
     if rel != "root" and shared and path.name in ("catalog.json", "collection.json"):
         return None  # A catalog and a collection can share a directory.
+    lost = rel != "root" and graph.has_lost_collection(node)
+    unread = container.parse_error is not None or lost
+    if unread and node.path.is_relative_to(path.parent):
+        return None  # The crawl followed no link of it, so a nearer container can be unread.
     return container
+
+
+def _is_apart(node: Node, graph: CatalogGraph, rel: str, href: str) -> bool:
+    """True when a document that was not read is no container in a directory above the object."""
+    path = graph.unread_target(node, href) if rel in ("parent", "collection") else None
+    if path is None:
+        return False
+    same_tree = graph.language_directory(path) == graph.language_directory(node.path)
+    container = path.name in ("catalog.json", "collection.json")
+    return not (same_tree and container and node.path.is_relative_to(path.parent))
 
 
 def _wrong_target(node: Node, graph: CatalogGraph, rel: str, target: Node) -> str | None:
@@ -232,8 +248,9 @@ def _wrong_target(node: Node, graph: CatalogGraph, rel: str, target: Node) -> st
     unknown = (
         enclosing is None
         and node.kind == "item"
-        and graph.is_below_lost(node.path)
+        and graph.has_lost_collection(node)
         and node.path.is_relative_to(target.path.parent)
+        and graph.language_directory(node.path) == graph.language_directory(target.path)
     )
     if rel == "collection" and (
         target.kind != "collection" or not (unknown or target is enclosing)
@@ -337,14 +354,18 @@ class LinkResolutionRule(Rule):
                 continue  # The syntax finding above names this exact href.
             judgeable, target = graph.resolve_structural_link(node, href)
             container = None if judgeable else _other_container(node, graph, str(rel), href)
-            if container is not None:
+            apart = container is None and not judgeable and _is_apart(node, graph, str(rel), href)
+            if container is not None or apart:
+                right = (
+                    container.path if container is not None else "a file in a directory above it"
+                )
                 yield self.finding(
                     node,
                     f"link rel:'{rel}' href '{containment_href(href)}' points to the wrong object:"
                     f" the {'root' if rel == 'root' else 'container'} of this object is"
-                    f" {container.path}",
+                    f" {right}",
                     json_pointer=pointer,
-                    fix_hint=f"repoint the href to {container.path}",
+                    fix_hint=f"repoint the href to {right}",
                     actual=containment_href(href),
                 )
             if not judgeable or (target is None and graph.names_other_request(node, href)):

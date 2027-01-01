@@ -147,11 +147,12 @@ def _collections_under(graph: CatalogGraph, catalog: Node) -> list[Node]:
 
     Containment parents sit in shallower directories, so the walk is a tree.
     """
+    home = graph.language_directory(catalog.path)
     found: list[Node] = []
     pending = [catalog]
     while pending:
         for child in graph.children_of(pending.pop()):
-            if graph.language_root_of(child) is not graph.language_root_of(catalog):
+            if graph.language_directory(child.path) != home:
                 continue  # A translation has its own root, with its own updated field.
             if child.kind == "collection":
                 found.append(child)

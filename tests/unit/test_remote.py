@@ -1111,6 +1111,53 @@ def test_an_alternate_that_the_host_does_not_have_is_broken(catalog: CatalogBuil
     assert finding.message.endswith("'./ro/catalog.json' does not resolve to any file")
 
 
+@pytest.mark.parametrize("href", ["../../other/collection.json", "../typo.json"])
+@pytest.mark.parametrize("elsewhere", [None, "parent", "collection"])
+def test_a_link_below_an_unparseable_catalog_is_judged_by_its_path(
+    catalog: CatalogBuilder, elsewhere: str | None, href: str
+) -> None:
+    """The crawl reaches the item through an alternate link, and no link leads to the collection."""
+    root = _nested(catalog)
+    link = {"rel": "alternate", "href": "./sector-1/roads/seg1/seg1.json"}
+    link["type"] = "application/json"
+    mutate_json(root / "catalog.json", lambda data: data["links"].append(link))
+    (root / "sector-1" / "catalog.json").write_text("{", encoding="utf-8")
+    if elsewhere:
+        mutate_json(
+            root / "sector-1" / "roads" / "seg1" / "seg1.json",
+            lambda data: next(k for k in data["links"] if k["rel"] == elsewhere).update(href=href),
+        )
+    report = _check_url(root, live=False)
+    found = [f.path for f in findings_for(report, "PTL-LNK-006")]
+    assert found == ["catalog.json", *(["sector-1/roads/seg1/seg1.json"] if elsewhere else [])]
+
+
+@pytest.mark.parametrize(
+    ("href", "count"), [("../catalog.json", 0), ("../../../gone/catalog.json", 1)]
+)
+def test_an_unparseable_collection_can_hide_the_organizer_of_an_item(
+    catalog: CatalogBuilder, href: str, count: int
+) -> None:
+    """Only the malformed collection links the organizer, so the crawl does not read it."""
+    root = write_organizing_catalog_layout(catalog)
+    add_catalog_beside_collection(root, root / "roads")
+    (root / "roads" / "collection.json").write_text("{", encoding="utf-8")
+    seg = next((root / "roads" / "2024").glob("*/*.json"))
+    name = seg.relative_to(root).as_posix()
+    link = {"rel": "alternate", "href": f"./{name}", "type": "application/json"}
+    mutate_json(root / "catalog.json", lambda data: data["links"].append(link))
+    mutate_json(seg, lambda data: data["links"].append({"rel": "parent", "href": href}))
+    mutate_json(
+        seg,
+        lambda data: data.update(
+            links=[k for k in data["links"] if k["rel"] != "parent" or k["href"] == href][-2:]
+        ),
+    )
+    found = findings_for(_check_url(root, live=False), "PTL-LNK-006")
+    wrong = [f for f in found if f.path == name and "rel:'parent'" in f.message]
+    assert len(wrong) == count
+
+
 def test_a_root_link_to_a_lost_collection_is_wrong(catalog: CatalogBuilder) -> None:
     catalog.collection("roads")
     root = catalog.write()
@@ -1377,6 +1424,29 @@ def test_a_lost_child_does_not_hide_a_missing_child_link(catalog: CatalogBuilder
     assert [f.message for f in found] == [
         "contained object 'found/collection.json' has no child link"
     ]
+
+
+@pytest.mark.parametrize(("lost", "groups"), [(True, False), (False, False), (True, True)])
+def test_a_group_that_lost_its_item_can_belong_to_the_failed_collection(
+    catalog: CatalogBuilder, lost: bool, groups: bool
+) -> None:
+    group_of = catalog.subcatalog("roads").subcatalog("2024")
+    if groups:
+        group_of.collection("streets")
+    root = catalog.write()
+    (root / "roads" / "collection.json").write_text("{", encoding="utf-8")
+    links = [
+        {"rel": "child", "href": "./roads/collection.json", "title": "Roads"},
+        {"rel": "child", "href": "./roads/2024/catalog.json", "title": "2024"},
+    ]
+    mutate_json(root / "catalog.json", lambda data: data["links"].extend(links))
+    mutate_json(root / "roads" / "catalog.json", lambda data: data.update(links=[]))
+    link = {"rel": "item", "href": "./seg.json", "type": "application/geo+json", "title": "S"}
+    group = root / "roads" / "2024" / "catalog.json"
+    mutate_json(group, lambda data: data["links"].extend([link] if lost else []))
+    fetcher = DirFetcher(root, broken={"roads/2024/seg.json"})
+    found = findings_for(_check_url(root, fetcher, live=False), "PTL-LNK-002")
+    assert [f.path for f in found] == ([] if lost and not groups else ["roads/catalog.json"])
 
 
 def test_a_lost_item_does_not_hide_a_mirror_without_a_sync_time(catalog: CatalogBuilder) -> None:

@@ -348,7 +348,7 @@ def _is_cut_off(node: Node, graph: CatalogGraph) -> bool:
         if parent.parse_error is not None:
             return True
         top, parent = parent, graph.parent_of(parent)
-    return graph.is_below_lost(top.path)
+    return graph.is_below_unread(top.path)
 
 
 def _evenly_spaced(items: list[_T], count: int) -> list[_T]:
