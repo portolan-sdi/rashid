@@ -24,6 +24,7 @@ from rashid_core.catalog import CatalogGraph, Node
 from rashid_core.data._results import DataDefect, DataResults
 from rashid_core.data.checks import check_asset, check_collection_column_descriptions
 from rashid_core.data.formats._files import AssetFiles
+from rashid_core.data.formats.columns import DeclaredColumns
 from rashid_core.data.formats.geoparquet import (
     check_geoparquet,
     check_tabular,
@@ -43,6 +44,7 @@ from rashid_core.data.formats.spatial import (
     declared_epsg,
     epsg_defect,
     geo_from_pmtiles,
+    horizontal_code,
     unreadable_spatial_metadata,
     wgs84_bounds,
 )
@@ -74,6 +76,7 @@ def check_node(
     results = DataResults()
     bounds: list[Wgs84Bounds] = []
     extent_complete = True
+    columns = DeclaredColumns(node, graph)
     collection, partitions = check_partitions(node, reader, graph)
     results.extend(collection)
     for defects, total in partitions:
@@ -95,24 +98,26 @@ def check_node(
         log.debug("data: %s asset %r: %s", node.path, key, declared)
         with _trace.span("data.asset"):
             defects, actual, complete = _check_asset(
-                node, key=key, asset=asset, reader=reader, graph=graph
+                columns, key=key, asset=asset, reader=reader, graph=graph
             )
             results.extend(defects)
             extent_complete = extent_complete and complete
             if actual is not None:
                 bounds.append(actual)
+    results.extend(columns.defects())
     results.extend(check_collection_extent(node, bounds, complete=extent_complete))
     return results.build()
 
 
 def _check_asset(
-    node: Node,
+    columns: DeclaredColumns,
     *,
     key: str,
     asset: dict[str, Any],
     reader: AssetReader,
     graph: CatalogGraph | None = None,
 ) -> tuple[list[DataDefect], Wgs84Bounds | None, bool]:
+    node = columns.node
     # An s3 href is read through its https alternate (PORTO-CORE-087); with
     # none, the bytes are unreachable and validate_data lists the asset.
     href = read_target(asset) or asset["href"]
@@ -147,6 +152,7 @@ def _check_asset(
             defects.extend(check_geoparquet(key, files))
             defects.extend(check_tabular(node, key, asset, files))
             defects.extend(check_vector_columns(node, key, asset, files))
+            columns.add(key, asset, files)
         if expected in {"parquet", "tiff", "pmtiles"}:
             consistency, bounds, complete = _check_consistency(
                 node, key=key, asset=asset, expected=expected, files=files
@@ -171,9 +177,12 @@ def _check_consistency(
         return [], None, expected == "parquet"
 
     defects: list[DataDefect] = []
-    epsg_claim = declared_epsg(node, asset)
-    if epsg_claim is not None and geo.epsg is not None and epsg_claim.value != geo.epsg:
-        defects.append(epsg_defect(node, key, epsg_claim, geo.epsg))
+    # A PMTiles header gives its bounds in degrees, not the CRS of the tiles.
+    if expected != "pmtiles" and geo.epsg is not None:
+        for claim in declared_epsg(node, asset):
+            if claim.value != geo.epsg and claim.value != horizontal_code(geo):
+                defects.append(epsg_defect(node, key, claim, geo.epsg))
+                break
 
     bbox_claim = declared_bbox(node)
     bounds = wgs84_bounds(geo)

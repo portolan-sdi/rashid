@@ -9,7 +9,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
 
-from rashid_core import ValidationOptions
+from rashid_core import ValidationOptions, ids
 
 
 class Target(NamedTuple):
@@ -24,7 +24,9 @@ Breaker = Callable[[Path], ValidationOptions | Target | None]
 BREAKERS: dict[str, Breaker] = {}
 
 #: Check IDs no catalog contents can trigger, each with the reason.
-UNBREAKABLE: dict[str, str] = {}
+UNBREAKABLE: dict[str, str] = {
+    ids.DAT_STORAGE_SCHEME: "it needs a 404 from Amazon S3; test_partition_buckets.py covers it",
+}
 
 
 def breaks(check_id: str) -> Callable[[Breaker], Breaker]:

@@ -320,6 +320,12 @@ def _undocumented_vector(root: Path) -> ValidationOptions:
     return _LEAN
 
 
+@breaks(ids.DAT_COLUMN_SCHEMA)
+def _stale_column(root: Path) -> ValidationOptions:
+    mutate_json(_vector(root), lambda d: d["table:columns"][1].update(name="stale"))
+    return _LEAN
+
+
 @breaks(ids.DAT_OVERVIEW_FORMAT)
 def _single_band_overview(root: Path) -> ValidationOptions:
     directory = collection_of(root, "raster")
@@ -358,6 +364,7 @@ _GEOPARQUET_REWRITES: dict[str, dict[str, Any]] = {
     ids.DAT_ROWGROUP_STATS: {"covering": False},
     ids.DAT_ROWGROUP_SIZE: {"points": assets.ordered_points(150_001), "row_group_size": 200_000},
     ids.DAT_GEOPARQUET_VERSION: {"version": "1.0.0"},
+    ids.DAT_GEO_BBOX: {"geo_column": {"bbox": [14.0, 50.0, 16.0, 52.0]}},
 }
 _COG_REWRITES: dict[str, Any] = {
     ids.DAT_COG: assets.write_plain_tiff,

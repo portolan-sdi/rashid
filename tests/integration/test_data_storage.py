@@ -1342,13 +1342,19 @@ def test_unreadable_raster_is_left_to_the_cog_check(tmp_path: Path) -> None:
 # --- partition schema consistency (PTL-DAT-014) ------------------------------
 
 
+_PARTITION_COLUMNS = [
+    {"name": name, "description": "The column of the same name."}
+    for name in ("geometry", "value", "bbox")
+]
+
+
 def _partitioned_collection(directory: Path, glob: str = "parts/*.parquet") -> Node:
     return Node(
         path=PurePosixPath("buildings/collection.json"),
         abs_path=directory / "collection.json",
         kind="collection",
         id="buildings",
-        data={"type": "Collection", "partition:glob": glob, "table:columns": _COLUMNS},
+        data={"type": "Collection", "partition:glob": glob, "table:columns": _PARTITION_COLUMNS},
     )
 
 

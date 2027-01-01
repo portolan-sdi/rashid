@@ -77,6 +77,7 @@ from rashid_core.rules.links import (
     StructuralLinkTypeRule,
 )
 from rashid_core.rules.partitions import PartitionFieldsRule, PartitionGlobSchemeRule
+from rashid_core.rules.projection import RemovedEpsgRule
 from rashid_core.rules.provenance import (
     MirrorCanonicalLinkRule,
     MirrorUpdatedRule,
@@ -84,6 +85,7 @@ from rashid_core.rules.provenance import (
     OfficialNoUpstreamLinksRule,
 )
 from rashid_core.rules.providers import HostContactRule, ProducerPresentRule, SingleHostRule
+from rashid_core.rules.statistics import PlaceholderStatisticsRule
 from rashid_core.rules.temporal import DatetimePresentRule, DatetimeValidRule
 from rashid_core.rules.titles import HumanReadableTitleRule, LinkTitleRule, TitleDescriptionRule
 from rashid_core.rules.versions import VersionChainRule
@@ -206,6 +208,8 @@ DEFAULT_RULES: tuple[Rule, ...] = (
     ItemMirrorPresentRule(),
     ItemMirrorRegistrationRule(),
     UnmarkedItemMirrorRule(),
+    RemovedEpsgRule(),
+    PlaceholderStatisticsRule(),
 )
 
 
@@ -215,6 +219,8 @@ _METADATA_SPEC_NOTES = {
     "PTL-PRO-004": "The official-catalog upstream-link sentence has no RFC 2119 keyword.",
     "PTL-CLS-001": "The extension registry row for Classification, a SHOULD for classified"
     " rasters with classification:classes, has no manifest ID.",
+    "PTL-DAT-028": "The statistics of the delegated band metadata have no manifest ID.",
+    "PTL-DAT-029": "The delegated projection extension fields have no manifest ID.",
 }
 
 _PASS_CHECKS: tuple[CheckInfo, ...] = (
@@ -469,6 +475,27 @@ _PASS_CHECKS: tuple[CheckInfo, ...] = (
         "a native geometry column gives its CRS as inline PROJJSON or a projjson:<key> reference",
         Severity.WARNING,
         ("PORTO-FMT-081",),
+        stage="data",
+    ),
+    CheckInfo(
+        ids.DAT_COLUMN_SCHEMA,
+        "the declared columns of a data asset are the columns of its Parquet file",
+        Severity.WARNING,
+        ("PORTO-FMT-046", "PORTO-FMT-047", "PORTO-FMT-037"),
+        stage="data",
+    ),
+    CheckInfo(
+        ids.DAT_GEO_BBOX,
+        "the bbox in the geo metadata matches the row-group statistics of the file",
+        Severity.WARNING,
+        ("PORTO-FMT-004",),
+        stage="data",
+    ),
+    CheckInfo(
+        ids.DAT_STORAGE_SCHEME,
+        "an s3 partition glob on a service other than Amazon S3 has a storage:schemes entry",
+        Severity.WARNING,
+        ("PORTO-FMT-066",),
         stage="data",
     ),
     CheckInfo(

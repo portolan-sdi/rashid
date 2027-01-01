@@ -679,3 +679,23 @@ breaks("PTL-MIR-003")(
         )
     )
 )
+
+
+# --- projection -------------------------------------------------------------
+
+
+@breaks("PTL-DAT-028")
+def _placeholder_statistics(root: Path) -> None:
+    def write(data: Data) -> None:
+        data["bands"] = [{"statistics": {"minimum": 1.7976931348623157e308}}]
+
+    mutate_json(_collection(root), write)
+
+
+@breaks("PTL-DAT-029")
+def _epsg_under_projection_v2(root: Path) -> None:
+    def write(data: Data) -> None:
+        data["stac_extensions"].append(_PROJECTION_URI)
+        data["proj:epsg"] = 4326
+
+    mutate_json(_collection(root), write)

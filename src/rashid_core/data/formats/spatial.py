@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import math
+import re
 import struct
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
 from pyproj import CRS, Transformer
+from pyproj.exceptions import ProjError
 
+from rashid_core._media import is_overview_asset
+from rashid_core._stac import is_integer, is_mirror_asset, roles_of
 from rashid_core.catalog import Node
 from rashid_core.data._results import DataDefect
 from rashid_core.data.reader import Locator
@@ -20,11 +24,12 @@ from rashid_core.model import Severity, json_pointer
 # bbox comparison tolerance in degrees (~1 km); absorbs rounding and
 # reprojection gridding so only genuine divergence trips PTL-DAT-005.
 _BBOX_TOL = 0.01
+_LENGTH_TOL = 1000.0  # The same in metres, for a bbox in the units of a projected CRS.
 _WGS84 = 4326
 _PMTILES_HEADER_BYTES = 127
 # [minx, miny, maxx, maxy], or with z: [minx, miny, minz, maxx, maxy, maxz].
-_BBOX_2D = 4
-_BBOX_3D = 6
+BBOX_2D = 4
+BBOX_3D = 6
 
 # Points per bbox edge when reprojecting: a projected edge curves in WGS84 and its extremes
 # usually fall between the corners.
@@ -44,13 +49,24 @@ _TURN = 360.0
 
 @dataclass(frozen=True)
 class _EpsgDeclaration:
-    """A ``proj:epsg`` value and the document node that declares it.
+    """The EPSG code of a declared CRS and the document node that declares it.
 
     ``pointer`` is ``None`` when the asset declares it; else it locates the inherited field.
     """
 
     value: int
     pointer: str | None
+    field: str = "proj:epsg"
+
+    def __str__(self) -> str:
+        """The declaration as a message names it: ``proj:code EPSG:3857``."""
+        return f"{self.field} {self.as_written(self.value) or f'EPSG:{self.value}'}"
+
+    def as_written(self, code: int) -> int | str | None:
+        """``code`` as the value of the field; None if the field holds a whole CRS definition."""
+        if self.field == "proj:epsg":
+            return code
+        return f"EPSG:{code}" if self.field == "proj:code" else None
 
 
 @dataclass(frozen=True)
@@ -109,8 +125,8 @@ def check_collection_extent(
         DataDefect(
             DAT_CONSISTENCY,
             Severity.WARNING,
-            f"collection '{node.id}' declared bbox {_fmt_bbox(declared)} is inconsistent with "
-            f"its asset union {_fmt_bbox(wrapped_bbox(shortest_arc_union(outers)))}",
+            f"collection '{node.id}' declared bbox {format_bbox(declared)} is inconsistent with "
+            f"its asset union {format_bbox(wrapped_bbox(shortest_arc_union(outers)))}",
             "",
             json_pointer=json_pointer("extent", "spatial", "bbox", 0),
         )
@@ -126,10 +142,10 @@ def epsg_defect(node: Node, key: str, declared: _EpsgDeclaration, actual: int) -
         return DataDefect(
             DAT_CONSISTENCY,
             Severity.WARNING,
-            f"asset '{key}' declares proj:epsg {declared.value} but its data is EPSG:{actual}",
+            f"asset '{key}' declares {declared} but its data is EPSG:{actual}",
             key,
-            expected=actual,
-            actual=declared.value,
+            expected=declared.as_written(actual),
+            actual=declared.as_written(declared.value),
         )
     where = (
         "in its properties"
@@ -139,12 +155,12 @@ def epsg_defect(node: Node, key: str, declared: _EpsgDeclaration, actual: int) -
     return DataDefect(
         DAT_CONSISTENCY,
         Severity.WARNING,
-        f"{node.kind} '{node.id}' declares proj:epsg {declared.value} {where}, which its "
+        f"{node.kind} '{node.id}' declares {declared} {where}, which its "
         f"assets inherit, but the asset data is EPSG:{actual}",
         key,
         json_pointer=declared.pointer,
-        expected=actual,
-        actual=declared.value,
+        expected=declared.as_written(actual),
+        actual=declared.as_written(declared.value),
     )
 
 
@@ -154,18 +170,18 @@ def bbox_mismatch_message(
     """Say what the declared bbox had to satisfy, not just that it failed."""
     if bounds.inner is None:
         return (
-            f"asset '{key}' declared bbox {_fmt_bbox(declared)} is not contained by the "
-            f"asset's extent {_fmt_bbox(bounds.outer)}"
+            f"asset '{key}' declared bbox {format_bbox(declared)} is not contained by the "
+            f"asset's extent {format_bbox(bounds.outer)}"
         )
     if not bounds.reprojected:
         return (
-            f"asset '{key}' data bbox {_fmt_bbox(bounds.outer)} does not match the "
-            f"declared bbox {_fmt_bbox(declared)}"
+            f"asset '{key}' data bbox {format_bbox(bounds.outer)} does not match the "
+            f"declared bbox {format_bbox(declared)}"
         )
     return (
-        f"asset '{key}' declared bbox {_fmt_bbox(declared)} is inconsistent with its "
-        f"EPSG:{epsg} data, whose envelope contains {_fmt_bbox(bounds.inner)} and "
-        f"lies within {_fmt_bbox(bounds.outer)}"
+        f"asset '{key}' declared bbox {format_bbox(declared)} is inconsistent with its "
+        f"EPSG:{epsg} data, whose envelope contains {format_bbox(bounds.inner)} and "
+        f"lies within {format_bbox(bounds.outer)}"
     )
 
 
@@ -266,20 +282,27 @@ def geo_from_pmtiles(located: Locator) -> Geo | None:
 
 
 def as_bbox(bbox: Any) -> list[float] | None:
-    if not isinstance(bbox, list) or len(bbox) < _BBOX_2D:
+    if not isinstance(bbox, list) or len(bbox) < BBOX_2D:
         return None
     try:
         values = [float(v) for v in bbox]
     except (TypeError, ValueError):
         return None
     # Drop any z coordinates: [minx, miny, (minz,) maxx, maxy, (maxz)].
-    if len(values) == _BBOX_3D:
+    if len(values) == BBOX_3D:
         return [values[0], values[1], values[3], values[4]]
     return values[:4]
 
 
 def wgs84_bounds(geo: Geo) -> Wgs84Bounds | None:
-    """Bracket the WGS84 envelope of the data behind a native bbox."""
+    """Bracket the WGS84 envelope of the data; None if its bounds have no place in WGS84."""
+    try:
+        return _wgs84_bounds(geo)
+    except ProjError:  # the surface of another planet, or a bbox that the projection cannot hold
+        return None
+
+
+def _wgs84_bounds(geo: Geo) -> Wgs84Bounds | None:
     if geo.bbox is None:
         return None
     transformer = None
@@ -419,6 +442,56 @@ def bbox_within(declared: list[float], bounds: Wgs84Bounds) -> bool:
     return _joins(declared, bounds.parts or (bounds,)) and _reaches(declared, bounds)
 
 
+def extent_agrees(stated: list[float], boxes: Sequence[Sequence[float]], crs: CRS) -> bool:
+    """Is a bbox that a file states the union of its row-group ``boxes``, in the CRS of the file?
+
+    Longitudes compare on the circle; a projected bbox compares edge by edge, to about 1 km.
+    """
+    union = list(bbox_union(boxes))
+    if not crs.is_geographic:
+        return _edges_agree(stated, union, _LENGTH_TOL / crs.axis_info[0].unit_conversion_factor)
+    if not in_degrees(crs):  # an old CRS can count in grads
+        degrees = math.degrees(crs.axis_info[0].unit_conversion_factor)
+        stated = [side * degrees for side in stated]
+        boxes = [[side * degrees for side in box] for box in boxes]
+        union = list(bbox_union(boxes))
+    if any(west > east for west, _, east, _ in boxes):
+        union = shortest_arc_union(boxes)
+    elif _edges_agree(stated, union, _BBOX_TOL):
+        return True  # also for coordinates past 180, which the circle cannot place
+    bounds = wgs84_bounds(Geo(bbox=union, epsg=_WGS84, crs=None, parts=lambda: boxes))
+    if bounds is not None and bbox_within(stated, bounds):
+        return True
+    return _hides_longitudes(stated, boxes, union)
+
+
+def in_degrees(crs: CRS) -> bool:
+    return math.isclose(math.degrees(crs.axis_info[0].unit_conversion_factor), 1.0)
+
+
+def _edges_agree(stated: list[float], union: list[float], tolerance: float) -> bool:
+    return all(abs(a - b) <= tolerance for a, b in zip(stated, union, strict=True))
+
+
+def _hides_longitudes(
+    stated: list[float], boxes: Sequence[Sequence[float]], union: list[float]
+) -> bool:
+    """Can min/max boxes hide that ``stated`` is right: every longitude, or a gap inside a box?
+
+    A row that crosses the antimeridian, or rows on both sides of it, make a box too wide.
+    """
+    latitudes = _latitudes_lie_in(stated, union) and _latitudes_cover(stated, union)
+    if not latitudes or not _has_longitudes(stated):
+        return False
+    if _is_full(_unrolled(stated)):
+        rows_cross = any(west > east for west, _, east, _ in boxes)
+        return rows_cross or _width(_unrolled(union)) >= _TURN / 2 or _crosses(_unrolled(union))
+    west, _, east, _ = stated
+    gaps = [box[0] <= east + _BBOX_TOL and box[2] >= west - _BBOX_TOL for box in boxes]
+    sides = (side for box in boxes for side in (box[0], box[2]))
+    return west > east and any(gaps) and all(_holds(stated, side) for side in sides)
+
+
 def _has_longitudes(declared: list[float]) -> bool:
     """False for an infinite or huge edge, which no whole turn brings next to a file box."""
     box = _unrolled(declared)
@@ -539,7 +612,7 @@ def _may_cross(bounds: Wgs84Bounds) -> bool:
     return hidden or _crosses(bounds.outer)
 
 
-def _fmt_bbox(bbox: list[float]) -> str:
+def format_bbox(bbox: list[float]) -> str:
     return "[" + ", ".join(f"{v:.4f}" for v in bbox[:4]) + "]"
 
 
@@ -558,19 +631,54 @@ def declared_bbox(node: Node) -> list[float] | None:
         return None
 
 
-def declared_epsg(node: Node, asset: dict[str, Any]) -> _EpsgDeclaration | None:
-    """Find the ``proj:epsg`` an asset is governed by, and where it is written.
+#: The fields that state the CRS of the data; STAC Projection v2 replaced ``proj:epsg``.
+_CRS_FIELDS = ("proj:epsg", "proj:code", "proj:wkt2", "proj:projjson")
 
-    The asset's own value wins, then the object's ``properties``, then its document root.
+
+def declared_epsg(node: Node, asset: dict[str, Any]) -> list[_EpsgDeclaration]:
+    """The EPSG codes that the nearest CRS declaration of an asset resolves to, even when null.
+
+    The asset's own fields win; only a data asset inherits from ``properties``, then the root.
     """
-    sources: tuple[tuple[Any, str | None], ...] = (
-        (asset, None),
-        (node.data.get("properties", {}), json_pointer("properties", "proj:epsg")),
-        (node.data, json_pointer("proj:epsg")),
-    )
-    for source, pointer in sources:
-        if isinstance(source, dict):
-            value = source.get("proj:epsg")
-            if isinstance(value, int) and not isinstance(value, bool):
-                return _EpsgDeclaration(value, pointer)
-    return None
+    sources: list[tuple[Any, str | None]] = [(asset, None)]
+    derived = is_mirror_asset(asset) or is_overview_asset(asset)
+    if "data" in roles_of(asset) and not derived:
+        # An overview can be in Web Mercator, and an item mirror is in OGC:CRS84.
+        sources += [(node.data.get("properties"), json_pointer("properties")), (node.data, "")]
+    for source, prefix in sources:
+        if not isinstance(source, dict) or not any(field in source for field in _CRS_FIELDS):
+            continue
+        return [
+            _EpsgDeclaration(
+                code, None if prefix is None else json_pointer(field, prefix=prefix), field
+            )
+            for field in _CRS_FIELDS
+            if (code := _epsg_code(field, source.get(field))) is not None
+        ]
+    return []
+
+
+_CRS_CODE = re.compile(r"[A-Za-z][\w-]*:[\w.-]+")
+
+
+def _epsg_code(field: str, value: Any) -> int | None:
+    """The EPSG code of one CRS field, None when it is null, malformed, or has no code."""
+    if field == "proj:epsg":
+        return int(value) if is_integer(value) else None
+    try:
+        code: int | None = None
+        if field == "proj:projjson" and isinstance(value, dict):
+            # pyproj reads an object with either key as PROJ parameters, not as PROJJSON.
+            code = None if {"proj", "init"} & value.keys() else CRS.from_json_dict(value).to_epsg()
+        elif field == "proj:wkt2" and isinstance(value, str):
+            code = CRS.from_wkt(value).to_epsg()
+        elif field == "proj:code" and isinstance(value, str) and _CRS_CODE.fullmatch(value):
+            code = CRS.from_user_input(value).to_epsg()
+    except Exception:  # not a CRS that pyproj knows, so nothing to compare
+        return None
+    return code
+
+
+def horizontal_code(geo: Geo) -> int | None:
+    """The EPSG code of the horizontal part of the file's CRS: 28992 for EPSG:7415."""
+    return None if geo.crs is None else geo.crs.to_2d().to_epsg()

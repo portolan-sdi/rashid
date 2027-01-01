@@ -269,17 +269,19 @@ def probe(url: str, method: str, headers: dict[str, str], *, exact: bool = False
 def bucket_region(bucket: str) -> str | None:
     """The AWS region of an S3 bucket, from the ``x-amz-bucket-region`` header, or None.
 
-    S3 sends it on any answer to a bucket HEAD, even 301 or 403, so no credentials are needed.
+    S3 sends it on any answer for a bucket, even 301 or 403. A 404, no such bucket, raises StoreError.
     """
     url = f"https://s3.amazonaws.com/{quote(bucket, safe='')}"
     _trace.count("http.heads")
     try:
         with _trace.span("http.head"):
-            headers = dict(probe(url, "HEAD", {})[-1].headers)
+            answer = probe(url, "HEAD", {})[-1]
     except OSError as exc:
         log.debug("bucket region of %s: %s", bucket, exc)
         return None
-    return {k.lower(): v for k, v in headers.items()}.get("x-amz-bucket-region") or None
+    if answer.status == HTTPStatus.NOT_FOUND:
+        raise StoreError(f"Amazon S3 has no bucket '{bucket}'", HTTPStatus.NOT_FOUND)
+    return {k.lower(): v for k, v in answer.headers}.get("x-amz-bucket-region") or None
 
 
 def list_objects(

@@ -309,16 +309,20 @@ _TEXT_TYPES = (
     " nvarchar nchar bpchar varchar2 tinytext mediumtext longtext uuid"
     " esrifieldtypestring esrifieldtypeguid esrifieldtypeglobalid"
 )
-_NUMBER_TYPES = (
+_INTEGER_TYPES = (
     "int integer tinyint smallint mediumint bigint hugeint long short"
     " utinyint usmallint uinteger ubigint uhugeint"
-    " int8 int16 int32 int64 int96 uint8 uint16 uint32 uint64 int2 int4 integer64"
-    " float double real number numeric decimal half_float halffloat float16 float32 float64"
-    " float4 float8 decimal32 decimal64 decimal128 decimal256 bignumeric"
-    " i1 i2 i4 i8 u1 u2 u4 u8 f2 f4 f8"
+    " int8 int16 int32 int64 uint8 uint16 uint32 uint64 int2 int4 integer64"
+    " i1 i2 i4 i8 u1 u2 u4 u8"
     " esrifieldtypeinteger esrifieldtypesmallinteger esrifieldtypebiginteger esrifieldtypeoid"
+)
+_REAL_TYPES = (
+    "float double real half_float halffloat float16 float32 float64 float4 float8 f2 f4 f8"
     " esrifieldtypedouble esrifieldtypesingle"
 )
+# A decimal with no fraction is an integer, and Parquet uses int96 only for timestamps.
+_DECIMAL_TYPES = "number numeric decimal decimal32 decimal64 decimal128 decimal256 bignumeric"
+_NUMBER_TYPES = f"{_INTEGER_TYPES} {_REAL_TYPES} {_DECIMAL_TYPES} int96"
 _TIME_TYPES = (
     "date date32 date64 time timetz time32 time64 timestamp timestamptz datetime datetime64"
     " timestamp_s timestamp_ms timestamp_ns esrifieldtypedate"
@@ -348,6 +352,20 @@ _TYPE_PARAMETERS = re.compile(
     r"|\b(date|time|datetime|timestamp|duration|timedelta)(32|64)? ?\[(?! ?\d* ?\])[^\[\]]*\]"
 )
 _DICTIONARY_PREFIX = "dictionary<values="
+_COLUMN_FAMILIES = {
+    "text": {*_TEXT_TYPES.split(), "character varying", "char varying"},
+    "integer": {*_INTEGER_TYPES.split(), *_DECIMAL_TYPES.split()},
+    "real": {*_REAL_TYPES.split(), *_DECIMAL_TYPES.split(), "double precision"},
+    "boolean": {"boolean", "bool"},
+    "time": {
+        *_TIME_TYPES.split(),
+        "int96",
+        "time with time zone",
+        "time without time zone",
+        "timestamp with time zone",
+        "timestamp without time zone",
+    },
+}
 # The labels of an enum are free text, at any depth: ``struct(kind enum('geometry', 'other'))``.
 _QUOTED_LABEL = re.compile(r"""("[^"]*")|'[^']*'""")
 
@@ -361,11 +379,21 @@ def _is_scalar_type(ctype: str) -> bool:
 
     An Arrow dictionary is its value type: ``dictionary<values=string, indices=int32, ordered=0>``.
     """
+    return _plain_type(ctype) in _SCALAR_COLUMN_TYPES
+
+
+def _plain_type(ctype: str) -> str:
+    """The bare name of a type: no length, unit, time zone, sign, or dictionary."""
     ctype = " ".join(ctype.split())
     if ctype.startswith(_DICTIONARY_PREFIX):
         ctype = ctype.removeprefix(_DICTIONARY_PREFIX).rpartition("indices=")[0].rstrip(", ")
-    plain = " ".join(_TYPE_PARAMETERS.sub(r"\1\2", ctype).split())
-    return plain.removesuffix(" unsigned") in _SCALAR_COLUMN_TYPES
+    return " ".join(_TYPE_PARAMETERS.sub(r"\1\2", ctype).split()).removesuffix(" unsigned")
+
+
+def column_families(ctype: str) -> frozenset[str]:
+    """What a declared type can hold: text, integer, real, boolean, time; empty if unknown."""
+    plain = _plain_type(ctype.casefold())
+    return frozenset(family for family, names in _COLUMN_FAMILIES.items() if plain in names)
 
 
 def names_a_geometry_column(columns: list[dict[str, Any]]) -> bool:
@@ -594,6 +622,10 @@ def has_datetime(fields: dict[str, Any]) -> bool:
 
 
 CLASSES_FIELD = "classification:classes"
+# An exporter starts a minimum at DBL_MAX and a maximum at -DBL_MAX. It writes them, or values
+# close to them, when it reads no data. No real coordinate or pixel value is this large.
+SENTINEL_MAGNITUDE = 1.7e308
+
 BAND_FIELDS = ("bands", "raster:bands")
 ABSENT = object()
 

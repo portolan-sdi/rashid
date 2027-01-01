@@ -6,14 +6,11 @@ import math
 from collections.abc import Iterable
 from typing import Any
 
-from rashid_core._stac import bboxes_of
+from rashid_core._stac import SENTINEL_MAGNITUDE, bboxes_of
 from rashid_core.catalog import CatalogGraph, Node
 from rashid_core.model import Finding, Severity
 from rashid_core.rule import Rule
 
-# DBL_MAX and friends written out by broken exporters as "effectively
-# infinite" sentinels. Anything at or beyond this magnitude is garbage.
-_SENTINEL_MAGNITUDE = 1.7e308
 _MAX_LON = 180
 _MAX_LAT = 90
 # [west, south, east, north]; a 3D bbox adds zmin and zmax.
@@ -82,7 +79,7 @@ class BboxValidRule(Rule):
                     fix_hint="recompute the bbox from the data's geometries and write finite"
                     " WGS84 degrees",
                 )
-            if abs(value) >= _SENTINEL_MAGNITUDE:
+            if abs(value) >= SENTINEL_MAGNITUDE:
                 return self.finding(
                     node,
                     f"bbox contains an effectively-infinite sentinel value: {value!r}",

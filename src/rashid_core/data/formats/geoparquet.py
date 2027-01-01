@@ -16,15 +16,23 @@ from rashid_core._stac import has_table_columns, roles_of
 from rashid_core.catalog import Node
 from rashid_core.data._results import DataDefect
 from rashid_core.data.checks import has_data_asset
-from rashid_core.data.formats._files import AssetFiles
+from rashid_core.data.formats._files import NOT_READ, AssetFiles
 from rashid_core.data.formats.spatial import (
+    BBOX_2D,
+    BBOX_3D,
     Geo,
     as_bbox,
     bbox_union,
+    extent_agrees,
+    format_bbox,
+    in_degrees,
     shortest_arc_union,
     unreadable_spatial_metadata,
+    wrapped_bbox,
 )
 from rashid_core.ids import (
+    DAT_CONSISTENCY,
+    DAT_GEO_BBOX,
     DAT_GEOPARQUET_VERSION,
     DAT_NATIVE_CRS,
     DAT_ORDERING,
@@ -34,10 +42,6 @@ from rashid_core.ids import (
     DAT_VECTOR_COLUMNS,
 )
 from rashid_core.model import Severity, json_pointer
-
-# formats.md:75 — a GeoParquet row group MUST hold no more than this many rows.
-_MAX_ROW_GROUP_ROWS = 150_000
-
 
 # formats.md:75 — a GeoParquet row group MUST hold no more than this many rows.
 _MAX_ROW_GROUP_ROWS = 150_000
@@ -121,6 +125,9 @@ def check_geoparquet(
         key, parquet, geo, recommend_covering=has_geo_key, subject=subject
     )
     defects.extend(stat_defects)
+    # None can also mean that another geometry column has no statistics.
+    files.row_boxes = bboxes or _native_bboxes(parquet, geo)
+    defects.extend(_stated_extent_defects(key, parquet, geo, files.row_boxes, subject=subject))
     if not rows:
         return defects
     shape = (sum(row_counts), len(row_counts))
@@ -349,6 +356,30 @@ def geo_metadata(parquet: Any) -> dict[str, Any] | _MalformedGeo | None:
     return geo
 
 
+def _primary_entry(geo: dict[str, Any]) -> dict[str, Any]:
+    """The ``geo`` metadata of the primary column, empty when it is missing or malformed."""
+    columns, primary = geo.get("columns"), geo.get("primary_column")
+    entry = columns.get(primary) if isinstance(columns, dict) and isinstance(primary, str) else None
+    return entry if isinstance(entry, dict) else {}
+
+
+def _states_unknown_crs(geo: dict[str, Any]) -> bool:
+    """A null ``crs`` means an unknown CRS in GeoParquet; an absent one means OGC:CRS84."""
+    return _primary_entry(geo).get("crs", "") is None
+
+
+def _unknown_crs(key: str, subject: str) -> DataDefect:
+    return DataDefect(
+        DAT_CONSISTENCY,
+        Severity.INFO,
+        f"{subject} geo metadata sets crs to null, so its CRS is unknown and rashid does not "
+        "compare its bounds or CRS with the metadata",
+        key,
+        fix_hint="write the CRS of the coordinates as PROJJSON in the geo metadata, or leave "
+        "crs out if they are longitude and latitude in OGC:CRS84",
+    )
+
+
 def bbox_struct(
     parquet: Any, geo: dict[str, Any], *, policy: Literal["rows", "statistics"] = "rows"
 ) -> tuple[str, list[str]] | None:
@@ -502,7 +533,8 @@ def _has_temporal_extent(node: Node) -> bool:
 
 
 # Row-group boxes, and the index of the row group each one belongs to.
-_Boxes = tuple[list[tuple[float, float, float, float]], list[int]]
+_Box = tuple[float, float, float, float]
+_Boxes = tuple[list[_Box], list[int]]
 
 
 def _rowgroup_stat_defects(
@@ -648,7 +680,10 @@ def _covering_bboxes(parquet: Any, geo: dict[str, Any]) -> _Boxes | None:
             if not _holds_no_box(parquet, i, paths):
                 return None
             continue
-        boxes.append((float(minx), float(miny), float(maxx), float(maxy)))
+        try:
+            boxes.append((float(minx), float(miny), float(maxx), float(maxy)))
+        except (TypeError, ValueError):  # not a number, such as a word or a date
+            return None
         kept.append(i)
     return (boxes, kept) if boxes else None
 
@@ -1113,6 +1148,107 @@ def _bbox_overlaps(a: tuple[float, ...], b: tuple[float, ...]) -> bool:
     return min(a[2], b[2]) > max(a[0], b[0]) and min(a[3], b[3]) > max(a[1], b[1])
 
 
+# A stated bbox this many degrees wide covers the world.
+_WORLD = 359.0
+
+
+def _geo_crs(geo: dict[str, Any]) -> CRS:
+    """The CRS of the primary column; an absent one is longitude and latitude."""
+    # Not _primary_entry: malformed metadata must raise, because it states no default CRS.
+    crs = geo.get("columns", {}).get(geo.get("primary_column"), {}).get("crs")
+    found = CRS.from_epsg(4326) if crs is None else CRS.from_user_input(crs)
+    if not all(axis.unit_conversion_factor > 0 for axis in found.axis_info):
+        raise ValueError("the unit of an axis of the CRS has no positive size")
+    return found
+
+
+def _rows_hide_extent(
+    parquet: Any, leaves: dict[str, int], group: int, *, circle: bool, stated: list[float] | None
+) -> bool:
+    """Can the sides of the covering be other than its statistics say, in row group ``group``?
+
+    Text and bytes sort "10" before "9". A row that crosses the antimeridian has xmin > xmax.
+    """
+    chunks = parquet.metadata.row_group(group)
+    sides = {side: chunks.column(leaf).statistics for side, leaf in leaves.items()}
+    if any(stats is None or not stats.has_min_max for stats in sides.values()):
+        return False  # the box of this group comes from native statistics
+    if not all(isinstance(stats.min, (int, float)) for stats in sides.values()):
+        return True
+    xmin, xmax = sides["xmin"], sides["xmax"]
+    if not circle or xmin.min > xmax.max:
+        return False  # where all the rows cross, the box of the group shows it
+    if math.isinf(xmin.max) or math.isinf(xmax.min):
+        # The box of an empty geometry hides the next extreme, which a crossing row can have.
+        return stated is None or not 0 <= stated[2] - stated[0] < _WORLD
+    return bool(xmin.max > xmax.max or xmax.min < xmin.min)
+
+
+def _extent_boxes(parquet: Any, geo: dict[str, Any], crs: CRS, found: _Boxes | None) -> list[_Box]:
+    """The ``found`` boxes if together they hold every geometry, else none of them."""
+    leaves = _covering_leaf_indices(parquet, geo)
+    stated = _stated_bbox(geo)
+    degrees = crs.is_geographic and in_degrees(crs)
+    boxes: list[_Box] = []
+    for box, group in zip(*(found or ((), ())), strict=True):
+        if box[0] == math.inf and box[2] == -math.inf:
+            continue  # only empty geometries, as some writers state them
+        if not all(map(math.isfinite, box)):
+            return []
+        if leaves is not None and _rows_hide_extent(
+            parquet, leaves, group, circle=crs.is_geographic, stated=stated
+        ):
+            return []
+        if box[1] > box[3] or (box[0] > box[2] and not degrees):
+            return []  # only a longitude in degrees has an antimeridian to cross
+        boxes.append(box)
+    return boxes
+
+
+def _stated_bbox(geo: dict[str, Any]) -> list[float] | None:
+    """The bbox of the primary column without z, None when it is absent or malformed."""
+    bbox = _primary_entry(geo).get("bbox")
+    if not isinstance(bbox, list) or len(bbox) not in (BBOX_2D, BBOX_3D):
+        return None
+    return as_bbox(bbox)
+
+
+def _stated_extent_defects(
+    key: str, parquet: Any, geo: dict[str, Any], found: _Boxes | None, *, subject: str
+) -> list[DataDefect]:
+    """The ``geo`` bbox is the extent of the row groups, in a CRS that the file states."""
+    if _states_unknown_crs(geo):
+        return [_unknown_crs(key, subject)]
+    try:
+        crs, stated = _geo_crs(geo), _stated_bbox(geo)
+    except Exception:  # PTL-DAT-005 reports a CRS or a bbox that cannot be read
+        return []
+    boxes = _extent_boxes(parquet, geo, crs, found)
+    if stated is None or not boxes or extent_agrees(stated, boxes, crs):
+        return []
+    derived = _extent_of(boxes, crs)
+    if crs.is_geographic and any(west > east for west, _, east, _ in boxes):
+        derived = wrapped_bbox(derived)
+    return [
+        DataDefect(
+            DAT_GEO_BBOX,
+            Severity.WARNING,
+            f"{subject} geo metadata gives the bbox {format_bbox(stated)}, but the statistics of "
+            f"its row groups give {format_bbox(derived)}",
+            key,
+            expected=derived,
+            actual=stated if all(map(math.isfinite, stated)) else None,
+            fix_hint="compute the bbox from the geometries in this file and write it to the geo "
+            "metadata; a tool that splits or merges files can keep the bbox of the source",
+        )
+    ]
+
+
+def _extent_of(boxes: list[_Box], crs: CRS) -> list[float]:
+    crosses = crs.is_geographic and any(west > east for west, _, east, _ in boxes)
+    return shortest_arc_union(boxes) if crosses else list(bbox_union(boxes))
+
+
 def geo_from_parquet(files: AssetFiles) -> Geo | None:
     parquet = files.parquet()
     geo = geo_metadata(parquet)
@@ -1124,17 +1260,17 @@ def geo_from_parquet(files: AssetFiles) -> Geo | None:
     if geo is None:
         # The spec's third accepted form: footprint and CRS from the file.
         return _geo_from_native_parquet(parquet) or Geo(bbox=None, epsg=None, crs=None)
-    primary = geo.get("primary_column")
-    column = geo.get("columns", {}).get(primary, {})
-    bbox = column.get("bbox")
-    crs_obj = column.get("crs")
-    crs = CRS.from_user_input(crs_obj) if crs_obj is not None else CRS.from_epsg(4326)
-
-    def row_groups() -> list[tuple[float, float, float, float]]:
+    if _states_unknown_crs(geo):
+        return Geo(bbox=None, epsg=None, crs=None)
+    crs = _geo_crs(geo)
+    bbox = _stated_bbox(geo)
+    found = files.row_boxes
+    if found is NOT_READ:
         found = _covering_bboxes(parquet, geo) or _native_bboxes(parquet, geo)
-        return found[0] if found else []
-
-    return Geo(bbox=as_bbox(bbox), epsg=crs.to_epsg(), crs=crs, parts=row_groups)
+    boxes = _extent_boxes(parquet, geo, crs, found)
+    if boxes and (bbox is None or not extent_agrees(bbox, boxes, crs)):
+        bbox = _extent_of(boxes, crs)  # PTL-DAT-026 reports the stated one
+    return Geo(bbox=bbox, epsg=crs.to_epsg(), crs=crs, parts=lambda: boxes)
 
 
 def _geo_from_native_parquet(parquet: Any) -> Geo | None:
@@ -1152,10 +1288,7 @@ def _geo_from_native_parquet(parquet: Any) -> Geo | None:
     crs = _resolve_native_crs(parquet, primary)
     if crs is None:
         return None
-    epsg = crs.to_epsg()
-    crosses = crs.is_geographic and any(west > east for west, _, east, _ in boxes)
-    bbox = shortest_arc_union(boxes) if crosses else list(bbox_union(boxes))
-    return Geo(bbox=bbox, epsg=epsg, crs=crs, parts=lambda: boxes)
+    return Geo(bbox=_extent_of(boxes, crs), epsg=crs.to_epsg(), crs=crs, parts=lambda: boxes)
 
 
 def _resolve_native_crs(parquet: Any, primary: str | None) -> CRS | None:
