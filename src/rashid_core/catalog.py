@@ -200,6 +200,8 @@ class CatalogGraph:
     unread: frozenset[PurePosixPath] = field(default=frozenset(), init=False)
     #: Linked paths for which the host answered a crawl with no document, such as a 404.
     absent: frozenset[PurePosixPath] = field(default=frozenset(), init=False)
+    #: Whether the live pass of a crawl asks for the links of README.md and AGENTS.md.
+    asks_guides: bool = field(default=True, init=False)
     _translation_roots: list[Node] | None = field(default=None, repr=False, compare=False)
     _by_kinds: dict[frozenset[Kind], list[Node]] = field(
         default_factory=dict, repr=False, compare=False

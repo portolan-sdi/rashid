@@ -10,6 +10,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from rashid_core import _store, _trace
+from rashid_core._guides import GUIDE_LINK_ID
 from rashid_core._href import (
     is_catalog_url,
     normalize_live_base,
@@ -104,6 +105,10 @@ def _data_coverage(graph: CatalogGraph, options: ValidationOptions) -> DataCover
     return DataCoverage(None)
 
 
+def _runs_live(config: RulesConfig, options: ValidationOptions) -> bool:
+    return bool(options.live) and not config.disabled >= check_ids("live", enables_pass_only=True)
+
+
 def _optional_passes(
     graph: CatalogGraph,
     config: RulesConfig,
@@ -170,7 +175,7 @@ def _optional_passes(
             )
             if f.rule_id not in config.disabled
         )
-    if options.live and not config.disabled >= check_ids("live", enables_pass_only=True):
+    if _runs_live(config, options):
         ran.append("live")
         findings.extend(
             f
@@ -281,6 +286,11 @@ def _validate_url(
         graph.base_url = base
         graph.unread = frozenset(PurePosixPath(path) for path in crawled.unread)
         graph.absent = frozenset(PurePosixPath(path) for path in crawled.absent)
+        rules = DEFAULT_RULES if options.rules is None else options.rules
+        graph.asks_guides = GUIDE_LINK_ID not in config.disabled and any(
+            rule.id == GUIDE_LINK_ID for rule in rules
+        )
+        unasked = graph.asks_guides and not _runs_live(config, options)
         return _validate_graph(
             graph,
             config,
@@ -288,7 +298,7 @@ def _validate_url(
             known_statuses={
                 url: answer for url, answer in crawled.statuses.items() if url not in crawled.errors
             },
-            preamble=_partial_tree_findings(crawled, root_url),
+            preamble=_partial_tree_findings(crawled, root_url, unasked=unasked),
         )
 
 
@@ -305,11 +315,12 @@ def _missing_root(detail: str) -> Report:
     )
 
 
-def _partial_tree_findings(crawled: Crawl, root_url: str) -> list[Finding]:
+def _partial_tree_findings(crawled: Crawl, root_url: str, *, unasked: bool) -> list[Finding]:
     """What a tree assembled from links cannot show: one info, and a warning per gap in the crawl.
 
     Every crawl misses unlinked objects (``PTL-LNK-002``) and scene files (``PTL-COL-005``).
     """
+    guides = "; the live pass is off, so the links in README.md and AGENTS.md are not checked"
     findings = [
         Finding(
             rule_id=GEN_PARTIAL_TREE,
@@ -318,6 +329,7 @@ def _partial_tree_findings(crawled: Crawl, root_url: str) -> list[Finding]:
                 f"catalog read by following links from {shown_url(root_url)}: {crawled.documents}"
                 " document(s); a file no link names is invisible, so PTL-LNK-002 cannot"
                 " report an unlinked object and PTL-COL-005 cannot see undeclared scene files"
+                f"{guides if unasked else ''}"
             ),
             path=".",
             fix_hint="sync the tree to disk and run rashid check on the directory for the full view",

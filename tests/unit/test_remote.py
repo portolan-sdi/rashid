@@ -14,7 +14,7 @@ from urllib.parse import unquote, urlsplit
 import pytest
 from click.testing import CliRunner
 
-from rashid_core import ValidationOptions, validate
+from rashid_core import RulesConfig, ValidationOptions, validate
 from rashid_core import remote as remote_mod
 from rashid_core._href import is_catalog_url, split_catalog_url, wire_url
 from rashid_core.catalog import CatalogGraph
@@ -29,6 +29,7 @@ from rashid_core.ids import (
 )
 from rashid_core.live import ProbeResponse
 from rashid_core.model import Severity
+from rashid_core.registry import check_ids
 from rashid_core.remote import (
     Crawl,
     Fetched,
@@ -1628,3 +1629,244 @@ def test_signed_request_target_matches_crawl_status_and_data_reader(
     assert located is not None
     assert located.source == wire_url(_BASE, asset_target)
     assert live_host_href("roads", asset_href, _BASE) == located.source
+
+
+_GUIDE_LINKS = """
+[gone](./docs/gone%20page.md?sig=secret#top), [again](roads/../docs/gone%20page.md?sig=secret), [directory](./roads/), [pages](./pages/),
+[collection](roads/collection.json), [outside](../x.md), [private](./private.md),
+and [terms](./terms.md)
+"""
+
+
+@pytest.mark.parametrize("live", [True, False])
+def test_the_live_pass_asks_for_the_guide_links_of_a_crawl(
+    catalog: CatalogBuilder, live: bool
+) -> None:
+    catalog.collection("roads")
+    root = catalog.write()
+    with (root / "README.md").open("a", encoding="utf-8") as readme:
+        readme.write(_GUIDE_LINKS)
+    license_link = {"rel": "license", "href": "./terms.md", "type": "text/markdown"}
+    mutate_json(root / "catalog.json", lambda data: data["links"].append(license_link))
+    gone = f"{_BASE}docs/gone%20page.md?sig=secret"
+    absent_too = {f"{_BASE}terms.md": 404, f"{_BASE}roads": 404}
+    prober = StatusProber(
+        {gone: 404, f"{_BASE}pages/": 404, f"{_BASE}private.md": 403, **absent_too}
+    )
+    report = _check_url(root, live=live, live_prober=prober)
+    expected = ["README.md: 1 link names no file in the catalog: '../x.md'"]
+    if live:
+        hrefs = "'./docs/gone%20page.md', './pages/'"
+        expected.append(f"README.md: 2 links name no file on the host: {hrefs}")
+    assert [f.message for f in findings_for(report, "PTL-FIL-006")] == expected
+    notes = [f.message for f in findings_for(report, GEN_PARTIAL_TREE)]
+    assert any("links in README.md and AGENTS.md" in note for note in notes) is not live
+    assert prober.head_calls.count(gone) == int(live)
+
+
+def _with_guide(root: Path, text: str) -> Path:
+    with (root / "README.md").open("a", encoding="utf-8") as readme:
+        readme.write(f"\n{text}\n")
+    return root
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"rules": ()},
+        {"config": RulesConfig(disabled=frozenset({"PTL-FIL-006"}))},
+    ],
+    ids=["no-rules", "disabled"],
+)
+@pytest.mark.parametrize("live", [True, False])
+def test_a_crawl_without_the_guide_rule_asks_for_no_guide_link(
+    catalog: CatalogBuilder, options: dict[str, Any], live: bool
+) -> None:
+    root = _with_guide(catalog.write(), "[a](./gone.md)")
+    prober = StatusProber({f"{_BASE}gone.md": 404})
+    report = _check_url(root, live=live, live_prober=prober, **options)
+    assert not [url for url in prober.head_calls if "gone" in url]
+    assert "PTL-FIL-006" not in {f.rule_id for f in report.findings}
+    assert not any("links in README.md" in f.message for f in report.findings)
+
+
+def test_a_crawl_says_that_disabled_live_checks_leave_the_guides_unasked(
+    catalog: CatalogBuilder,
+) -> None:
+    disabled = check_ids("live", enables_pass_only=True)
+    report = _check_url(catalog.write(), live=True, config=RulesConfig(disabled=disabled))
+    assert any("links in README.md" in f.message for f in findings_for(report, GEN_PARTIAL_TREE))
+
+
+@pytest.mark.parametrize(
+    ("link", "status", "count"),
+    [
+        ("[a](./gone/)", 400, 1),
+        ("[a](./gone.md)", 400, 0),
+        ("[a](./gone.md)", 410, 1),
+        ("[a](./gone.md)", 501, 0),
+        ("[a](./gone.md)", 408, 0),
+    ],
+)
+def test_only_some_answers_show_that_a_guide_target_is_absent(
+    catalog: CatalogBuilder, link: str, status: int, count: int
+) -> None:
+    root = _with_guide(catalog.write(), link)
+    prober = StatusProber({f"{_BASE}gone.md": status, f"{_BASE}gone/": status})
+    report = _check_url(root, live=True, live_prober=prober)
+    assert len(findings_for(report, "PTL-FIL-006")) == count
+
+
+def _declare(root: Path, **link: str) -> None:
+    mutate_json(root / "catalog.json", lambda data: data["links"].append({"rel": "about", **link}))
+
+
+@pytest.mark.parametrize("links", [["./docs/a.md"], []], ids=["directory", "glob"])
+def test_a_question_mark_in_a_fragment_is_no_query(
+    catalog: CatalogBuilder, links: list[str]
+) -> None:
+    if not links:
+        mutate = {"partition:glob": "./docs/*.parquet"}
+        catalog.overrides.update(mutate)
+    root = _with_guide(catalog.write(), "[a](./docs/#top?tab=data)")
+    for href in links:
+        _declare(root, href=href)
+    report = _check_url(root, live=True, live_prober=StatusProber({f"{_BASE}docs/": 404}))
+    assert findings_for(report, "PTL-FIL-006") == []
+
+
+def test_a_glob_that_no_url_can_hold_covers_no_guide_link(catalog: CatalogBuilder) -> None:
+    catalog.collection("roads", **{"partition:glob": "./\ud800/*.parquet"})
+    root = _with_guide(catalog.write(), "[a](./gone.md)")
+    report = _check_url(root, live=True, live_prober=StatusProber({f"{_BASE}gone.md": 404}))
+    assert len(findings_for(report, "PTL-FIL-006")) == 1
+
+
+def test_a_dead_host_hides_no_guide_link_that_has_an_answer(catalog: CatalogBuilder) -> None:
+    root = _with_guide(catalog.write(), "[a](./gone.md) [b](./down.md) [c](./lost.md)")
+
+    class Dying(StatusProber):
+        def head(self, url: str) -> ProbeResponse:
+            if "down" in url:
+                raise OSError("connection refused")
+            return super().head(url)
+
+    prober = Dying({f"{_BASE}gone.md": 404, f"{_BASE}lost.md": 404})
+    report = _check_url(root, live=True, live_prober=prober)
+    [finding] = findings_for(report, "PTL-FIL-006")
+    assert finding.message.endswith("2 links name no file on the host: './gone.md', './lost.md'")
+    assert len([f for f in report.findings if "guide link " in f.message]) == 1
+
+
+@pytest.mark.parametrize(("status", "strict"), [(429, False), (503, True)])
+def test_a_guide_link_without_an_answer_is_reported_once(
+    catalog: CatalogBuilder, status: int, strict: bool
+) -> None:
+    root = _with_guide(catalog.write(), "[a](./a.md?sig=secret) [b](./b.md) [c](./c.md)")
+    prober = StatusProber({f"{_BASE}a.md?sig=secret": status, f"{_BASE}b.md": status})
+    report = _check_url(root, live=True, live_prober=prober, live_strict=strict)
+    [finding] = [f for f in report.findings if "guide link" in f.message]
+    severity = Severity.ERROR if strict else Severity.WARNING
+    assert (finding.rule_id, finding.severity) == ("PTL-LIV-000", severity)
+    assert finding.message == (
+        f"guide link './a.md' in README.md: HEAD {_BASE}a.md returned {status}; unreachable;"
+        " 1 more without an answer"
+    )
+    assert findings_for(report, "PTL-FIL-006") == []
+
+
+def test_one_target_of_two_guides_is_asked_once(catalog: CatalogBuilder) -> None:
+    catalog.collection("roads")
+    root = _with_guide(catalog.write(), "[a](./docs/a.md)")
+    with (root / "roads" / "README.md").open("a", encoding="utf-8") as readme:
+        readme.write("\n[a](../docs/a.md)\n")
+    prober = StatusProber({f"{_BASE}docs/a.md": 404})
+    report = _check_url(root, live=True, live_prober=prober)
+    assert len(findings_for(report, "PTL-FIL-006")) == 2
+    assert prober.head_calls.count(f"{_BASE}docs/a.md") == 1
+
+
+@pytest.mark.parametrize("target", ["docs//a.md", "docs/."])
+def test_a_guide_link_is_asked_as_it_is_written(catalog: CatalogBuilder, target: str) -> None:
+    root = _with_guide(catalog.write(), f"[a](./{target})")
+    url = f"{_BASE}{target.removesuffix('.') if target.endswith('/.') else target}"
+    report = _check_url(root, live=True, live_prober=StatusProber({url: 404}))
+    assert len(findings_for(report, "PTL-FIL-006")) == 1
+
+
+def test_a_glob_covers_a_file_that_a_link_names_with_a_query(catalog: CatalogBuilder) -> None:
+    catalog.overrides.update({"partition:glob": "./parts/*.parquet"})
+    root = _with_guide(catalog.write(), "[a](./parts/a.parquet)")
+    _declare(root, href="./parts/a.parquet?v=1")
+    prober = StatusProber({f"{_BASE}parts/a.parquet": 404})
+    report = _check_url(root, live=True, live_prober=prober)
+    assert findings_for(report, "PTL-FIL-006") == []
+
+
+@pytest.mark.parametrize("declared", ["./data.zarr", "./data.zarr/", "./data.zarr?sig=abc"])
+@pytest.mark.parametrize("guide", ["data.zarr", "data.zarr/"])
+@pytest.mark.parametrize("primary", [None, "s3://b/data.zarr"])
+def test_a_guide_link_to_a_zarr_store_is_not_asked(
+    catalog: CatalogBuilder, declared: str, guide: str, primary: str | None
+) -> None:
+    """A store is a prefix, and a host can answer 404 for it."""
+    asset = {**default_asset(), "href": declared, "type": "application/vnd.zarr"}
+    if primary is not None:
+        asset = {**asset, "href": primary, "alternate": {"web": {"href": declared}}}
+    catalog.collection("roads", assets={"data": asset})
+    root = _with_guide(catalog.write(), f"[a](./roads/{guide})")
+    prober = StatusProber({f"{_BASE}roads/data.zarr{slash}": 404 for slash in ("", "/")})
+    report = _check_url(root, live=True, live_prober=prober)
+    assert findings_for(report, "PTL-FIL-006") == []
+
+
+def _check_absent(catalog: CatalogBuilder, guide: str, declared: str) -> Report:
+    """Check a crawl whose README links ``guide``, which answers 404, beside a declared link."""
+    root = _with_guide(catalog.write(), f"[a]({guide})")
+    _declare(root, href=declared)
+    url = f"{_BASE}{guide.removeprefix('./')}"
+    return _check_url(root, live=True, live_prober=StatusProber({url: 404}))
+
+
+@pytest.mark.parametrize(
+    ("guide", "declared"),
+    [
+        ("./gone.md?v=1", "./gone.md?v=1"),
+        ("./gone.md", "./gone.md"),
+        ("./gone.md", f"{_BASE}gone.md"),
+    ],
+    ids=["probed", "declared", "absolute"],
+)
+def test_a_guide_link_to_a_linked_file_gives_only_the_link_finding(
+    catalog: CatalogBuilder, guide: str, declared: str
+) -> None:
+    report = _check_absent(catalog, guide, declared)
+    assert len(findings_for(report, "PTL-LIV-006")) == 1
+    assert findings_for(report, "PTL-FIL-006") == []
+
+
+def test_a_guide_link_to_the_files_of_a_glob_is_not_asked(catalog: CatalogBuilder) -> None:
+    catalog.collection("roads", **{"partition:glob": "./p/*.parquet"})
+    root = _with_guide(catalog.write(), "[a](roads/p/1.parquet) [b](roads/p/) [c](roads/)")
+    prober = StatusProber(
+        dict.fromkeys([f"{_BASE}roads/p/1.parquet", f"{_BASE}roads/p/", f"{_BASE}roads/"], 404)
+    )
+    assert findings_for(_check_url(root, live=True, live_prober=prober), "PTL-FIL-006") == []
+
+
+def test_a_host_that_fails_on_a_guide_link_gives_one_warning(catalog: CatalogBuilder) -> None:
+    root = catalog.write()
+    with (root / "README.md").open("a", encoding="utf-8") as readme:
+        readme.write("\n[a](./a.md?sig=secret) and [b](./b.md)\n")
+
+    class DeadForGuides(StatusProber):
+        def head(self, url: str) -> ProbeResponse:
+            if url.endswith((".json", "S.md", "README.md")):
+                return super().head(url)
+            raise OSError(f"{url}: connection refused")
+
+    report = _check_url(root, live=True, live_prober=DeadForGuides())
+    failed = [f for f in report.findings if "guide link " in f.message]
+    assert [f.rule_id for f in failed] == ["PTL-LIV-000"]
+    assert "secret" not in failed[0].message
+    assert findings_for(report, "PTL-FIL-006") == []
