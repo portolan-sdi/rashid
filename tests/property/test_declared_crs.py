@@ -14,11 +14,11 @@ pytest.importorskip("rasterio")
 from hypothesis import given
 from hypothesis import strategies as st
 
-from rashid_core import validate
+from rashid_core import ValidationOptions, validate
 from rashid_core._media import PMTILES_MEDIA_TYPE
 from rashid_core.ids import DAT_CONSISTENCY
 from rashid_core.model import Finding, Severity
-from tests.conftest import CatalogBuilder, findings_for
+from tests.conftest import PORTOLAN_URI, CatalogBuilder, findings_for
 from tests.integration import _data_assets as assets
 from tests.integration.test_declared_crs import declared_as, parquet_item, write_pmtiles
 
@@ -74,3 +74,22 @@ def test_each_field_is_right_exactly_when_it_names_the_crs_of_the_file(
         root = parquet_item(Path(tmp), {field: declared_as(field, declared)}, epsg=actual)
         found = [f for f in _consistency(root) if f.json_pointer == f"/properties/{field}"]
         assert len(found) == (declared != actual)
+
+
+@given(
+    versions=st.sets(st.sampled_from(["v1.0.0", "v1.2.0", "v2.0.0", "v2.1.0", "v10.0.0"])),
+    fields=st.sets(_FIELDS),
+)
+def test_proj_epsg_is_removed_only_for_a_collection_on_v2_or_later(
+    versions: set[str], fields: set[str]
+) -> None:
+    base = "https://stac-extensions.github.io/projection"
+    uris = [PORTOLAN_URI, *(f"{base}/{version}/schema.json" for version in sorted(versions))]
+    values = {field: declared_as(field, 4326) for field in fields}
+    with TemporaryDirectory() as tmp:
+        catalog = CatalogBuilder(Path(tmp))
+        catalog.collection("roads", stac_extensions=uris, **values)
+        report = validate(catalog.write(), options=ValidationOptions(extensions=False, data=False))
+        found = findings_for(report, "PTL-DAT-029")
+    on_v1 = bool(versions & {"v1.0.0", "v1.2.0"})
+    assert bool(found) == ("proj:epsg" in fields and bool(versions) and not on_v1)

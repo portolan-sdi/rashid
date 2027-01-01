@@ -77,6 +77,7 @@ from rashid_core.rules.links import (
     StructuralLinkTypeRule,
 )
 from rashid_core.rules.partitions import PartitionFieldsRule, PartitionGlobSchemeRule
+from rashid_core.rules.projection import RemovedEpsgRule
 from rashid_core.rules.provenance import (
     MirrorCanonicalLinkRule,
     MirrorUpdatedRule,
@@ -206,6 +207,7 @@ DEFAULT_RULES: tuple[Rule, ...] = (
     ItemMirrorPresentRule(),
     ItemMirrorRegistrationRule(),
     UnmarkedItemMirrorRule(),
+    RemovedEpsgRule(),
 )
 
 
@@ -215,6 +217,7 @@ _METADATA_SPEC_NOTES = {
     "PTL-PRO-004": "The official-catalog upstream-link sentence has no RFC 2119 keyword.",
     "PTL-CLS-001": "The extension registry row for Classification, a SHOULD for classified"
     " rasters with classification:classes, has no manifest ID.",
+    "PTL-DAT-029": "The delegated projection extension fields have no manifest ID.",
 }
 
 _PASS_CHECKS: tuple[CheckInfo, ...] = (

@@ -281,6 +281,7 @@ modules = [
     "rashid_core.rules.license",
     "rashid_core.rules.links",
     "rashid_core.rules.partitions",
+    "rashid_core.rules.projection",
     "rashid_core.rules.provenance",
     "rashid_core.rules.providers",
     "rashid_core.rules.temporal",
