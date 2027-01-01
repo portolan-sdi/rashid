@@ -8,12 +8,14 @@ from __future__ import annotations
 import json
 import math
 import re
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
 
-from rashid_core import _json
+from rashid_core import ValidationOptions, _json, validate
 from rashid_core.catalog import CatalogGraph
+from rashid_core.model import Finding, Severity
+from tests.conftest import CatalogBuilder, mutate_json, thumbnail_asset
 
 
 @pytest.mark.parametrize(
@@ -107,14 +109,77 @@ def test_a_catalog_that_fails_to_parse_keeps_its_parse_error(tmp_path: Path, raw
     assert node.parse_error == expected
 
 
-def test_a_catalog_with_nan_still_loads(tmp_path: Path) -> None:
-    (tmp_path / "catalog.json").write_bytes(
-        b'{"type": "Catalog", "id": "c", "description": "d", "links": [], "x": NaN}'
-    )
+@pytest.mark.parametrize("beside", [False, True])
+def test_an_item_with_nan_belongs_to_its_collection(catalog: CatalogBuilder, beside: bool) -> None:
+    catalog.collection("roads")
+    root = catalog.write()
+    if beside:
+        text = '{"type": "Catalog", "id": "r", "links": []}'
+        (root / "roads" / "catalog.json").write_text(text, encoding="utf-8")
+    text = '{"type": "Feature", "stac_version": "1.1.0", "x": NaN}'
+    (root / "roads" / "seg.json").write_text(text, encoding="utf-8")
+    graph = CatalogGraph.load(root)
+    parent = graph.parent_of(graph.nodes[PurePosixPath("roads/seg.json")])
+    assert parent is not None
+    assert parent.path == PurePosixPath("roads/collection.json")
+
+
+def test_an_item_with_nan_still_counts_as_an_item(catalog: CatalogBuilder) -> None:
+    """A collection of two items is no single-file collection when one item is unparseable."""
+    roads = catalog.collection("roads", assets={"thumbnail": thumbnail_asset()})
+    for name in ("seg1", "seg2"):
+        roads.item(name)
+    root = catalog.write()
+    item = root / "roads" / "seg1" / "seg1.json"
+    mutate_json(item, lambda data: data.__setitem__("x", float("nan")))
+    rules = {f.rule_id for f in validate(root, options=ValidationOptions(data=False)).findings}
+    assert "PTL-GEN-001" in rules
+    assert "PTL-COL-001" not in rules
+
+
+def test_a_deep_value_becomes_json() -> None:
+    value: object = math.inf
+    for _ in range(700):
+        value = [value]
+    finding = Finding("PTL-GEN-000", Severity.ERROR, "deep", ".", actual=value)
+    assert '"inf"' in json.dumps(finding.to_dict(), allow_nan=False)
+
+
+@pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])
+def test_a_catalog_with_a_constant_that_is_not_json_is_unparseable(
+    tmp_path: Path, constant: str
+) -> None:
+    head = '{"type": "Catalog", "id": "c", "description": "d", "links": [], "x": '
+    text = head + constant + "}"
+    (tmp_path / "catalog.json").write_text(text, encoding="utf-8")
 
     graph = CatalogGraph.load(tmp_path)
 
     (node,) = graph.nodes.values()
-    assert node.parse_error is None
-    assert node.kind == "catalog"
-    assert math.isnan(node.data["x"])
+    assert node.parse_error == f"{constant} is not valid JSON"
+
+
+@pytest.mark.parametrize("linked", [True, False])
+def test_an_unparseable_item_named_collection_json_contains_nothing(
+    tmp_path: Path, linked: bool
+) -> None:
+    names = ["./first/second/second.json", *(["./first/collection.json"] if linked else [])]
+    links = [{"rel": "item", "href": href} for href in names]
+    documents = {
+        "catalog.json": {"type": "Catalog"},
+        "roads/collection.json": {"type": "Collection", "links": links},
+        "roads/first/collection.json": {
+            "type": "Feature",
+            "stac_version": "1.1.0",
+            "x": float("nan"),
+        },
+        "roads/first/second/second.json": {"type": "Feature", "stac_version": "1.1.0"},
+    }
+    for name, document in documents.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(json.dumps(document), encoding="utf-8")
+    graph = CatalogGraph.load(tmp_path)
+    assert graph.nodes[PurePosixPath("roads/first/collection.json")].parse_error is not None
+    roads = graph.nodes[PurePosixPath("roads/collection.json")]
+    assert graph.parent_of(graph.nodes[PurePosixPath("roads/first/second/second.json")]) is roads
+    assert not graph.is_incomplete(roads, containers=True)

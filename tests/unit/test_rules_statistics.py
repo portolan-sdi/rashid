@@ -104,6 +104,12 @@ def test_shared_bands_are_read_too(catalog: CatalogBuilder) -> None:
 
 
 def test_an_infinite_value_keeps_the_report_valid_json(catalog: CatalogBuilder) -> None:
-    """``1e309`` in a JSON document is infinity in Python."""
-    (finding,) = _findings(catalog, bands=[_band({"minimum": 1e309, "maximum": [1e309]})])
+    """``1e309`` in a JSON document is infinity in Python, and the word ``Infinity`` is no JSON."""
+    bands = [_band({"minimum": "1e309", "maximum": ["1e309"]})]
+    entry = {"href": "./d.tif", "type": "image/tiff", "roles": ["data"], "bands": bands}
+    catalog.collection("roads", assets={}).item("part", assets={"data": entry})
+    item = catalog.write() / "roads" / "part" / "part.json"
+    item.write_text(item.read_text(encoding="utf-8").replace('"1e309"', "1e309"), encoding="utf-8")
+    report = validate(catalog.root, options=ValidationOptions(extensions=False, data=False))
+    (finding,) = findings_for(report, "PTL-DAT-028")
     assert finding.actual == {"minimum": "inf", "maximum": "[inf]"}

@@ -5,6 +5,7 @@ A rule emits zero or more findings; the absence of findings is a pass.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
@@ -61,9 +62,20 @@ class Finding:
         if self.fix_hint is not None:
             d["fix_hint"] = self.fix_hint
         if self.expected is not None:
-            d["expected"] = self.expected
+            d["expected"] = _finite(self.expected)
         if self.actual is not None:
-            d["actual"] = self.actual
+            d["actual"] = _finite(self.actual)
         if self.data is not None:
-            d["data"] = self.data
+            d["data"] = _finite(self.data)
         return d
+
+
+def _finite(value: Any) -> Any:
+    """``value`` with text for each NaN and infinity, such as 1e400, which JSON cannot hold."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, dict):
+        return dict(zip(value, map(_finite, value.values()), strict=True))
+    if isinstance(value, (list, tuple)):
+        return list(map(_finite, value))  # map adds no Python frame for each level.
+    return value

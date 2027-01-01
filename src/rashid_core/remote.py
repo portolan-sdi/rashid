@@ -234,10 +234,10 @@ def _follow_paths(base: str, rel: str, body: bytes) -> list[str]:
     Only STAC objects lead anywhere; catalogs and collections add ``AGENTS.md`` and ``README.md``.
     """
     try:
-        data = _json.loads(body)
+        data, error = _json.loads_document(body)
     except ValueError:
         return []
-    if not isinstance(data, dict):
+    if error is not None or not isinstance(data, dict):
         return []
     stac_type = data.get("type")
     if stac_type not in ("Catalog", "Collection", "Feature"):

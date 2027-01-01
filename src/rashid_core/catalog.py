@@ -208,6 +208,10 @@ class CatalogGraph:
         default=None, init=False, repr=False, compare=False
     )
     _lost: set[PurePosixPath] | None = field(default=None, init=False, repr=False, compare=False)
+    #: Items that hold NaN or Infinity, whose nodes do not say what they are.
+    _failed_items: set[PurePosixPath] = field(
+        default_factory=set, init=False, repr=False, compare=False
+    )
     _linked_items: set[PurePosixPath] | None = field(
         default=None, init=False, repr=False, compare=False
     )
@@ -292,11 +296,12 @@ class CatalogGraph:
                     rel_dir / filename if rel_dir != PurePosixPath(".") else PurePosixPath(filename)
                 )
                 try:
-                    data = _json.loads((Path(dirpath) / filename).read_text(encoding="utf-8"))
+                    text = (Path(dirpath) / filename).read_text(encoding="utf-8")
+                    data, error = _json.loads_document(text)
                 except (ValueError, UnicodeDecodeError) as exc:
                     graph._add_document(rel, None, parse_error=str(exc))
                     continue
-                graph._add_document(rel, data)
+                graph._add_document(rel, data, parse_error=error)
         return graph
 
     @classmethod
@@ -327,8 +332,11 @@ class CatalogGraph:
     ) -> None:
         """Keep one parsed JSON file if it is a STAC object, as :meth:`load` describes."""
         structural = rel.name in _STRUCTURAL_NAMES
-        if not isinstance(data, dict):
-            if structural:
+        kind = _detect_kind(data) if isinstance(data, dict) else "unknown"
+        if not isinstance(data, dict) or parse_error is not None:
+            if kind == "item":
+                self._failed_items.add(rel)
+            if structural or kind == "item":
                 self.nodes[rel] = Node(
                     path=rel,
                     abs_path=self.root_path / rel,
@@ -342,7 +350,6 @@ class CatalogGraph:
                     ),
                 )
             return
-        kind = _detect_kind(data)
         if not structural and kind != "item":
             return
         raw_id = data.get("id")
@@ -517,13 +524,18 @@ class CatalogGraph:
 
     def _is_container(self, path: PurePosixPath) -> bool:
         """True for a file with the name of a catalog or a collection that no ``item`` link names."""
+        is_item = path in self._failed_items or path in self._item_paths()
+        return path.name in _STRUCTURAL_NAMES and not is_item
+
+    def _item_paths(self) -> set[PurePosixPath]:
+        """Each path that an ``item`` link names."""
         if self._linked_items is None:
             self._linked_items = {
                 target
                 for node in self.iter("catalog", "collection")
                 for target in self._linked_paths(node, "item")
             }
-        return path.name in _STRUCTURAL_NAMES and path not in self._linked_items
+        return self._linked_items
 
     def lost_translations(self, path: PurePosixPath) -> set[PurePosixPath]:
         """The directories above ``path`` of translation roots that were not read or parsed."""
@@ -545,13 +557,14 @@ class CatalogGraph:
         return found
 
     def is_incomplete(self, node: Node, *, containers: bool = False) -> bool:
-        """True when a STAC document below ``node`` was not read, so what it contains is unknown.
+        """True when a STAC document below ``node`` was not read or parsed, so its content is unknown.
 
         ``containers`` asks about catalogs and collections only.
         """
         if self._incomplete is None:
             below: dict[PurePosixPath, bool] = {}
-            for path in self.unread:
+            unparsed = {n.path for n in self.nodes.values() if n.parse_error is not None}
+            for path in self.unread | unparsed:
                 if path.name.endswith(".json"):
                     structural = self._is_container(path)
                     for above in (a for a in path.parents if a in self.dir_listing):
@@ -575,7 +588,8 @@ class CatalogGraph:
             return None
         start = node.path.parent
         # Not by container kind, because a file that does not parse or has a wrong type has none.
-        if node.kind != "item":
+        is_item = node.kind == "item" or node.path in self._failed_items
+        if not is_item:
             start = start.parent
         current = start
         while True:
@@ -584,18 +598,18 @@ class CatalogGraph:
                 for name in _STRUCTURAL_NAMES
                 if (candidate := self.nodes.get(current / name)) is not None
                 and candidate.kind != "item"
+                and (candidate.parse_error is None or self._is_container(candidate.path))
                 and candidate.path != node.path
             ]
             if self._lost_containers(current):
-                if node.kind == "item" and found and found[-1].kind == "collection":
+                if is_item and found and found[-1].kind == "collection":
                     return found[-1]  # It outranks a lost catalog beside it.
                 return next((n for n in found if self._links_to(n, node)), None)
             if len(found) > 1:
                 # An unreadable file contains nothing while a readable one is beside it.
                 wanted = (
                     "collection"
-                    if node.kind == "item"
-                    or (node.kind == "catalog" and self._organizes_items(node))
+                    if is_item or (node.kind == "catalog" and self._organizes_items(node))
                     else "catalog"
                 )
                 if node.kind == "catalog" and self.is_incomplete(node):

@@ -272,13 +272,12 @@ def test_external_versions_need_network_evidence(catalog: CatalogBuilder, rel: s
     assert any("reciprocal successor-version" in f["message"] for f in _findings(root))
 
 
-@pytest.mark.parametrize("history", [None, "", float("inf")])
+@pytest.mark.parametrize("history", [None, "", 42])
 def test_history_links_have_an_href(catalog: CatalogBuilder, history: Any) -> None:
     root = _chain(catalog)
     _link(root, "new", "version-history", history)
     (finding,) = _findings(root)
     assert finding["message"] == (f"version-history href {history!r} names no file")
-    # A number such as 1e400 has no JSON form, so ``actual`` holds text only.
     assert finding.get("actual") == (history if isinstance(history, str) else None)
     _remove(root, "new", "version-history")
     _link(root, "new", "version-history", "../collection.json")

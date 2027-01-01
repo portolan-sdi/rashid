@@ -1194,6 +1194,16 @@ def test_a_root_that_cannot_be_written_is_reported_with_its_cause(
     assert "No space left on device" in finding.message
 
 
+def test_the_crawl_does_not_follow_a_document_with_nan(catalog: CatalogBuilder) -> None:
+    root = _nested(catalog)
+    sector = root / "sector-1" / "catalog.json"
+    mutate_json(sector, lambda data: data.__setitem__("x", float("nan")))
+    fetcher = DirFetcher(root)
+    report = _check_url(root, fetcher, live=False)
+    assert [f.path for f in findings_for(report, "PTL-GEN-001")] == ["sector-1/catalog.json"]
+    assert not any("roads" in url for url in fetcher.calls)
+
+
 def test_a_lost_child_does_not_hide_a_missing_child_link(catalog: CatalogBuilder) -> None:
     """The lost path is known, so it cannot stand in for the object that has no link."""
     catalog.collection("found")
