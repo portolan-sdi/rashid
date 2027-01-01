@@ -118,7 +118,7 @@ A column list on the asset takes priority over a list on the collection. One lis
 
 | Group | Rules | Checks |
 |---|---|---|
-| `PTL-GEN` | 000–002 | Requires a root `catalog.json` and parseable object files. Rule `002` warns when rashid read the catalog over https by following links. A crawl reads only the documents that links point to, so `PTL-LNK-002` cannot report an object without an inbound link, and `PTL-COL-005` cannot report scene files beside a collection. Rule `002` also warns when the crawl stopped at the document limit or when the fetch of a document failed. |
+| `PTL-GEN` | 000–002 | Requires a root `catalog.json` and parseable object files. Rule `002` gives one information finding when rashid read the catalog over https by following links. A crawl reads only the documents that links point to, so `PTL-LNK-002` cannot report an object without an inbound link, and `PTL-COL-005` cannot report scene files beside a collection. Rule `002` warns when the crawl stopped at the document limit or when the fetch of a document failed. |
 | `PTL-LNK` | 001–003, 006–010 | Checks required structural links, child and item completeness, link types, and resolved target objects. Resolves an absolute link through the published base the root `self` link names. Requires a `rel:"icon"` logo to have a renderable media type, title, and relative `href`. Keeps `child` and `item` links out of alternate-language trees. |
 | `PTL-TTL` | 001–003 | Requires non-empty titles and descriptions, human-readable titles, and titles on child and item links. |
 | `PTL-BBX` | 001 | Requires finite, sentinel-free WGS84 bounding boxes with south less than or equal to north. Supports 2D and 3D boxes. |
