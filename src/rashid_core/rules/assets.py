@@ -5,12 +5,12 @@ Field presence and form only; the data pass checks sizes and checksums against t
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from pathlib import PurePosixPath
 from typing import Any
 from urllib.parse import unquote
 
-from rashid_core._href import shown_url, shown_value, split_href
+from rashid_core._href import shown_url, shown_value, split_href, store_member_href
 from rashid_core._media import (
     COG_MEDIA_TYPE,
     STYLE_MEDIA_TYPE,
@@ -24,7 +24,7 @@ from rashid_core._media import (
     serves_declared_type,
     suffix_media_type,
 )
-from rashid_core._multihash import is_well_formed_multihash
+from rashid_core._multihash import decode_multihash, is_well_formed_multihash
 from rashid_core._stac import (
     asset_refers_to_self,
     assets_of,
@@ -40,6 +40,9 @@ from rashid_core._stac import (
 from rashid_core.catalog import CatalogGraph, Node
 from rashid_core.model import Finding, Severity, json_pointer
 from rashid_core.rule import Rule
+
+_Target = tuple[str, ...]
+_Fact = tuple[str, str, object]
 
 
 def _has_data_asset(node: Node) -> bool:
@@ -171,6 +174,102 @@ class DataAssetSingleFileRule(Rule):
                 " on the collection",
                 actual=href,
             )
+
+
+class AssetFactsAgreeRule(Rule):
+    """Assets with the same file give the same ``file:size`` and the same digest.
+
+    The values must match the bytes (PORTO-CORE-030), so two values for one file cannot both be right.
+    """
+
+    id = "PTL-AST-013"
+    spec_ids = ("PORTO-CORE-030",)
+    default_severity = Severity.ERROR
+    description = "assets that link the same file must agree on its size and checksum"
+
+    def check_graph(self, graph: CatalogGraph) -> Iterable[Finding]:
+        first: dict[tuple[_Target, str], tuple[object, str]] = {}
+        reported: set[object] = set()
+        for node, pointer, name, place, facts, target in _places(graph):
+            here = f"{name} of {node.path}"
+            for fact, field, value in facts:
+                other, where = first.setdefault((target, fact), (value, here))
+                if other == value or (target, fact) in reported:
+                    continue
+                # Two assets that share two files, such as an alternate, give one finding.
+                pair = (where, here, fact)
+                if pair in reported:
+                    continue
+                reported |= {pair, (target, fact)}
+                shown = shown_url(str(place["href"]))
+                yield self.finding(
+                    node,
+                    f"{name} gives {field} {value} for '{shown}', but {where}"
+                    f" gives {other} for the same file",
+                    json_pointer=json_pointer(field, prefix=pointer),
+                    fix_hint=f"compute {field} from the file again and correct each asset",
+                    expected=other,
+                    actual=value,
+                )
+
+
+_FACT_FIELDS = {"file:size", "file:checksum"}
+
+
+def _places(
+    graph: CatalogGraph,
+) -> Iterator[tuple[Node, str, str, dict[str, Any], list[_Fact], _Target]]:
+    """(object, pointer of the facts, name, place, facts, target) of each asset and each alternate.
+
+    An alternate of the same type without facts is a copy, so the facts of its asset apply to it.
+    """
+    for node in graph.iter("collection", "item"):
+        for pointer, key, asset in assets_of(node):
+            facts = list(_file_facts(asset))
+            places = [(pointer, f"asset '{key}'", asset, facts)]
+            alternates = asset.get("alternate")
+            for name, other in alternates.items() if isinstance(alternates, dict) else ():
+                if not isinstance(other, dict):
+                    continue
+                own = list(_file_facts(other))
+                place = json_pointer("alternate", name, prefix=pointer)
+                label = f"alternate '{name}' of asset '{key}'" if own else f"asset '{key}'"
+                kinds = {_type_parts(e.get("type")) for e in (asset, {**asset, **other})}
+                # A malformed fact of its own hides the fact of the asset.
+                copied = facts if len(kinds) == 1 and not other.keys() & _FACT_FIELDS else []
+                places.append((place if own else pointer, label, other, own or copied))
+            for place, label, holder, known in places:
+                if known and (target := _target(node, graph, asset, holder)) is not None:
+                    yield node, place, label, holder, known, target
+
+
+def _type_parts(media_type: object) -> frozenset[str]:
+    """A media type and its parameters, without their order and case."""
+    return frozenset(part.strip().lower() for part in str(media_type).split(";"))
+
+
+def _target(
+    node: Node, graph: CatalogGraph, asset: dict[str, Any], place: dict[str, Any]
+) -> _Target | None:
+    """The file that an asset or its alternate names; a bucket name alone names no service."""
+    href = place.get("href")
+    if not isinstance(href, str) or _absolute_scheme(href) not in (None, "http", "https"):
+        return None
+    # A store is a prefix, with or without a last slash, and an object can have the same name.
+    store = is_zarr_store_asset({**asset, **place})
+    target = graph.target_of(node, store_member_href(href, "") if store else href)
+    return (*target, "store") if target is not None and store else target
+
+
+def _file_facts(asset: dict[str, Any]) -> Iterator[_Fact]:
+    """(what is compared, its field, its value); digests compare by hash function and length."""
+    size = asset.get("file:size")
+    if is_integer(size) and size >= 0:
+        yield "size", "file:size", int(size)
+    decoded = decode_multihash(asset.get("file:checksum"))
+    if decoded is not None:
+        code, digest = decoded
+        yield f"digest {code:#x} {len(digest)}", "file:checksum", digest.hex()
 
 
 def _absolute_scheme(href: object) -> str | None:

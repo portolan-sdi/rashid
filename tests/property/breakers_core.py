@@ -403,6 +403,15 @@ breaks("PTL-AST-001")(_edit_collection(lambda data: data["assets"]["data"].pop("
 breaks("PTL-AST-003")(_edit_collection(lambda data: data["assets"]["data"].pop("file:size")))
 
 
+@breaks("PTL-AST-013")
+def _two_sizes_for_one_file(root: Path) -> None:
+    _edit_collection(
+        lambda data: data["assets"].update(
+            again={**data["assets"]["data"], "file:size": data["assets"]["data"]["file:size"] + 1}
+        )
+    )(root)
+
+
 @breaks("PTL-AST-007")
 def _collection_without_data(root: Path) -> None:
     """An itemless collection with no data asset; items would carry it instead."""

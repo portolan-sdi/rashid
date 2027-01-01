@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import posixpath
+import re
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path, PurePath, PurePosixPath
@@ -19,16 +20,31 @@ from rashid_core._href import (
     crawl_mirror_path,
     has_host_drive,
     host_path,
+    href_suffix,
     is_absolute_href,
     names_directory,
+    object_location,
     relative_href,
     relative_path,
+    resolve_live_base,
     resolve_local_href,
     self_link_base,
+    split_href,
     structural_prefix,
+    wire_url,
 )
 
 Kind = Literal["catalog", "collection", "item", "unknown"]
+
+_RESERVED = re.compile(r"%(2[1346-9A-CF]|3[ABDF]|40|5[BD])", re.IGNORECASE)
+_KEPT = "%EE%80%80"  # A private-use character stands for the escape in an identity.
+
+
+def _keep_reserved(url: str) -> str:
+    """Some hosts read a reserved character and its escape as two keys, such as + and %2B."""
+    path, mark, query = url.partition("?")
+    return _RESERVED.sub(lambda escape: _KEPT + escape[1].upper(), path) + mark + query
+
 
 ROOT_CATALOG = PurePosixPath("catalog.json")
 _STRUCTURAL_NAMES = ("catalog.json", "collection.json")
@@ -196,6 +212,9 @@ class CatalogGraph:
     )
     _items: dict[PurePosixPath, list[Node]] | None = field(default=None, repr=False, compare=False)
     _organizing: set[PurePosixPath] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _location_base: tuple[str | None, bool] | None = field(
         default=None, init=False, repr=False, compare=False
     )
     _queries: dict[PurePosixPath, set[str]] | None = field(
@@ -474,6 +493,37 @@ class CatalogGraph:
             return True, None  # An empty segment names no file of the tree.
         # The crawl wrote each document below its own URL, so that base comes first.
         return True, self.crawled_path(href) or self.local_path(root, f"./{relative}")
+
+    def target_of(self, node: Node, href: str) -> tuple[str, ...] | None:
+        """One identity for the file of an href, from its decoded path; None when it has none.
+
+        A key that two clients can read in two ways keeps its spelling.
+        """
+        if not containment_href(href) or re.search(
+            "[\ue000\ufffd]", unquote(f"{href} {node.path}")
+        ):
+            return None  # The document itself, or a name whose decoded form is not exact.
+        if self._location_base is None:
+            claimed = self.published_base()
+            named = resolve_live_base(None, self.base_url, claimed)[0]
+            prefix = (self.base_url or claimed or "").partition("://")[2].upper()
+            self._location_base = named, bool(re.search("//|%2F|%EE%80%80|\ue000", prefix))
+        base, unclear = self._location_base
+        if (base is None or unclear) and not is_absolute_href(href):
+            # Two clients can read an empty segment or an escaped slash of the base in two ways.
+            path = self.local_path(node, href)
+            return None if path is None or unclear else (str(path), href_suffix(href).split("#")[0])
+        try:
+            wire = _keep_reserved(wire_url("", href))
+        except UnicodeEncodeError:
+            return None  # No URL can hold this href.
+        parsed = split_href(href)
+        # A path with an empty segment or an escaped slash is sent as written, and so is a user name.
+        written = parsed is None or "@" in parsed.netloc or "//" in parsed.path
+        if parsed is None or written or "%2F" in parsed.path.upper():
+            return (href,) if is_absolute_href(href) else None
+        directory = _keep_reserved(f"{base or ''}{self.href_path(node).parent}/")
+        return object_location(wire, base=directory if base is not None else None)
 
     def path_of(self, node: Node, href: str) -> PurePosixPath | None:
         """The path in the tree for an href that is relative or under either published base.

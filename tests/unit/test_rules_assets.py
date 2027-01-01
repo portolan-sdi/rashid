@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+from itertools import permutations
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from rashid_core import ValidationOptions, validate
+from rashid_core._media import COG_MEDIA_TYPE
+from rashid_core.catalog import CatalogGraph
 from rashid_core.model import Finding, Severity
 from tests.conftest import (
     VALID_MULTIHASH,
@@ -185,6 +188,338 @@ def test_a_null_checksum_is_an_error(catalog: CatalogBuilder, media_type: str) -
     assert "file:checksum is null" in finding.message
     assert ("multihash" in str(finding.fix_hint)) is ("zarr" not in media_type)
     assert findings_for(report, "PTL-AST-004") == []
+
+
+def test_two_sizes_for_one_file_name_both_assets(catalog: CatalogBuilder) -> None:
+    roads = catalog.collection("roads", assets={"data": _asset()})
+    roads.item("seg", assets={"copy": {**_asset(href="../data.parquet"), "file:size": 99}})
+    root = catalog.write()
+    [finding] = findings_for(validate(root, options=_METADATA_ONLY), "PTL-AST-013")
+    assert finding.severity is Severity.ERROR
+    assert (finding.path, finding.json_pointer) == (
+        "roads/seg/seg.json",
+        "/assets/copy/file:size",
+    )
+    assert finding.message == (
+        "asset 'copy' gives file:size 99 for '../data.parquet', but asset 'data' of"
+        " roads/collection.json gives 1234 for the same file"
+    )
+
+
+@pytest.mark.parametrize(
+    ("field", "values", "count"),
+    [
+        ("file:size", [1, 2, 3], 1),
+        ("file:size", [1, 1.0], 0),
+        ("file:checksum", ["1220" + "ab" * 32, "1114" + "ab" * 20], 0),
+        ("file:checksum", ["1220" + "ab" * 32, "1220" + "AB" * 32], 0),
+        ("file:checksum", ["1220" + "ab" * 32, "1220" + "cd" * 32], 1),
+        ("file:checksum", ["1920" + "ab" * 32, "1940" + "ab" * 64], 0),
+    ],
+    ids=[
+        "three-sizes",
+        "one-size",
+        "two-hash-functions",
+        "two-cases",
+        "two-digests",
+        "two-shake-lengths",
+    ],
+)
+def test_one_file_gives_one_finding_for_each_field(
+    catalog: CatalogBuilder, field: str, values: list[Any], count: int
+) -> None:
+    assets = {f"a{index}": _asset(**{field: value}) for index, value in enumerate(values)}
+    catalog.collection("roads", assets=assets)
+    report = validate(catalog.write(), options=_METADATA_ONLY)
+    assert len(findings_for(report, "PTL-AST-013")) == count
+
+
+@pytest.mark.parametrize(
+    "href", ["./\ud800.tif", "https://h.example.org/\ud800.tif", "//[", "a:b", ""]
+)
+def test_an_href_that_no_url_can_hold_is_compared_or_skipped(
+    catalog: CatalogBuilder, href: str
+) -> None:
+    catalog.collection("roads", assets={"data": _asset(href=href)})
+    root = catalog.write()
+    mutate_json(root / "catalog.json", lambda d: d["links"].append(_SELF_LINK))
+    assert findings_for(validate(root, options=_METADATA_ONLY), "PTL-AST-013") == []
+
+
+def test_a_negative_size_does_not_hide_two_valid_sizes(catalog: CatalogBuilder) -> None:
+    sizes = {"a": -1, "b": 100, "c": 200}
+    assets = {name: _asset(**{"file:size": size}) for name, size in sizes.items()}
+    catalog.collection("roads", assets=assets)
+    report = validate(catalog.write(), options=_METADATA_ONLY)
+    [finding] = findings_for(report, "PTL-AST-013")
+    assert (finding.expected, finding.actual) == (100, 200)
+
+
+def test_a_fragment_names_no_shared_file(catalog: CatalogBuilder) -> None:
+    roads = catalog.collection("roads")
+    for index in (1, 2):
+        roads.item(f"seg{index}", assets={"data": _asset(href="#data", **{"file:size": index})})
+    root = catalog.write()
+    # Both items in one directory, where a fragment would resolve to the same directory.
+    (root / "roads" / "seg2" / "seg2.json").rename(root / "roads" / "seg1" / "seg2.json")
+    report = validate(root, options=_METADATA_ONLY)
+    assert findings_for(report, "PTL-AST-013") == []
+
+
+_ZARR = "application/vnd.zarr; version=3"
+_S3 = {
+    "href": "s3://bucket/a.tif",
+    "alternate": {"https": {"href": "https://h.example.org/a.tif"}},
+}
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "published", "count"),
+    [
+        (_S3, {"href": "https://h.example.org/a.tif"}, False, 1),
+        ({"href": "https://h.example.org/a.tif"}, _S3, False, 1),
+        (_S3, _S3, False, 1),
+        (
+            {"href": "./é.tif?v=1"},
+            {"href": "https://pub.example.org/catalog/roads/é.tif?v=1"},
+            True,
+            1,
+        ),
+        ({"href": "/catalog/roads/a.tif"}, {"href": "./a.tif"}, True, 1),
+        ({"href": "//pub.example.org/catalog/roads/a.tif"}, {"href": "./a.tif"}, True, 1),
+        ({"href": "./a.tif?v=1"}, {"href": "./a.tif?v=2"}, False, 0),
+        ({"href": "./a.tif?v=1"}, {"href": "./a.tif?v=2"}, True, 0),
+        ({"href": "./a.zarr", "type": _ZARR}, {"href": "./a.zarr/", "type": _ZARR}, True, 1),
+        ({"href": "./a.zarr/", "type": _ZARR}, {"href": "./a.zarr"}, True, 0),
+        ({"href": "./a.tif"}, {"href": "./b.tif"}, True, 0),
+        (
+            {"href": "./a.tif", "alternate": {"web": {"href": "https://h.org/a.tif"}}},
+            {"href": "./b.tif", "alternate": {"web": {"href": "https://h.org/a.tif"}}},
+            False,
+            1,
+        ),
+        (
+            {"href": "./a.tif"},
+            {"href": "./b.tif", "alternate": {"raw": {"href": "./a.tif", "file:size": 1}}},
+            False,
+            0,
+        ),
+        (
+            {"href": "./a.tif"},
+            {"href": "./b.tif", "alternate": {"raw": {"href": "./a.tif", "file:size": 7}}},
+            False,
+            1,
+        ),
+        ({"href": "../../s.tif"}, {"href": "https://pub.example.org/s.tif"}, True, 1),
+        ({"href": "https://h.org/a.tif"}, {"href": "https://h.org//a.tif"}, False, 0),
+        ({"href": "https://h.org/a+b.tif"}, {"href": "https://h.org/a%2Bb.tif"}, False, 0),
+        ({"href": "https://Al@h.org/a"}, {"href": "https://al@h.org/a"}, False, 0),
+        ({"href": "https://h.org/a%2F%61"}, {"href": "https://h.org/a%2Fa"}, False, 0),
+        ({"href": "https://h.org/a%2Fb"}, {"href": "https://h.org/a%2Fb"}, False, 1),
+        ({"href": "https://h.org/a%2fb"}, {"href": "https://h.org/a%2Fb"}, False, 0),
+        ({"href": "https://h.org/a%2B"}, {"href": "https://h.org/a%EE%80%802B"}, False, 0),
+        ({"href": "https://h.org/a%2Bb+c"}, {"href": "https://h.org/a+b%2Bc"}, False, 0),
+        ({"href": "https://h.org/a.tif#%2B"}, {"href": "https://h.org/a.tif"}, False, 1),
+        ({"href": "https://h.org/a%2bb.tif"}, {"href": "https://h.org/a%2Bb.tif"}, False, 1),
+        ({"href": "https://h.org/a?k=b%2fc"}, {"href": "https://h.org/a?k=b%2Fc"}, False, 0),
+        ({"href": "https://h.org/a%FF.tif"}, {"href": "https://h.org/a%FE.tif"}, False, 0),
+        ({"href": "https://h.org/a?k=b%2fc"}, {"href": "https://h.org/a?k=b%2fc"}, False, 1),
+        ({"href": "./a/b.tif"}, {"href": "./a//b.tif"}, True, 0),
+    ],
+)
+def test_spellings_of_one_file(
+    catalog: CatalogBuilder,
+    first: dict[str, Any],
+    second: dict[str, Any],
+    published: bool,
+    count: int,
+) -> None:
+    assets = {
+        "a": _asset(**first, **{"file:size": 1}),
+        "b": _asset(**second, **{"file:size": 2}),
+    }
+    catalog.collection("roads", assets=assets)
+    root = catalog.write()
+    if published:
+        mutate_json(root / "catalog.json", lambda d: d["links"].append(_SELF_LINK))
+    report = validate(root, options=_METADATA_ONLY)
+    assert len(findings_for(report, "PTL-AST-013")) == count
+
+
+@pytest.mark.parametrize("order", list(permutations(range(3))))
+def test_each_shared_file_of_three_assets_gives_one_finding(
+    catalog: CatalogBuilder, order: tuple[int, ...]
+) -> None:
+    def copy(name: str) -> dict[str, Any]:
+        return {"alternate": {"https": {"href": f"https://h.example.org/{name}.tif"}}}
+
+    places = [
+        {"href": "./a.tif", **copy("one")},
+        {"href": "https://h.example.org/one.tif"},
+        {"href": "./a.tif", **copy("two")},
+    ]
+    assets = {f"a{i}": _asset(**places[n], **{"file:size": n + 1}) for i, n in enumerate(order)}
+    catalog.collection("roads", assets=assets)
+    report = validate(catalog.write(), options=_METADATA_ONLY)
+    assert len(findings_for(report, "PTL-AST-013")) == 2
+
+
+def test_a_conflict_in_an_alternate_names_the_alternate(catalog: CatalogBuilder) -> None:
+    copy = {"raw": {"href": "./a.tif", "file:size": 7}}
+    assets = {"a": _asset(href="./a.tif"), "b": _asset(href="./b.tif", alternate=copy)}
+    catalog.collection("roads", assets=assets)
+    [finding] = findings_for(validate(catalog.write(), options=_METADATA_ONLY), "PTL-AST-013")
+    assert finding.json_pointer == "/assets/b/alternate/raw/file:size"
+    assert finding.message.startswith(
+        "alternate 'raw' of asset 'b' gives file:size 7 for './a.tif'"
+    )
+
+
+@pytest.mark.parametrize("scheme", ["s3", "gs", "az", "s3a", "file"])
+def test_a_href_that_does_not_name_its_service_is_not_compared(
+    catalog: CatalogBuilder, scheme: str
+) -> None:
+    """Two services can have a bucket with one name."""
+    href = f"{scheme}://data/a.tif"
+    assets = {name: _asset(href=href, **{"file:size": len(name)}) for name in ("a", "bb")}
+    catalog.collection("roads", assets=assets)
+    report = validate(catalog.write(), options=_METADATA_ONLY)
+    assert findings_for(report, "PTL-AST-013") == []
+
+
+@pytest.mark.parametrize(
+    ("base", "count"),
+    [
+        ("https://h.org/a//cat", 0),
+        ("https://h.org/a//", 0),
+        ("https://h.org/a%2fcat", 0),
+        ("https://h.org/a%EE%80%802B", 0),
+        ("https://h.org/cat", 1),
+    ],
+)
+def test_a_published_base_with_an_empty_segment_is_not_compared(
+    catalog: CatalogBuilder, base: str, count: int
+) -> None:
+    hrefs = ("./x.tif", "./%78.tif", f"{base.replace('a//', 'a/').rstrip('/')}/roads/x.tif")
+    assets = {h: _asset(href=h, **{"file:size": i}) for i, h in enumerate(hrefs)}
+    catalog.collection("roads", assets=assets)
+    root = catalog.write()
+    link = {"rel": "self", "href": f"{base}/catalog.json", "type": "application/json"}
+    mutate_json(root / "catalog.json", lambda data: data["links"].append(link))
+    report = validate(root, options=_METADATA_ONLY)
+    assert len(findings_for(report, "PTL-AST-013")) == count
+
+
+def test_the_self_link_is_read_once_for_all_assets(
+    catalog: CatalogBuilder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[CatalogGraph] = []
+    read = CatalogGraph.published_base
+
+    def counted(graph: CatalogGraph) -> str | None:
+        calls.append(graph)
+        return read(graph)
+
+    monkeypatch.setattr(CatalogGraph, "published_base", counted)
+    catalog.collection("roads")
+    root = catalog.write()
+    mutate_json(root / "catalog.json", lambda d: d["links"].append(_SELF_LINK))
+    graph = CatalogGraph.load(root)
+    for index in range(5):
+        graph.target_of(next(graph.iter("collection")), f"./{index}.tif")
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("other", "count"),
+    [
+        ({"type": "IMAGE/TIFF;profile=cloud-optimized; application=geotiff"}, 1),
+        ({"type": "image/tiff; application=geotiff"}, 0),
+        ({"file:size": -1}, 0),
+        ({}, 1),
+    ],
+)
+def test_an_alternate_takes_the_facts_that_it_does_not_give(
+    catalog: CatalogBuilder, other: dict[str, Any], count: int
+) -> None:
+    fields: Any = {"type": COG_MEDIA_TYPE, "file:size": 1}
+    copy = {"web": {"href": "./b.png", **other}}
+    assets = {
+        "a": _asset(href="./a.png", alternate=copy, **fields),
+        "b": _asset(href="./b.png", **{**fields, "file:size": 2}),
+    }
+    catalog.collection("roads", assets=assets)
+    report = validate(catalog.write(), options=_METADATA_ONLY)
+    assert len(findings_for(report, "PTL-AST-013")) == count
+
+
+def test_an_escape_in_a_directory_name_is_no_reserved_character(tmp_path: Path) -> None:
+    names = ("a%2B", "a%EE%80%802B")
+    documents = {f"{name}/collection.json": {"type": "Collection"} for name in names}
+    graph = CatalogGraph.from_documents(tmp_path, documents)
+    graph.base_url = "https://h.org/cat/"
+    first, second = (graph.target_of(node, "./a.tif") for node in graph.iter("collection"))
+    assert first != second
+
+
+def test_an_alternate_has_its_own_type(catalog: CatalogBuilder) -> None:
+    packed: Any = {"href": "./a.zip", "type": "application/zip"}
+    stored: Any = {"href": "./b.zarr", "type": _ZARR}
+    assets = {
+        "a": _asset(href="./a.zarr", type=_ZARR, alternate={"z": {**packed, "file:size": 1}}),
+        "b": _asset(**packed, **{"file:size": 2}),
+        "c": _asset(href="./c.zip", type="application/zip", alternate={"z": stored}),
+        "d": _asset(**stored, **{"file:size": 3}),
+    }
+    catalog.collection("roads", assets=assets)
+    [finding] = findings_for(validate(catalog.write(), options=_METADATA_ONLY), "PTL-AST-013")
+    assert "'./a.zip'" in finding.message
+
+
+def test_an_alternate_without_an_asset_href_is_compared(catalog: CatalogBuilder) -> None:
+    url = "https://h.example.org/one.tif"
+    assets = {
+        "a": _asset(href=url, **{"file:size": 2}),
+        "b": {"alternate": {"https": {"href": url}, "x": None}, "file:size": 3},
+    }
+    catalog.collection("roads", assets=assets)
+    report = validate(catalog.write(), options=_METADATA_ONLY)
+    [finding] = findings_for(report, "PTL-AST-013")
+    assert finding.json_pointer == "/assets/b/file:size"
+
+
+@pytest.mark.parametrize("names", list(permutations("abc")))
+def test_the_order_of_assets_does_not_change_the_number_of_conflicts(
+    catalog: CatalogBuilder, names: tuple[str, ...]
+) -> None:
+    copy = {"alternate": {"raw": {"href": "./y.tif"}}}
+    assets = {
+        "a": _asset(href="./x.tif", **{"file:size": 1, **copy}),
+        "b": _asset(href="./x.tif", **{"file:size": 2, **copy}),
+        "c": _asset(href="./y.tif", **{"file:size": 3}),
+    }
+    catalog.collection("roads", assets={name: assets[name] for name in names})
+    report = validate(catalog.write(), options=_METADATA_ONLY)
+    assert len(findings_for(report, "PTL-AST-013")) == 2
+
+
+def test_two_sizes_for_a_url_hide_its_password(catalog: CatalogBuilder) -> None:
+    href = "https://user:secret@host.example.org/a.tif"
+    assets = {name: _asset(href=href, **{"file:size": len(name)}) for name in ("a", "bb")}
+    catalog.collection("roads", assets=assets)
+    [finding] = findings_for(validate(catalog.write(), options=_METADATA_ONLY), "PTL-AST-013")
+    assert "'https://host.example.org/a.tif'" in finding.message
+    assert "secret" not in str(finding.to_dict())
+
+
+def test_two_sizes_for_a_signed_url_hide_the_signature(catalog: CatalogBuilder) -> None:
+    href = "https://host.example.org/a.tif?sig=secret"
+    assets = {name: {**_asset(href=href), "file:size": len(name)} for name in ("a", "bb")}
+    catalog.collection("roads", assets=assets)
+    report = validate(catalog.write(), options=_METADATA_ONLY)
+    [finding] = findings_for(report, "PTL-AST-013")
+    assert "'https://host.example.org/a.tif'" in finding.message
+    assert "secret" not in str(finding.to_dict())
 
 
 def test_missing_checksum(catalog: CatalogBuilder) -> None:

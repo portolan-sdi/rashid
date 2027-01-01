@@ -14,6 +14,7 @@ from rashid_core import ids
 from rashid_core.model import Severity
 from rashid_core.rule import Rule
 from rashid_core.rules.assets import (
+    AssetFactsAgreeRule,
     AssetFieldsRule,
     AssetFileFieldsRule,
     AssetHrefSchemeRule,
@@ -167,6 +168,7 @@ DEFAULT_RULES: tuple[Rule, ...] = (
     AssetFieldsRule(),
     AssetHrefSchemeRule(),
     DataAssetSingleFileRule(),
+    AssetFactsAgreeRule(),
     AssetTitleDescriptionRule(),
     CogMediaTypeRule(),
     DeclaredTypeRule(),
