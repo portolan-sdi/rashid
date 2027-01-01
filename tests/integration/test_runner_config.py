@@ -10,7 +10,14 @@ from click.testing import CliRunner
 
 from rashid_core import RulesConfig, Severity, ValidationOptions, validate
 from rashid_core.cli import main
-from tests.conftest import CatalogBuilder, findings_for, mutate_json, rule_ids
+from tests.conftest import (
+    CatalogBuilder,
+    default_asset,
+    findings_for,
+    mutate_json,
+    rule_ids,
+    thumbnail_asset,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -107,8 +114,8 @@ def _noisy(catalog: CatalogBuilder, count: int) -> Path:
     From twenty collections up, the root also trips ``PTL-CAT-001``, for one finding more.
     """
     for index in range(count):
-        collection = catalog.collection(f"roads_{index}", title=f"Road centerlines {index}")
-        collection.overrides["title"] = f"road_centerlines_{index}"
+        asset = {key: value for key, value in default_asset().items() if key != "file:size"}
+        catalog.collection(f"roads_{index}", assets={"data": asset, "thumbnail": thumbnail_asset()})
     return catalog.write()
 
 
@@ -116,7 +123,7 @@ def test_cli_lists_findings_below_the_threshold(catalog: CatalogBuilder) -> None
     root = _noisy(catalog, 3)
     result = CliRunner().invoke(main, ["check", "--no-data", str(root)])
     assert "Too many to list" not in result.output
-    assert result.output.count("PTL-TTL-002") == 3
+    assert result.output.count("PTL-AST-003") == 3
     assert "3 error(s)" not in result.output  # they are warnings
     assert "0 error(s), 3 warning(s), 0 info(s)" in result.output
 
@@ -126,10 +133,10 @@ def test_cli_summarizes_above_the_threshold(catalog: CatalogBuilder) -> None:
     result = CliRunner().invoke(main, ["check", str(root)])
     assert "Too many to list" in result.output
     # One rule block, not sixty lines: the id appears once, with its count.
-    assert result.output.count("PTL-TTL-002") == 1
+    assert result.output.count("PTL-AST-003") == 1
     assert "60x" in result.output
     assert "... 57 more in 60 files" in result.output
-    assert "titles must be human-readable" in result.output
+    assert "assets should carry file metadata" in result.output
 
 
 @pytest.mark.parametrize("mode", ["--all", "--summary"])
@@ -148,7 +155,7 @@ def test_cli_prints_a_finding_about_a_lone_surrogate(catalog: CatalogBuilder, mo
 def test_cli_summary_keeps_the_counts_line(catalog: CatalogBuilder) -> None:
     root = _noisy(catalog, 60)
     result = CliRunner().invoke(main, ["check", "--no-data", str(root)])
-    # Sixty title warnings, plus the root's own fan-out warning.
+    # Sixty asset warnings, plus the root's own fan-out warning.
     assert "0 error(s), 61 warning(s), 0 info(s) across" in result.output
     assert result.exit_code == 0  # warnings alone still pass
 
@@ -157,13 +164,13 @@ def test_cli_all_lists_every_finding_above_the_threshold(catalog: CatalogBuilder
     root = _noisy(catalog, 60)
     result = CliRunner().invoke(main, ["check", str(root), "--all"])
     assert "Too many to list" not in result.output
-    assert result.output.count("PTL-TTL-002") == 60
+    assert result.output.count("PTL-AST-003") == 60
 
 
 def test_cli_summary_collapses_below_the_threshold(catalog: CatalogBuilder) -> None:
     root = _noisy(catalog, 3)
     result = CliRunner().invoke(main, ["check", str(root), "--summary"])
-    assert result.output.count("PTL-TTL-002") == 1
+    assert result.output.count("PTL-AST-003") == 1
     assert "3x" in result.output
     # The note explains an automatic collapse; here the caller asked for it.
     assert "Too many to list" not in result.output
@@ -199,8 +206,8 @@ def test_cli_json_carries_the_summary_and_every_finding(catalog: CatalogBuilder)
     assert len(payload["findings"]) == 61  # JSON never truncates
     assert payload["summary"]["by_severity"] == {"error": 0, "warning": 61, "info": 0}
     rows = {row["rule_id"]: row for row in payload["summary"]["by_rule"]}
-    assert rows["PTL-TTL-002"]["count"] == 60
-    assert rows["PTL-TTL-002"]["file_count"] == 60
+    assert rows["PTL-AST-003"]["count"] == 60
+    assert rows["PTL-AST-003"]["file_count"] == 60
     # The root's flat sixty children trip the fan-out warning once.
     assert rows["PTL-CAT-001"]["count"] == 1
 

@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from collections.abc import Iterable
+from pathlib import PurePosixPath
 from typing import Any
 
+from rashid_core._stac import indexed_links_of
 from rashid_core.catalog import CatalogGraph, Node
 from rashid_core.model import Finding, Severity, json_pointer
 from rashid_core.rule import Rule
@@ -112,6 +115,69 @@ class LinkTitleRule(Rule):
                     fix_hint="add a title to the link, matching the title of the object it"
                     " points at",
                 )
+
+
+_SHOWN = 200  # The characters of a title that a finding shows.
+
+
+class LinkTitleMatchRule(Rule):
+    """A child or parent link gives the title of the object that it names.
+
+    A short label can be deliberate, so this warns; a repeated wrong title gives one finding.
+    """
+
+    id = "PTL-TTL-004"
+    spec_ids = ()  # No sentence of the spec says that the two titles match.
+    default_severity = Severity.WARNING
+    description = "the title of a child or parent link should match the title of its target"
+
+    def check_graph(self, graph: CatalogGraph) -> Iterable[Finding]:
+        first: dict[tuple[PurePosixPath, str], tuple[Node, int, str, str]] = {}
+        counts: Counter[tuple[PurePosixPath, str]] = Counter()
+        wanted: dict[PurePosixPath, str] = {}
+        for node in graph.iter("catalog", "collection", "item"):
+            for index, link in indexed_links_of(node):
+                href, title = link.get("href"), link.get("title")
+                if link.get("rel") not in ("child", "parent") or not isinstance(href, str):
+                    continue
+                if not isinstance(title, str) or not title.strip():
+                    continue
+                target = graph.object_of(node, href)
+                actual = target.data.get("title") if target is not None else None
+                # PTL-LNK-006 reports a link to another kind of document.
+                known = target is not None and target.kind in ("catalog", "collection")
+                if target is None or not known or not isinstance(actual, str):
+                    continue
+                folded = _folded(title)
+                if target.path not in wanted:
+                    wanted[target.path] = _folded(actual)
+                differs = wanted[target.path] not in ("", folded)
+                # A crawl asks for a path once, so another query can give another title.
+                if differs and not graph.has_other_request(target.path):
+                    counts[target.path, folded] += 1
+                    first.setdefault((target.path, folded), (node, index, title, actual))
+        for group, (node, index, title, actual) in first.items():
+            count = counts[group]
+            more = f" ({count} links have this title)" if count > 1 else ""
+            yield self.finding(
+                node,
+                f"link title '{_excerpt(title)}' differs from '{_excerpt(actual)}', the title of {group[0]}{more}",
+                json_pointer=json_pointer("links", index, "title"),
+                fix_hint="set the link title to the title of its target, unless the difference"
+                " is intended",
+                expected=actual,
+                actual=title,
+            )
+
+
+def _excerpt(title: str) -> str:
+    """The start of a title, because one long title can occur in many findings."""
+    return title if len(title) <= _SHOWN else f"{title[:_SHOWN]}…"
+
+
+def _folded(title: str) -> str:
+    """The title without differences of case and white space."""
+    return " ".join(title.split()).casefold()
 
 
 def _child_item_links(node: Node) -> Iterable[tuple[int, dict[str, Any]]]:

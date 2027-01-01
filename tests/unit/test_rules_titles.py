@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
+from typing import Any
 
 import pytest
 from click.testing import CliRunner
 
-from rashid_core import validate
+from rashid_core import ValidationOptions, validate
+from rashid_core.catalog import CatalogGraph
 from rashid_core.cli import main
 from rashid_core.model import Severity
+from rashid_core.rules.titles import LinkTitleMatchRule
 from tests.conftest import (
     CatalogBuilder,
     findings_for,
@@ -171,3 +175,99 @@ def test_link_title_pointer_keeps_original_index_through_cli(
     assert len(findings) == 1
     assert findings[0]["json_pointer"] == "/links/1/title"
     assert findings[0]["path"] == "catalog.json"
+
+
+def test_a_repeated_wrong_parent_title_gives_one_finding(catalog: CatalogBuilder) -> None:
+    for name in ("roads", "rail"):
+        catalog.collection(name)
+    root = catalog.write()
+    title = json.loads((root / "catalog.json").read_text(encoding="utf-8"))["title"]
+
+    def rename(data: dict[str, Any]) -> None:
+        for link in data["links"]:
+            if link["rel"] in ("parent", "root"):
+                link["title"] = "Old name"
+
+    for name in ("roads", "rail"):
+        mutate_json(root / name / "collection.json", rename)
+    [finding] = validate(root, options=ValidationOptions(data=False)).findings
+    assert (finding.rule_id, finding.severity) == ("PTL-TTL-004", Severity.WARNING)
+    assert finding.path == "rail/collection.json"
+    assert finding.message == (
+        f"link title 'Old name' differs from '{title}', the title of catalog.json"
+        " (2 links have this title)"
+    )
+
+
+def test_the_top_level_title_of_an_item_is_not_compared(catalog: CatalogBuilder) -> None:
+    catalog.collection("roads").item("seg")
+    root = catalog.write()
+    mutate_json(root / "roads" / "seg" / "seg.json", lambda data: data.update(title="Other"))
+    link = {"rel": "child", "href": "./seg/seg.json", "title": "Segment"}
+    mutate_json(root / "roads" / "collection.json", lambda data: data["links"].append(link))
+    assert findings_for(validate(root), "PTL-TTL-004") == []
+
+
+def test_a_long_title_is_shown_in_part(catalog: CatalogBuilder) -> None:
+    catalog.collection("roads", title="Roads " * 100)
+    root = catalog.write()
+
+    def rename(data: dict[str, Any]) -> None:
+        next(link for link in data["links"] if link["rel"] == "child")["title"] = "x" * 300
+
+    mutate_json(root / "catalog.json", rename)
+    [finding] = [f for f in validate(root).findings if f.rule_id == "PTL-TTL-004"]
+    assert len(finding.message) < 500
+    assert finding.actual == "x" * 300
+
+
+def test_a_title_is_not_compared_with_the_document_of_another_query(tmp_path: Path) -> None:
+    links = [
+        {"rel": "child", "href": f"./roads/collection.json?v={title}", "title": title}
+        for title in ("Roads", "Rivers")
+    ]
+    documents = {
+        "catalog.json": {"type": "Catalog", "links": links},
+        "roads/collection.json": {"type": "Collection", "title": "Roads"},
+    }
+    graph = CatalogGraph.from_documents(tmp_path, documents)
+    assert len(list(LinkTitleMatchRule().check_graph(graph))) == 1
+    graph.base_url = "https://h.example.org/cat/"
+    assert list(LinkTitleMatchRule().check_graph(graph)) == []
+
+
+def test_a_query_of_the_root_names_another_document(tmp_path: Path) -> None:
+    """The crawl asks for the root without a query."""
+    parent = {"rel": "parent", "href": "../catalog.json?lang=fr", "title": "Routes"}
+    documents = {
+        "catalog.json": {"type": "Catalog", "title": "Roads", "links": []},
+        "a/collection.json": {"type": "Collection", "links": [parent]},
+    }
+    graph = CatalogGraph.from_documents(tmp_path, documents)
+    graph.base_url = "https://h.example.org/cat/"
+    assert list(LinkTitleMatchRule().check_graph(graph)) == []
+
+
+def test_an_absolute_link_below_the_url_of_a_crawl_is_compared(tmp_path: Path) -> None:
+    base = "https://h.example.org/cat/"
+    links = [
+        {"rel": "child", "href": f"{base}roads/collection.json{end}", "title": title}
+        for end, title in (("", "Old name"), ("/", "Directory"))
+    ]
+    documents = {
+        "catalog.json": {"type": "Catalog", "links": links},
+        "roads/collection.json": {"type": "Collection", "title": "Roads"},
+    }
+    graph = CatalogGraph.from_documents(tmp_path, documents)
+    graph.base_url = base
+    [finding] = LinkTitleMatchRule().check_graph(graph)
+    assert (finding.actual, finding.expected) == ("Old name", "Roads")
+
+
+def test_the_title_of_an_unknown_document_is_not_advised(catalog: CatalogBuilder) -> None:
+    catalog.collection("roads")
+    root = catalog.write()
+    (root / "roads" / "collection.json").write_text('{"title": "Access denied"}', encoding="utf-8")
+    report = validate(root)
+    assert findings_for(report, "PTL-TTL-004") == []
+    assert findings_for(report, "PTL-LNK-006")

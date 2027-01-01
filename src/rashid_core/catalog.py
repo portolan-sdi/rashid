@@ -532,6 +532,11 @@ class CatalogGraph:
         """
         return self.crawled_path(href) or self._structural_path(node, href)[1]
 
+    def object_of(self, node: Node, href: str) -> Node | None:
+        """The object that an href names, when it is relative or under either published base."""
+        path = self.path_of(node, href)
+        return self._object_at(path, href) if path is not None else None
+
     def has_other_request(self, path: PurePosixPath) -> bool:
         """True when links of a crawl name one path with two queries; the crawl asked for one."""
         if self.base_url is None:

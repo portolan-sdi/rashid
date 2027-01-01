@@ -224,6 +224,16 @@ breaks("PTL-TTL-001")(_edit_collection(lambda data: data.__setitem__("title", ""
 breaks("PTL-TTL-002")(_edit_collection(lambda data: data.__setitem__("title", "road_lines")))
 
 
+@breaks("PTL-TTL-004")
+def _stale_child_title(root: Path) -> None:
+    def mutate(data: Data) -> None:
+        for link in data["links"]:
+            if link["rel"] == "child":
+                link["title"] += " of last year"
+
+    _edit(root / "catalog.json", mutate)
+
+
 @breaks("PTL-TTL-003")
 def _untitled_child_link(root: Path) -> None:
     def mutate(data: Data) -> None:

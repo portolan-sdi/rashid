@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 from typing import Any
@@ -702,7 +703,8 @@ def _shared_directory(catalog: CatalogBuilder) -> Path:
 
 
 def _link_child(catalog_json: Path, href: str) -> None:
-    link = {"rel": "child", "href": href, "type": "application/json", "title": "Child"}
+    title = json.loads((catalog_json.parent / href).read_text(encoding="utf-8"))["title"]
+    link = {"rel": "child", "href": href, "type": "application/json", "title": title}
     mutate_json(catalog_json, lambda data: data["links"].append(link))
 
 

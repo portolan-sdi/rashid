@@ -89,7 +89,12 @@ from rashid_core.rules.provenance import (
 from rashid_core.rules.providers import HostContactRule, ProducerPresentRule, SingleHostRule
 from rashid_core.rules.statistics import PlaceholderStatisticsRule
 from rashid_core.rules.temporal import DatetimePresentRule, DatetimeValidRule
-from rashid_core.rules.titles import HumanReadableTitleRule, LinkTitleRule, TitleDescriptionRule
+from rashid_core.rules.titles import (
+    HumanReadableTitleRule,
+    LinkTitleMatchRule,
+    LinkTitleRule,
+    TitleDescriptionRule,
+)
 from rashid_core.rules.versions import VersionChainRule
 from rashid_core.rules.viz import (
     DefaultStyleRoleRule,
@@ -148,6 +153,7 @@ DEFAULT_RULES: tuple[Rule, ...] = (
     TitleDescriptionRule(),
     HumanReadableTitleRule(),
     LinkTitleRule(),
+    LinkTitleMatchRule(),
     RequiredLinksRule(),
     ChildLinkCompletenessRule(),
     StructuralLinkTypeRule(),
@@ -219,6 +225,8 @@ DEFAULT_RULES: tuple[Rule, ...] = (
 
 _METADATA_SPEC_NOTES = {
     "PTL-CNF-004": "The extension registry pin sentence has no manifest ID.",
+    "PTL-TTL-004": "The spec requires a title on each child link, and no sentence says that it"
+    " matches the title of the target.",
     "PTL-VER-001": "The delegated version extension navigation semantics have no manifest ID.",
     "PTL-PRO-004": "The official-catalog upstream-link sentence has no RFC 2119 keyword.",
     "PTL-CLS-001": "The extension registry row for Classification, a SHOULD for classified"
