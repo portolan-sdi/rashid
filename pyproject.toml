@@ -284,6 +284,7 @@ modules = [
     "rashid_core.rules.projection",
     "rashid_core.rules.provenance",
     "rashid_core.rules.providers",
+    "rashid_core.rules.statistics",
     "rashid_core.rules.temporal",
     "rashid_core.rules.titles",
     "rashid_core.rules.versions",

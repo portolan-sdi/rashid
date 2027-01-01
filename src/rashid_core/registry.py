@@ -85,6 +85,7 @@ from rashid_core.rules.provenance import (
     OfficialNoUpstreamLinksRule,
 )
 from rashid_core.rules.providers import HostContactRule, ProducerPresentRule, SingleHostRule
+from rashid_core.rules.statistics import PlaceholderStatisticsRule
 from rashid_core.rules.temporal import DatetimePresentRule, DatetimeValidRule
 from rashid_core.rules.titles import HumanReadableTitleRule, LinkTitleRule, TitleDescriptionRule
 from rashid_core.rules.versions import VersionChainRule
@@ -208,6 +209,7 @@ DEFAULT_RULES: tuple[Rule, ...] = (
     ItemMirrorRegistrationRule(),
     UnmarkedItemMirrorRule(),
     RemovedEpsgRule(),
+    PlaceholderStatisticsRule(),
 )
 
 
@@ -217,6 +219,7 @@ _METADATA_SPEC_NOTES = {
     "PTL-PRO-004": "The official-catalog upstream-link sentence has no RFC 2119 keyword.",
     "PTL-CLS-001": "The extension registry row for Classification, a SHOULD for classified"
     " rasters with classification:classes, has no manifest ID.",
+    "PTL-DAT-028": "The statistics of the delegated band metadata have no manifest ID.",
     "PTL-DAT-029": "The delegated projection extension fields have no manifest ID.",
 }
 

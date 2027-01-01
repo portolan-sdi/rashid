@@ -622,6 +622,10 @@ def has_datetime(fields: dict[str, Any]) -> bool:
 
 
 CLASSES_FIELD = "classification:classes"
+# An exporter starts a minimum at DBL_MAX and a maximum at -DBL_MAX. It writes them, or values
+# close to them, when it reads no data. No real coordinate or pixel value is this large.
+SENTINEL_MAGNITUDE = 1.7e308
+
 BAND_FIELDS = ("bands", "raster:bands")
 ABSENT = object()
 
