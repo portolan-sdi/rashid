@@ -428,3 +428,67 @@ def test_multiple_back_edges_report_one_cycle_per_origin(catalog: CatalogBuilder
     assert [(f["path"], f["message"]) for f in findings] == [
         ("releases/c/c.json", "version history contains a cycle")
     ]
+
+
+@pytest.mark.parametrize("href", ["../new/%6Eew.json", "../absent/absent.json"])
+def test_a_crawl_does_not_judge_a_partner_link_it_cannot_follow(
+    catalog: CatalogBuilder, https_server: HttpsServer, href: str
+) -> None:
+    root = _chain(catalog)
+    _remove(root, "old", "successor-version")
+    _link(root, "old", "successor-version", href)
+    for path in root.rglob("*.json"):
+        route = Route(body=path.read_bytes())
+        https_server.routes["/" + path.relative_to(root).as_posix()] = route
+    location = https_server.url("catalog.json")
+    assert _findings(location, "--no-live") == []
+
+    _remove(root, "old", "successor-version")
+    body = _path(root, "old").read_bytes()
+    https_server.routes["/releases/old/old.json"] = Route(body=body)
+    (finding,) = _findings(location, "--no-live")
+    assert "no reciprocal successor-version" in finding["message"]
+
+    for malformed in ("", None, 42):
+        _remove(root, "old", "successor-version")
+        _link(root, "old", "successor-version", malformed)
+        body = _path(root, "old").read_bytes()
+        https_server.routes["/releases/old/old.json"] = Route(body=body)
+        (finding,) = _findings(location, "--no-live")
+        message = f"successor-version href {malformed!r} does not resolve to a STAC resource"
+        assert finding["message"] == message
+
+
+@pytest.mark.parametrize("rel", ["has-version", "is-version-of"])
+@pytest.mark.parametrize("href", [None, "", "./absent.json"])
+def test_overarching_resource_links_resolve(catalog: CatalogBuilder, rel: str, href: Any) -> None:
+    root = _chain(catalog)
+    _link(root, "new", rel, href)
+    (finding,) = _findings(root)
+    assert finding["message"] == f"{rel} href {href!r} does not resolve to an existing file"
+    assert finding["severity"] == "warning"
+    _remove(root, "new", rel)
+    for target in ("../collection.json", "../../README.md", "https://example.org/dataset"):
+        _link(root, "new", rel, target)
+    assert _findings(root) == []
+
+
+@pytest.mark.parametrize("name", ["collection", "new"])
+def test_a_deprecated_resource_is_not_its_own_latest(catalog: CatalogBuilder, name: str) -> None:
+    root = _chain(catalog)
+    path = _path(root, name)
+
+    def deprecate(value: Any) -> None:
+        mutate_json(path, lambda d: d.get("properties", d).update({"deprecated": value}))
+
+    _remove(root, name, "latest-version")
+    _link(root, name, "latest-version", f"./{path.name}")
+    for value in (False, "true", None):
+        deprecate(value)
+        assert _findings(root) == []
+    deprecate(True)
+    (finding,) = _findings(root)
+    assert finding["message"] == "latest-version of a deprecated resource points to itself"
+    assert finding["severity"] == "warning"
+    _remove(root, name, "latest-version")
+    assert _findings(root) == []

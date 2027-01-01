@@ -14,7 +14,9 @@ _NEIGHBOURS = {
     "predecessor-version": "successor-version",
     "successor-version": "predecessor-version",
 }
-_RELS = {*_NEIGHBOURS, "latest-version", "version-history"}
+#: Links whose target may be any file, so they join no version graph.
+_FILE_RELS = {"version-history", "has-version", "is-version-of"}
+_RELS = {*_NEIGHBOURS, "latest-version", *_FILE_RELS}
 
 
 class VersionChainRule(Rule):
@@ -58,6 +60,12 @@ class VersionChainRule(Rule):
                     f"latest-version target '{target.path}' has a successor; it is not a head",
                     json_pointer=pointer,
                 )
+            elif target.path == node.path and _is_deprecated(node):
+                yield self.finding(
+                    node,
+                    "latest-version of a deprecated resource points to itself",
+                    json_pointer=pointer,
+                )
         for path in _cycle_origins(successors):
             yield self.finding(
                 graph.nodes[path],
@@ -85,18 +93,18 @@ class VersionChainRule(Rule):
                             )
                         )
                     latest += 1
-                if rel == "version-history":
-                    findings.extend(self._history_link(node, index, href, graph))
+                if rel in _FILE_RELS:
+                    findings.extend(self._file_link(node, index, rel, href, graph))
                     continue
                 if isinstance(href, str) and href:
                     judgeable, target = graph.resolve_structural_link(node, href)
+                    # Version links do not make the crawl load their targets.
+                    judgeable = judgeable and (target is not None or graph.base_url is None)
                 else:
                     judgeable, target = True, None
                 if not judgeable:
                     uncertain.add((node.path, rel))
                     continue
-                if target is None and graph.base_url is not None:
-                    continue  # Version links do not make the crawl load their targets.
                 if target is None or target.kind == "unknown":
                     uncertain.add((node.path, rel))
                     findings.append(
@@ -111,23 +119,28 @@ class VersionChainRule(Rule):
                 links.append((node, index, rel, target))
         return links, findings, uncertain
 
-    def _history_link(
-        self, node: Node, index: int, href: object, graph: CatalogGraph
+    def _file_link(
+        self, node: Node, index: int, rel: str, href: object, graph: CatalogGraph
     ) -> Iterable[Finding]:
         if graph.base_url is not None:
-            return  # A crawl mirror omits arbitrary history documents.
+            return  # A crawl mirror omits files that are not STAC objects.
         if isinstance(href, str) and href:
             if is_absolute_href(href):
-                return  # Absolute changelogs need a network probe, not a STAC node.
+                return  # An absolute target needs a network probe, not a STAC node.
             path = graph.local_path(node, href)
             if path is not None and graph.file_exists(path):
                 return
         yield self.finding(
             node,
-            f"version-history href {href!r} does not resolve to an existing file",
+            f"{rel} href {href!r} does not resolve to an existing file",
             json_pointer=json_pointer("links", index, "href"),
             actual=href if isinstance(href, str) else None,
         )
+
+
+def _is_deprecated(node: Node) -> bool:
+    fields = node.data.get("properties") if node.kind == "item" else node.data
+    return isinstance(fields, dict) and fields.get("deprecated") is True
 
 
 def _version_links(node: Node) -> Iterator[tuple[int, str, object]]:
