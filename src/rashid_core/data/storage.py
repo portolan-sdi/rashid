@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 from collections.abc import Iterator
 from typing import Any
 
 from rashid_core import _trace
+from rashid_core._href import is_absolute_href
 from rashid_core._media import is_tiff_media_type
 from rashid_core._multihash import decode_multihash
 from rashid_core._stac import read_target
@@ -31,6 +33,12 @@ _HASH_ALGOS = {
 PMTILES_MAGIC = b"PMTiles"
 _HEAD_BYTES = 16  # enough for every magic-number probe below
 
+# The command updates the metadata of files inside the catalog only.
+REFRESH_HINT = (
+    "record the file's size and checksum again if the file itself is correct, for example with"
+    " portolan check --fix"
+)
+
 
 def check_bytes(
     key: str,
@@ -45,7 +53,8 @@ def check_bytes(
     Checksum and size read every byte, magic only ``_HEAD_BYTES``; declaring none means no fetch.
     """
     # An s3 href is read through its https alternate (PORTO-CORE-087).
-    stream = reader.stream(node, read_target(asset) or asset["href"])
+    href = read_target(asset) or asset["href"]
+    stream = reader.stream(node, href)
     if stream is None:
         return []  # not fetchable; metadata pass owns missing/foreign hrefs
 
@@ -72,8 +81,28 @@ def check_bytes(
     defects: list[DataDefect] = []
     defects.extend(_verify_checksum(key, decoded, algo, hasher))
     defects.extend(_verify_size(key, declared_size, count))
+    if any(defect.severity is Severity.ERROR for defect in defects) and _is_local(
+        node, href, reader
+    ):
+        defects = [
+            dataclasses.replace(defect, fix_hint=REFRESH_HINT)
+            if defect.severity is Severity.ERROR
+            else defect
+            for defect in defects
+        ]
     defects.extend(_verify_format(key, expected, head))
     return defects
+
+
+def _is_local(node: Node, href: str, reader: AssetReader) -> bool:
+    """Whether the href is relative and names a file on disk; a reader can take it to a host."""
+    if is_absolute_href(href):
+        return False
+    try:
+        located = reader.locate(node, href)
+    except Exception:  # a caller's reader: no file is known
+        return False
+    return located is not None and not located.is_remote
 
 
 def _hasher_for(decoded: tuple[int, bytes] | None) -> tuple[str | None, Any]:

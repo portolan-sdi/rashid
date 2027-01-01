@@ -83,9 +83,11 @@ def _build(root: Path) -> Path:
     assets.write_geoparquet(layers / "extra.parquet")
     assets.write_geoparquet(layers / "points" / "points.parquet")
     assets.write_cog(layers / "raster" / "cog.tif")
+    (layers / "thumbnail.png").write_bytes(b"\x89PNG\r\n\x1a\n")
 
     _patch_checksum(layers / "collection.json", layers / "layers.parquet")
     _patch_checksum(layers / "collection.json", layers / "extra.parquet", key="extra")
+    _patch_checksum(layers / "collection.json", layers / "thumbnail.png", key="thumbnail")
     _patch_checksum(layers / "points" / "points.json", layers / "points" / "points.parquet")
     _patch_checksum(layers / "raster" / "raster.json", layers / "raster" / "cog.tif")
     return root

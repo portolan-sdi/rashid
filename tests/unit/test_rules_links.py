@@ -5,7 +5,7 @@ from typing import Any
 
 import pytest
 
-from rashid_core import validate
+from rashid_core import ValidationOptions, validate
 from rashid_core.model import Severity
 from tests.conftest import (
     CatalogBuilder,
@@ -20,6 +20,9 @@ from tests.conftest import (
 )
 
 pytestmark = pytest.mark.unit
+
+# These trees describe files that they do not hold.
+_METADATA = ValidationOptions(data=False)
 
 
 def test_collection_missing_parent_link(catalog: CatalogBuilder) -> None:
@@ -50,7 +53,7 @@ def test_a_rel_that_is_not_a_string_is_reported(catalog: CatalogBuilder, rel: ob
     mutate_json(
         root / "roads" / "collection.json", lambda data: data["links"][1].__setitem__("rel", rel)
     )
-    report = validate(root)
+    report = validate(root, options=_METADATA)
     assert [(f.rule_id, f.json_pointer) for f in report.findings] == [
         ("PTL-LNK-001", "/links"),
         ("PTL-STR-001", "/links/1/rel"),
@@ -413,14 +416,17 @@ def test_an_href_with_a_lone_surrogate_hides_no_missing_child_link(catalog: Cata
         data["links"][-1]["href"] = "./\ud800.json"
 
     mutate_json(root / "catalog.json", break_child)
-    assert {f.rule_id for f in validate(root).findings} == {"PTL-LNK-002", "PTL-LNK-006"}
+    assert {f.rule_id for f in validate(root, options=_METADATA).findings} == {
+        "PTL-LNK-002",
+        "PTL-LNK-006",
+    }
 
 
 def test_icon_link_with_a_type_that_is_not_a_string(catalog: CatalogBuilder) -> None:
     catalog.collection("roads")
     root = catalog.write()
     _add_icon(root, href="./_assets/logo.png", type={"a": 1}, title="Demo Org")
-    findings = validate(root).findings
+    findings = validate(root, options=_METADATA).findings
     assert {(f.rule_id, f.json_pointer) for f in findings} == {
         ("PTL-LNK-007", "/links/4/type"),
         ("PTL-STR-001", "/links/4/type"),
@@ -659,7 +665,7 @@ def test_a_collection_beside_a_catalog_does_not_hide_a_nested_one(
     else:
         CollectionBuilder("nested", 1, "Nested").write(root / "roads" / "nested")
         _link_child(root / "roads" / "catalog.json", "./nested/collection.json")
-    findings = validate(root).findings
+    findings = validate(root, options=_METADATA).findings
     assert [(f.rule_id, f.path) for f in findings] == [
         ("PTL-COL-002", f"roads/{group}nested/collection.json")
     ]
@@ -680,7 +686,7 @@ def test_an_item_linked_from_the_catalog_beside_its_collection(catalog: CatalogB
         root / "roads" / "roads-2024" / "roads-2024.json",
         lambda data: data["links"][1].update(href="../catalog.json"),
     )
-    assert {(f.rule_id, f.path) for f in validate(root).findings} == {
+    assert {(f.rule_id, f.path) for f in validate(root, options=_METADATA).findings} == {
         ("PTL-LNK-002", "roads/collection.json"),
         ("PTL-LNK-006", "roads/catalog.json"),
         ("PTL-LNK-006", "roads/roads-2024/roads-2024.json"),

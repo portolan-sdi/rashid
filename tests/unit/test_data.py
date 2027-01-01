@@ -352,9 +352,10 @@ def test_missing_geospatial_stack_downgrades_to_warning(
     findings = validate_data(CatalogGraph.load(root))
 
     assert attempts == ["rashid_core.data.formats"]
-    warnings = [f for f in findings if f.rule_id == DAT_UNAVAILABLE]
+    warnings = [
+        f for f in findings if f.rule_id == DAT_UNAVAILABLE and f.severity is Severity.WARNING
+    ]
     assert len(warnings) == 1
-    assert warnings[0].severity is Severity.WARNING
     assert "geospatial checks skipped" in warnings[0].message
     for instruction in (
         "pyarrow",

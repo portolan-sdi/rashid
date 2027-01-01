@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 from collections.abc import Iterator
@@ -74,6 +75,11 @@ def zarr_asset(**overrides: Any) -> dict[str, Any]:
     return asset
 
 
+_PNG = b"\x89PNG\r\n\x1a\n"
+_PNG_MULTIHASH = "1220" + hashlib.sha256(_PNG).hexdigest()
+_THUMBNAIL = {**thumbnail_asset(), "file:size": len(_PNG), "file:checksum": _PNG_MULTIHASH}
+
+
 def write_store(
     catalog: CatalogBuilder, store: str, *, asset: dict[str, Any] | None = None
 ) -> Path:
@@ -81,9 +87,10 @@ def write_store(
     catalog.collection(
         "temps",
         title="Daily Temperatures",
-        assets={"data": asset or zarr_asset(), "thumbnail": thumbnail_asset()},
+        assets={"data": asset or zarr_asset(), "thumbnail": _THUMBNAIL},
     )
     root = catalog.write()
+    (root / "temps" / "thumbnail.png").write_bytes(_PNG)
     shutil.copytree(STORES / store, root / "temps" / "data.zarr")
     return root
 

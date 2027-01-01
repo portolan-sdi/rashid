@@ -87,7 +87,8 @@ def _reformat(root: Path, rng: random.Random, style: dict[str, Any], rename_keys
 
 def _report(root: Path, metadata_only: bool = False) -> list[tuple[str, str, str]]:
     report = validate(root, options=ValidationOptions(data=not metadata_only))
-    return [(f.rule_id, f.path, f.message) for f in report.findings]
+    absent = "names no file in the catalog directory"  # a generated tree holds no data files
+    return [(f.rule_id, f.path, f.message) for f in report.findings if absent not in f.message]
 
 
 @given(catalogs())
