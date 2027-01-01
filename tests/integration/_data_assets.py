@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import math
 import struct
 from collections.abc import Mapping
 from pathlib import Path
@@ -105,16 +106,20 @@ def write_geoparquet(  # noqa: PLR0913 - keyword-only fixture settings vary inde
     columns: Mapping[str, object] | None = None,
     bboxes: list[tuple[float, float, float, float]] | None = None,
     null_rows: set[int] | None = None,
+    nan_rows: set[int] | None = None,
 ) -> None:
     """A GeoParquet file of WKB points; ``bboxes`` overrides each point's own covering box.
 
-    ``null_rows`` get a null geometry and covering box, as writers emit geometry-less features.
+    ``null_rows`` get a null geometry and box; ``nan_rows`` an empty point and a NaN box.
     """
     pts = points if points is not None else ordered_points()
     xs = [p[0] for p in pts]
     ys = [p[1] for p in pts]
     boxes = bboxes if bboxes is not None else [(x, y, x, y) for x, y in pts]
     nulls = null_rows or set()
+    nans = nan_rows or set()
+    pts = [(math.nan, math.nan) if i in nans else point for i, point in enumerate(pts)]
+    boxes = [(math.nan,) * 4 if i in nans else box for i, box in enumerate(boxes)]
     wkb = [None if i in nulls else struct.pack("<BIdd", 1, 1, x, y) for i, (x, y) in enumerate(pts)]
     cols: dict[str, object] = {
         "geometry": pa.array(wkb, type=pa.binary()),

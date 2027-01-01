@@ -890,22 +890,17 @@ def _covering_row_bboxes(
     try:
         flat = parquet.read(columns=[paths[0][0]]).flatten()
         corners = [flat.column(f"{p[0]}.{p[1]}").to_pylist() for p in paths]
+        return [_row_box(values) for values in zip(*corners, strict=True)]
     except Exception:
         return None
-    boxes: list[tuple[float, float, float, float] | None] = []
-    for corner_values in zip(*corners, strict=True):
-        if any(value is None for value in corner_values):
-            boxes.append(None)  # geometry-less row: no position, so nothing to order
-            continue
-        boxes.append(
-            (
-                float(corner_values[0]),
-                float(corner_values[1]),
-                float(corner_values[2]),
-                float(corner_values[3]),
-            )
-        )
-    return boxes
+
+
+def _row_box(corners: tuple[Any, ...]) -> tuple[float, float, float, float] | None:
+    """The covering box of a row, or None for a null or empty geometry, which has no position."""
+    if any(value is None for value in corners):
+        return None
+    minx, miny, maxx, maxy = map(float, corners)
+    return None if any(map(math.isnan, (minx, miny, maxx, maxy))) else (minx, miny, maxx, maxy)
 
 
 def _geometry_row_bboxes(
