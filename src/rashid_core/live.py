@@ -10,11 +10,13 @@ from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from http import HTTPStatus
-from typing import Any, Protocol
+from itertools import chain, islice
+from typing import Any, NamedTuple, Protocol
 from urllib.error import HTTPError
 
 from rashid_core import _store, _trace
 from rashid_core._href import (
+    containment_href,
     href_host,
     is_absolute_href,
     is_https_href,
@@ -41,6 +43,7 @@ from rashid_core.ids import (
     LIV_CORS_PREFLIGHT,
     LIV_HEAD_LENGTH,
     LIV_LINK_TARGET,
+    LIV_NOT_SERVED,
     LIV_OFF_HTTPS,
     LIV_RANGE,
     LIV_SELF_BASE,
@@ -60,6 +63,10 @@ _LINK_KINDS: tuple[Kind, ...] = ("catalog", "collection", "item")
 
 # Concurrent HEADs against one host.
 _WORKERS = 32
+# Assets of one kind tried in place of a first asset that did not answer for its host.
+_STAND_INS = 5
+# Why no asset answered for its host.
+_NO_ANSWER = "redirects off https, is missing, or is unreachable"
 # Assets one finding names before it counts the rest.
 _SHOWN = 10
 
@@ -106,6 +113,26 @@ class ProbeResponse:
     def access_denied(self) -> bool:
         """Only authentication denials make conformance probes inaccessible."""
         return self.status in (401, 403)
+
+    def not_served(self) -> bool:
+        """The host answered that it has no such file."""
+        return self.status in (HTTPStatus.NOT_FOUND, HTTPStatus.GONE)
+
+    def unreachable(self) -> bool:
+        """The host throttled the request or failed to answer it, which settles nothing.
+
+        A 501 settles it: the host does not support the request.
+        """
+        if self.status == HTTPStatus.NOT_IMPLEMENTED:
+            return False
+        return (
+            self.status == HTTPStatus.TOO_MANY_REQUESTS
+            or self.status >= HTTPStatus.INTERNAL_SERVER_ERROR
+        )
+
+    def no_answer(self) -> bool:
+        """Whether the file itself did not answer: it is missing, unreachable, or off https."""
+        return self.not_served() or self.unreachable() or self.off_https() is not None
 
     def off_https(self) -> str | None:
         """The non-https URL this response redirects to; None for any other answer.
@@ -186,6 +213,21 @@ class _Target:
             expected=expected,
             actual=actual,
         )
+
+
+class _HostProbe(NamedTuple):
+    """One representative's ranged GET and preflight, and why the file did not answer, if so."""
+
+    ranged: ProbeResponse
+    preflighted: ProbeResponse | None
+    unanswered: Finding | None
+
+
+class _HostDown(NamedTuple):
+    """The warning for a connection that failed, and the ranged GET if it was answered before."""
+
+    warning: Finding
+    ranged: ProbeResponse | None
 
 
 @dataclass(frozen=True)
@@ -426,6 +468,40 @@ def _off_https_finding(
     )
 
 
+def _unanswered(target: _Target, response: ProbeResponse, probe: str) -> Finding | None:
+    """The finding for a response that does not come from the file, or None when it does.
+
+    An off-https redirect, a missing file, and a failing server say nothing about hosting policy.
+    """
+    location = response.off_https()
+    if location is not None:
+        return _off_https_finding(
+            target.node,
+            pointer=target.pointer,
+            subject=target.subject,
+            result=_ProbeRedirect(probe, target.url, location),
+            severity=target.severity,
+        )
+    # A query can hold a signature, so the message leaves it out.
+    url = containment_href(target.url)
+    answered = f"{target.subject}: {probe} {url} returned {response.status}"
+    if response.not_served():
+        return Finding(
+            rule_id=LIV_NOT_SERVED,
+            severity=target.severity,
+            message=f"{answered}; the host does not serve this file",
+            path=str(target.node.path),
+            object_id=target.node.id,
+            json_pointer=target.pointer,
+            fix_hint="upload the file to the publish host, or correct the href",
+            expected="2xx",
+            actual=response.status,
+        )
+    if response.unreachable():
+        return _unavailable(f"{answered}; unreachable", str(target.node.path))
+    return None
+
+
 def _check_range(rep: _Target, response: ProbeResponse) -> list[Finding]:
     problems: list[str] = []
     if response.status != HTTPStatus.PARTIAL_CONTENT:
@@ -531,8 +607,22 @@ def _check_head(target: _Target, response: ProbeResponse) -> list[Finding]:
                 str(target.node.path),
             )
         ]
-    length = response.header("content-length")
     pointer = json_pointer("assets", target.key) if target.key else target.pointer
+    if not _store.is_success(response.status):
+        return [
+            Finding(
+                rule_id=LIV_HEAD_LENGTH,
+                severity=target.severity,
+                message=f"{target.subject}: HEAD returned {response.status}, expected 2xx",
+                path=str(target.node.path),
+                object_id=target.node.id,
+                json_pointer=pointer,
+                fix_hint="answer HEAD requests with 2xx and an accurate Content-Length",
+                expected="2xx",
+                actual=response.status,
+            )
+        ]
+    length = response.header("content-length")
     if length is None or not length.isdigit():
         return [
             Finding(
@@ -645,11 +735,14 @@ def _unavailable(message: str, path: str) -> Finding:
 
 
 def _check_heads(
-    host: str, targets: list[_Target], heads: _HeadCache, reported: _Target | None = None
+    host: str,
+    targets: list[_Target],
+    heads: _HeadCache,
+    reported: tuple[_Target, Finding] | None = None,
 ) -> list[Finding]:
     """HEAD each distinct URL once, but check every target against it.
 
-    An off-https HEAD is ``PTL-LIV-008`` unless ``reported`` names it; its length goes unchecked.
+    A HEAD the file did not answer is reported, unless ``reported`` already says so of that target.
     """
     heads.prefetch(host, [target.url for target in targets])
     findings: list[Finding] = []
@@ -663,43 +756,41 @@ def _check_heads(
                 )
             )
             break
-        location = response.off_https()
-        if location is None:
+        unanswered = _unanswered(target, response, "HEAD")
+        if unanswered is None:
             if target.partial_read or response.access_denied():
                 findings.extend(_check_head(target, response))
-        elif target is not reported:
-            findings.append(
-                _off_https_finding(
-                    target.node,
-                    pointer=target.pointer,
-                    subject=target.subject,
-                    result=_ProbeRedirect("HEAD", target.url, location),
-                    severity=target.severity,
-                )
-            )
+        elif (
+            reported is None
+            or reported[0] is not target
+            or reported[1].rule_id != unanswered.rule_id
+        ):
+            findings.append(unanswered)
     return findings
 
 
 def _probe_host(
     host: str, rep: _Target, prober: Prober, heads: _HeadCache
-) -> tuple[ProbeResponse, ProbeResponse | None] | Finding:
+) -> _HostProbe | _HostDown:
     """The ranged GET of ``rep`` and, for a partial-read file, its preflight; or a host warning.
 
-    A file read whole needs no preflight: a browser sends a plain GET or HEAD without one.
+    A file read whole needs no preflight, and a GET the file did not answer leaves none to judge.
     """
     log.debug("probing host %s: range and CORS via %s", host, rep.url)
-    preflighted = None
+    ranged = preflighted = None
     try:
         _trace.count("live.range_probes")
         ranged = prober.get_range(rep.url)
-        if rep.partial_read:
+        unanswered = _unanswered(rep, ranged, "a ranged GET of")
+        if rep.partial_read and unanswered is None:
             _trace.count("live.preflights")
             preflighted = prober.preflight(rep.url)
     except Exception as exc:  # an unreachable host is reported once
         log.debug("host %s failed: %s", host, exc)
         heads.failed.setdefault(host, exc)
-        return _unavailable(f"live probes against host '{host}' failed: {exc}", str(rep.node.path))
-    return ranged, preflighted
+        message = f"live probes against host '{host}' failed: {exc}"
+        return _HostDown(_unavailable(message, str(rep.node.path)), ranged)
+    return _HostProbe(ranged, preflighted, unanswered)
 
 
 def _check_server(
@@ -721,74 +812,102 @@ def _check_server(
     return findings
 
 
-def _ranged_off_https(rep: _Target, location: str) -> Finding:
-    return _off_https_finding(
-        rep.node,
-        pointer=rep.pointer,
-        subject=rep.subject,
-        result=_ProbeRedirect("a ranged GET of", rep.url, location),
-        severity=rep.severity,
-    )
-
-
 def _check_host(
     host: str, targets: list[_Target], prober: Prober, heads: _HeadCache
 ) -> list[Finding]:
     """Range and CORS once per host, through one representative asset; then every HEAD.
 
-    A representative that redirects off https yields to the next same-kind asset that stays on it.
+    A representative whose GET the file did not answer yields to the next same-kind asset.
     """
     candidates = [t for t in targets if t.partial_read] or targets
     first = candidates[0]
     log.debug("probing host %s: %d target(s)", host, len(targets))
     probed = _probe_host(host, first, prober, heads)
-    if isinstance(probed, Finding):
-        return [probed]
-    ranged, preflighted = probed
-    location = ranged.off_https()
-    if location is None:
-        findings = _check_server(first, ranged, preflighted)
+    if isinstance(probed, _HostDown):
+        return [probed.warning]
+    if probed.unanswered is None:
+        findings = _check_server(first, probed.ranged, probed.preflighted)
         findings.extend(_check_heads(host, targets, heads))
         return findings
-    findings = [_ranged_off_https(first, location)]
-    head_findings = _check_heads(host, targets, heads, reported=first)
+    head_findings = _check_heads(host, targets, heads, reported=(first, probed.unanswered))
+    findings = [probed.unanswered]
     if host in heads.failed:
-        return findings + head_findings
-    # Without a partial-read stand-in, a file read whole still carries the CORS check.
-    whole = [t for t in targets if not t.partial_read] if first.partial_read else []
-    skipped = f"every {'partial-read ' if whole else ''}asset on it redirects off https"
-    what = "range and CORS probes"
-    for pool in (candidates, whole):
-        rep = next((t for t in pool if t.url != first.url and _stays_on_https(heads, t.url)), None)
-        if rep is None:
-            continue
-        probed = _probe_host(host, rep, prober, heads)
-        if isinstance(probed, Finding):
-            return [*findings, probed, *head_findings]
-        ranged, preflighted = probed
-        location = ranged.off_https()
-        if location is not None:
-            findings.append(_ranged_off_https(rep, location))
-            skipped = "the ranged GET of every asset tried redirects off https"
-            continue
-        findings.extend(_check_server(rep, ranged, preflighted))
-        if rep.partial_read == first.partial_read:
-            return findings + head_findings
-        what = "range probes"
-        break
-    findings.append(
-        _unavailable(
-            f"{what} against host '{host}' did not run: {skipped}",
-            str(first.node.path),
+        findings.extend(_range_refused(first, probed.ranged, heads))
+    else:
+        # Without a partial-read stand-in, a file read whole still carries the CORS check.
+        tried = {t.url for t in candidates}
+        whole = [t for t in targets if t.url not in tried] if first.partial_read else []
+        findings.extend(
+            _check_stand_ins(first, probed.ranged, (candidates, whole), prober=prober, heads=heads)
         )
-    )
     return findings + head_findings
 
 
-def _stays_on_https(heads: _HeadCache, url: str) -> bool:
-    """Whether the HEAD already held for ``url`` answered without a redirect off https."""
-    response = heads.response(url)
-    return response is not None and response.off_https() is None
+def _check_stand_ins(
+    first: _Target,
+    ranged: ProbeResponse,
+    pools: tuple[list[_Target], list[_Target]],
+    *,
+    prober: Prober,
+    heads: _HeadCache,
+) -> list[Finding]:
+    """The host checks through the first asset that answers in place of ``first``, which did not."""
+    host = href_host(first.url)
+    findings: list[Finding] = []
+    skipped = f"every {'partial-read ' if pools[1] else ''}asset on it {_NO_ANSWER}"
+    refused = _range_refused(first, ranged, heads)
+    unchecked = ["range", "CORS"]
+    for rep in chain(*(_stand_ins(heads, pool, first.url) for pool in pools)):
+        probed = _probe_host(host, rep, prober, heads)
+        if isinstance(probed, _HostDown):
+            # A range that came back before the connection failed clears the refusal.
+            served = (
+                probed.ranged is not None and probed.ranged.status == HTTPStatus.PARTIAL_CONTENT
+            )
+            return [*findings, *([] if served else refused), probed.warning]
+        refused = refused or _range_refused(rep, probed.ranged, heads)
+        if probed.unanswered is not None:
+            findings.append(probed.unanswered)
+            skipped = f"the ranged GET of every asset tried {_NO_ANSWER}"
+            continue
+        findings.extend(_check_server(rep, probed.ranged, probed.preflighted))
+        if rep.partial_read == first.partial_read:
+            return findings
+        unchecked.remove("CORS")
+        break
+    if refused:
+        findings.extend(refused)
+        unchecked.remove("range")
+    if unchecked:
+        what = " and ".join(unchecked)
+        findings.append(
+            _unavailable(
+                f"{what} probes against host '{host}' did not run: {skipped}",
+                str(first.node.path),
+            )
+        )
+    return findings
+
+
+def _range_refused(rep: _Target, ranged: ProbeResponse, heads: _HeadCache) -> list[Finding]:
+    """PTL-LIV-001 when the host serves ``rep`` to a HEAD but fails its ranged GET with a 5xx."""
+    held = heads.response(rep.url)
+    served = held is not None and _store.is_success(held.status)
+    failed = ranged.status >= HTTPStatus.INTERNAL_SERVER_ERROR
+    return _check_range(rep, ranged) if rep.partial_read and served and failed else []
+
+
+def _stand_ins(heads: _HeadCache, pool: list[_Target], first_url: str) -> Iterator[_Target]:
+    """Up to ``_STAND_INS`` targets of ``pool``, one per URL, whose HEAD the file itself answered."""
+    tried = {first_url}
+    for target in pool:
+        held = heads.response(target.url)
+        if target.url in tried or held is None or held.no_answer():
+            continue
+        yield target
+        tried.add(target.url)
+        if len(tried) > _STAND_INS:
+            return
 
 
 def _check_links(
@@ -816,9 +935,12 @@ def _check_links(
             continue
         held = heads.response(target.url)
         location = None if held is None else held.off_https()
+        # A crawl's own answer can differ from the asset HEAD, which alone was reported.
+        missing = ProbeResponse(status, {}).not_served()
+        reported = missing and held is not None and held.not_served()
+        if target.url in probed and (reported or location is not None):
+            continue  # the asset or pmtiles target HEAD already reported it
         if location is not None:
-            if target.url in probed:
-                continue  # the asset or pmtiles target HEAD already reported it
             findings.append(
                 _off_https_finding(
                     target.node,
@@ -850,27 +972,32 @@ def _check_links(
 def _check_metadata_host(
     host: str, targets: list[_LinkTarget], prober: Prober, heads: _HeadCache
 ) -> list[Finding]:
-    """CORS on a publish host with no asset, via its first 2xx link target (PORTO-CORE-086)."""
-    link = next((t for t in targets if _store.is_success(heads.status(t.url) or 0)), None)
-    if host in heads.failed or link is None:
+    """CORS on a publish host with no asset, via its first link target that answers (PORTO-CORE-086)."""
+    if host in heads.failed:
         return []
-    rep = _Target(
-        node=link.node,
-        key="",
-        url=link.url,
-        declared_size=None,
-        partial_read=False,
-        pointer=json_pointer("links", link.index, "href"),
-        subject=f"link rel:{link.rel!r} href '{link.href}'",
-    )
-    probed = _probe_host(host, rep, prober, heads)
-    if isinstance(probed, Finding):
-        return [probed]
-    ranged, _ = probed
-    location = ranged.off_https()
-    if location is not None:
-        return [_ranged_off_https(rep, location)]
-    return _check_server(rep, ranged, None)
+    served = (t for t in targets if _store.is_success(heads.status(t.url) or 0))
+    findings: list[Finding] = []
+    for link in islice(served, 1 + _STAND_INS):
+        rep = _Target(
+            node=link.node,
+            key="",
+            url=link.url,
+            declared_size=None,
+            partial_read=False,
+            pointer=json_pointer("links", link.index, "href"),
+            subject=f"link rel:{link.rel!r} href '{link.href}'",
+        )
+        probed = _probe_host(host, rep, prober, heads)
+        if isinstance(probed, _HostDown):
+            return [*findings, probed.warning]
+        if probed.unanswered is None:
+            return findings + _check_server(rep, probed.ranged, None)
+        findings.append(probed.unanswered)
+    if findings:
+        skipped = f"the GET of every document tried {_NO_ANSWER}"
+        message = f"CORS probes against host '{host}' did not run: {skipped}"
+        findings.append(_unavailable(message, findings[0].path))
+    return findings
 
 
 def _store_url(

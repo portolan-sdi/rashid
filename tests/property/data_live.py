@@ -472,6 +472,12 @@ def _stale_size(root: Path) -> ValidationOptions:
     return live_options(TreeProber(root))
 
 
+@breaks(ids.LIV_NOT_SERVED)
+def _missing_asset(root: Path) -> ValidationOptions:
+    (_vector(root).parent / "data.parquet").unlink()
+    return live_options(TreeProber(root))
+
+
 @breaks(ids.LIV_LINK_TARGET)
 def _missing_link_target(root: Path) -> ValidationOptions:
     (root / "README.md").unlink()

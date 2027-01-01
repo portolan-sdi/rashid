@@ -663,6 +663,13 @@ _PASS_CHECKS: tuple[CheckInfo, ...] = (
         stage="live",
     ),
     CheckInfo(
+        ids.LIV_NOT_SERVED,
+        "the probed host serves every asset: no request for one answers 404 or 410",
+        Severity.ERROR,
+        ("PORTO-CORE-086", "PORTO-CORE-073"),
+        stage="live",
+    ),
+    CheckInfo(
         ids.ZAR_CORS,
         "the host of a Zarr store permits a cross-origin read of its metadata",
         Severity.WARNING,

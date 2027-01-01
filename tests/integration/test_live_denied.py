@@ -71,15 +71,19 @@ def test_denied_get_still_checks_preflight(
     assert next(f for f in findings if f["rule_id"] == "PTL-LIV-005")["severity"] == "warning"
 
 
-@pytest.mark.parametrize("status", [405, 404, 500])
+@pytest.mark.parametrize(
+    "expected", [(405, "PTL-LIV-002"), (404, "PTL-LIV-009"), (500, "PTL-LIV-000")]
+)
 @pytest.mark.parametrize("length", [False, True], ids=["no-length", "error-length"])
-def test_non_denied_head_failure_keeps_length_error(
+def test_a_failed_head_is_reported_by_its_status(
     catalog: CatalogBuilder,
     https_server: HttpsServer,
     monkeypatch: pytest.MonkeyPatch,
-    status: int,
+    expected: tuple[int, str],
     length: bool,
 ) -> None:
+    status, rule_id = expected
+
     def reject_head(handler: _Handler) -> None:
         handler.send_response(status)
         if length:
@@ -101,6 +105,8 @@ def test_non_denied_head_failure_keeps_length_error(
     _report, findings = _check_parquet(catalog, https_server.url("data.bin"))
     hosting = [f for f in findings if f["severity"] != "info"]
     assert len(hosting) == 1, findings
-    assert hosting[0]["rule_id"] == "PTL-LIV-002", findings
+    assert hosting[0]["rule_id"] == rule_id, findings
+    assert str(status) in hosting[0]["message"]
+    assert "does not match" not in hosting[0]["message"]
     assert hosting[0]["severity"] == "warning"
     assert {request.method for request in https_server.seen} == {"GET", "OPTIONS"}

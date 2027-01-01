@@ -28,6 +28,7 @@ from rashid_core.ids import (
     LIV_CORS_PREFLIGHT,
     LIV_HEAD_LENGTH,
     LIV_LINK_TARGET,
+    LIV_NOT_SERVED,
     LIV_OFF_HTTPS,
     LIV_RANGE,
     LIV_SELF_BASE,
@@ -490,6 +491,7 @@ def test_disabling_every_live_check_skips_pass(catalog: CatalogBuilder) -> None:
                 LIV_LINK_TARGET,
                 LIV_SELF_BASE,
                 LIV_OFF_HTTPS,
+                LIV_NOT_SERVED,
                 ZAR_CORS,
             }
         )
@@ -1532,7 +1534,7 @@ def test_the_next_asset_stands_in_when_the_first_redirects_off_https(
     findings = validate_live(graph, prober)
 
     assert prober.range_calls == [first, second]
-    assert prober.preflight_calls == [first, second]
+    assert prober.preflight_calls == [second]
     assert _ids(findings) == [LIV_OFF_HTTPS, LIV_CORS_ORIGIN]
     assert findings[0].json_pointer == "/assets/a/href"
     assert findings[1].json_pointer == "/assets/b/href"
@@ -1698,8 +1700,10 @@ def test_the_metadata_cors_probe_skips_link_targets_that_fail(catalog: CatalogBu
 
 def test_a_metadata_cors_probe_off_https_is_reported(catalog: CatalogBuilder) -> None:
     graph = _metadata_only_tree(catalog)
-    findings = validate_live(graph, _PublishHostProber(_MOVED), base_url=_BASE)
-    assert _ids(findings) == [LIV_UNAVAILABLE, LIV_OFF_HTTPS]
+    prober = _PublishHostProber(_MOVED)
+    findings = validate_live(graph, prober, base_url=_BASE)
+    tried = len(prober.range_calls)
+    assert _ids(findings) == [LIV_UNAVAILABLE, *[LIV_OFF_HTTPS] * tried, LIV_UNAVAILABLE]
     assert (findings[1].json_pointer or "").startswith("/links/")
     assert "rel:'agents'" in findings[1].message
 
@@ -1757,12 +1761,12 @@ def test_a_whole_file_carries_cors_when_no_partial_read_asset_stays_on_https(
     findings = validate_live(graph, prober)
 
     assert prober.range_calls == [_URL, _PNG]
-    assert prober.preflight_calls == [_URL]
+    assert prober.preflight_calls == []
     assert _ids(findings) == [LIV_OFF_HTTPS, LIV_CORS_ORIGIN, LIV_UNAVAILABLE]
     assert findings[1].json_pointer == "/assets/thumbnail/href"
     assert findings[2].message == (
         "range probes against host 'data.example.com' did not run:"
-        " every partial-read asset on it redirects off https"
+        " every partial-read asset on it redirects off https, is missing, or is unreachable"
     )
 
 
@@ -1804,6 +1808,300 @@ def test_a_stand_in_probe_failure_is_a_warning(catalog: CatalogBuilder) -> None:
     findings = validate_live(graph, StandInFails({first}))
     assert _ids(findings) == [LIV_OFF_HTTPS, LIV_UNAVAILABLE]
     assert "connection reset" in findings[1].message
+
+
+# --- a file the host does not serve (PTL-LIV-009) ---------------------------
+
+
+class _AnswerProber(FakeProber):
+    """FakeProber whose GET and HEAD of a URL answer its status in ``gets`` and ``heads``."""
+
+    def __init__(self, heads: dict[str, int], gets: dict[str, int] | None = None) -> None:
+        super().__init__()
+        self.heads = heads
+        self.gets = heads if gets is None else gets
+
+    def get_range(self, url: str) -> ProbeResponse:
+        response = super().get_range(url)
+        return ProbeResponse(self.gets[url], {}) if url in self.gets else response
+
+    def head(self, url: str) -> ProbeResponse:
+        response = super().head(url)
+        return (
+            ProbeResponse(self.heads[url], {"content-length": "9"})
+            if url in self.heads
+            else response
+        )
+
+
+@pytest.mark.parametrize("status", [404, 410])
+def test_a_missing_first_asset_leaves_the_host_checks_to_the_next(
+    catalog: CatalogBuilder, status: int
+) -> None:
+    graph, first, second = _two_assets(catalog)
+    prober = _AnswerProber({first: status})
+    findings = validate_live(graph, prober)
+    assert _ids(findings) == [LIV_NOT_SERVED]
+    assert findings[0].json_pointer == "/assets/a/href"
+    assert findings[0].severity is Severity.WARNING  # no publish base
+    assert findings[0].actual == status
+    assert str(status) in findings[0].message
+    assert prober.range_calls == [first, second]
+
+
+@pytest.mark.parametrize("status", [429, 500, 503])
+def test_an_overloaded_host_is_unreachable_not_misconfigured(
+    catalog: CatalogBuilder, status: int
+) -> None:
+    graph, first, second = _two_assets(catalog)
+    findings = validate_live(graph, _AnswerProber({first: status, second: status}))
+    assert _ids(findings) == [LIV_UNAVAILABLE] * 3
+    assert all(f.severity is Severity.WARNING for f in findings)
+    assert f"returned {status}; unreachable" in findings[0].message
+    assert "did not run" in findings[1].message
+
+
+def test_a_throttled_ranged_get_does_not_judge_the_host(catalog: CatalogBuilder) -> None:
+    """The HEAD is in order, so the next asset answers for the host."""
+    graph, first, second = _two_assets(catalog)
+    prober = _AnswerProber({}, gets={first: 503})
+    findings = validate_live(graph, prober)
+    assert _ids(findings) == [LIV_UNAVAILABLE]
+    assert "a ranged GET of" in findings[0].message
+    assert prober.range_calls == [first, second]
+
+
+def test_an_asset_missing_for_get_alone_is_not_served(catalog: CatalogBuilder) -> None:
+    graph, first, _second = _two_assets(catalog)
+    findings = validate_live(graph, _AnswerProber({}, gets={first: 404}))
+    assert _ids(findings) == [LIV_NOT_SERVED]
+    assert "a ranged GET of" in findings[0].message
+
+
+@pytest.mark.parametrize(
+    ("get", "head", "rules"),
+    [
+        (503, 404, [LIV_UNAVAILABLE, LIV_NOT_SERVED]),
+        (404, 503, [LIV_NOT_SERVED, LIV_UNAVAILABLE]),
+        (503, 503, [LIV_UNAVAILABLE]),
+        (404, 410, [LIV_NOT_SERVED]),
+    ],
+)
+def test_a_get_and_a_head_that_fail_apart_are_both_reported(
+    catalog: CatalogBuilder, get: int, head: int, rules: list[str]
+) -> None:
+    graph, first, _second = _two_assets(catalog)
+    findings = validate_live(graph, _AnswerProber({first: head}, gets={first: get}))
+    assert _ids(findings) == rules
+
+
+def test_stand_ins_are_tried_until_one_answers(catalog: CatalogBuilder) -> None:
+    urls = [f"https://data.example.com/{n}.parquet" for n in range(4)]
+    catalog.collection("roads", assets={f"a{n}": _remote_asset(u) for n, u in enumerate(urls)})
+    prober = _AnswerProber({urls[0]: 404}, gets=dict.fromkeys(urls[:3], 503))
+    findings = validate_live(CatalogGraph.load(catalog.write()), prober)
+    assert prober.range_calls == urls
+    assert prober.preflight_calls == [urls[3]]
+    assert _ids(findings) == [LIV_UNAVAILABLE] * 3 + [LIV_NOT_SERVED]
+
+
+def test_the_stand_ins_tried_are_capped(catalog: CatalogBuilder) -> None:
+    urls = [f"https://data.example.com/{n}.parquet" for n in range(9)]
+    catalog.collection("roads", assets={f"a{n}": _remote_asset(u) for n, u in enumerate(urls)})
+    prober = _AnswerProber({urls[0]: 404}, gets=dict.fromkeys(urls, 503))
+    findings = validate_live(CatalogGraph.load(catalog.write()), prober)
+    assert prober.range_calls == urls[: 1 + live_mod._STAND_INS]
+    assert any("the ranged GET of every asset tried" in f.message for f in findings)
+
+
+def test_a_missing_asset_sends_no_preflight(catalog: CatalogBuilder) -> None:
+    """A host that drops the OPTIONS of a missing file is still judged by its other assets."""
+    graph, first, second = _two_assets(catalog)
+
+    class DropsPreflight(_AnswerProber):
+        def preflight(self, url: str) -> ProbeResponse:
+            if url == first:
+                raise OSError("connection reset")
+            return super().preflight(url)
+
+    prober = DropsPreflight({first: 404})
+    assert _ids(validate_live(graph, prober)) == [LIV_NOT_SERVED]
+    assert prober.preflight_calls == [second]
+
+
+def test_a_missing_file_named_by_a_link_and_a_target_is_reported_once(
+    catalog: CatalogBuilder,
+) -> None:
+    catalog.collection("roads")
+    graph = _with_pmtiles_link(catalog.write(), "./roads.pmtiles")
+    missing = f"{_BASE}/roads/roads.pmtiles"
+    findings = validate_live(graph, _AnswerProber({missing: 404}), base_url=_BASE)
+    assert _ids(findings) == [LIV_NOT_SERVED]
+    assert (findings[0].json_pointer or "").startswith("/links/")
+
+
+@pytest.mark.parametrize(
+    ("crawl", "head", "link_error"),
+    [(404, 503, True), (503, 404, True), (503, 503, True), (404, 410, False)],
+)
+def test_a_link_failure_is_dropped_only_when_the_asset_is_missing_too(
+    catalog: CatalogBuilder, crawl: int, head: int, *, link_error: bool
+) -> None:
+    catalog.collection("roads")
+    graph = _with_pmtiles_link(catalog.write(), "./roads.pmtiles")
+    url = f"{_BASE}/roads/roads.pmtiles"
+    findings = validate_live(
+        graph, _AnswerProber({url: head}), base_url=_BASE, known_statuses={url: crawl}
+    )
+    assert (LIV_LINK_TARGET in _ids(findings)) is link_error
+
+
+@pytest.mark.parametrize(("status", "rule"), [(404, LIV_NOT_SERVED), (503, LIV_UNAVAILABLE)])
+def test_a_metadata_cors_probe_that_gets_no_document_reports_no_cors_error(
+    catalog: CatalogBuilder, status: int, rule: str
+) -> None:
+    graph = _metadata_only_tree(catalog)
+    prober = _PublishHostProber(ProbeResponse(status=status, headers={}))
+    findings = validate_live(graph, prober, base_url=_BASE)
+    tried = len(prober.range_calls)
+    assert 1 < tried <= 1 + live_mod._STAND_INS
+    assert _ids(findings) == [LIV_UNAVAILABLE, *[rule] * tried, LIV_UNAVAILABLE]
+    assert f"{_BASE}/AGENTS.md returned {status}" in findings[1].message
+    assert "CORS probes against host 'data.example.org' did not run" in findings[-1].message
+
+
+@pytest.mark.parametrize(("status", "rule"), [(404, LIV_NOT_SERVED), (503, LIV_UNAVAILABLE)])
+def test_the_next_document_carries_the_metadata_cors_check(
+    catalog: CatalogBuilder, status: int, rule: str
+) -> None:
+    graph = _metadata_only_tree(catalog)
+    prober = _AnswerProber({}, gets={f"{_BASE}/AGENTS.md": status})
+    prober.range_response = ProbeResponse(status=200, headers={})
+    findings = validate_live(graph, prober, base_url=_BASE)
+    assert _ids(findings) == [LIV_UNAVAILABLE, rule, LIV_CORS_ORIGIN]
+    assert findings[2].severity is Severity.ERROR
+    assert prober.range_calls == [f"{_BASE}/AGENTS.md", f"{_BASE}/README.md"]
+
+
+def test_each_document_that_does_not_answer_is_reported(catalog: CatalogBuilder) -> None:
+    graph = _metadata_only_tree(catalog)
+    gets = {f"{_BASE}/AGENTS.md": 503, f"{_BASE}/README.md": 404}
+    findings = validate_live(graph, _AnswerProber({}, gets=gets), base_url=_BASE)
+    assert _ids(findings) == [LIV_UNAVAILABLE, LIV_UNAVAILABLE, LIV_NOT_SERVED]
+
+
+@pytest.mark.parametrize(
+    ("heads", "gets", "refused"),
+    [
+        ((503, 200), (503, 503), 1),
+        ((200, 200), (503, 429), 0),
+        ((200, 403), (429, 503), None),
+    ],
+)
+def test_a_range_refusal_needs_one_file_with_a_good_head_and_a_failed_get(
+    catalog: CatalogBuilder,
+    heads: tuple[int, int],
+    gets: tuple[int, int],
+    refused: int | None,
+) -> None:
+    graph, *urls = _two_assets(catalog)
+    failing = {url: status for url, status in zip(urls, heads, strict=True) if status != 200}
+    prober = _AnswerProber(failing, gets=dict(zip(urls, gets, strict=True)))
+    findings = validate_live(graph, prober)
+    keys = [f.json_pointer for f in findings if f.rule_id == LIV_RANGE]
+    unchecked = "range and CORS probes" if refused is None else "CORS probes"
+    assert any(f.message.startswith(f"{unchecked} against host") for f in findings)
+    assert keys == ([] if refused is None else [f"/assets/{'ab'[refused]}/href"])
+
+
+def test_a_whole_file_answers_for_cors_but_not_for_range(catalog: CatalogBuilder) -> None:
+    catalog.collection("roads", assets={"data": _remote_asset(), "thumbnail": _png_asset()})
+    graph = CatalogGraph.load(catalog.write())
+    findings = validate_live(graph, _AnswerProber({}, gets={_URL: 503}))
+    assert _ids(findings) == [LIV_UNAVAILABLE, LIV_RANGE]
+
+
+def test_a_failed_connection_of_a_whole_file_keeps_the_range_refusal(
+    catalog: CatalogBuilder,
+) -> None:
+    class _Drops(_AnswerProber):
+        def get_range(self, url: str) -> ProbeResponse:
+            if url != _URL:
+                raise OSError("connection reset")
+            return super().get_range(url)
+
+    catalog.collection("roads", assets={"data": _remote_asset(), "thumbnail": _png_asset()})
+    graph = CatalogGraph.load(catalog.write())
+    findings = validate_live(graph, _Drops({}, gets={_URL: 503}))
+    assert _ids(findings) == [LIV_UNAVAILABLE, LIV_RANGE, LIV_UNAVAILABLE]
+
+
+@pytest.mark.parametrize(
+    ("dropped", "status", "refused"),
+    [("GET", 206, True), ("OPTIONS", 200, True), ("OPTIONS", 206, False)],
+)
+def test_a_range_refusal_falls_once_another_file_serves_a_range(
+    catalog: CatalogBuilder, dropped: str, status: int, *, refused: bool
+) -> None:
+    """The second file settles it only when a 206 came back before the connection failed."""
+    graph, first, second = _two_assets(catalog)
+
+    class _Drops(_AnswerProber):
+        def get_range(self, url: str) -> ProbeResponse:
+            if dropped == "GET" and url == second:
+                raise OSError("connection reset")
+            return super().get_range(url)
+
+        def preflight(self, url: str) -> ProbeResponse:
+            raise OSError("connection reset")
+
+    gets = {first: 503} if status == 206 else {first: 503, second: status}
+    findings = validate_live(graph, _Drops({}, gets=gets))
+    refusal = [LIV_RANGE] if refused else []
+    assert _ids(findings) == [LIV_UNAVAILABLE, *refusal, LIV_UNAVAILABLE]
+
+
+def test_a_failed_head_of_another_asset_keeps_the_range_refusal(catalog: CatalogBuilder) -> None:
+    graph, first, second = _two_assets(catalog)
+
+    class _Drops(_AnswerProber):
+        def head(self, url: str) -> ProbeResponse:
+            if url == second:
+                raise OSError("connection reset")
+            return super().head(url)
+
+    findings = validate_live(graph, _Drops({}, gets={first: 503}))
+    assert _ids(findings) == [LIV_UNAVAILABLE, LIV_RANGE, LIV_UNAVAILABLE]
+
+
+def test_a_url_declared_as_two_kinds_is_probed_once(catalog: CatalogBuilder) -> None:
+    graph, *urls = _two_assets(catalog)
+    image = {"href": urls[1], "type": "image/png", "roles": ["thumbnail"]}
+    catalog.collection("rails", assets={"image": image})
+    graph = CatalogGraph.load(catalog.write())
+    prober = _AnswerProber({}, gets=dict.fromkeys(urls, 503))
+    validate_live(graph, prober)
+    assert prober.range_calls == urls
+
+
+@pytest.mark.parametrize("status", [404, 503])
+def test_a_signed_url_is_requested_whole_and_reported_without_its_query(
+    catalog: CatalogBuilder, status: int
+) -> None:
+    signed = f"{_URL}?sig=secret"
+    catalog.collection("roads", assets={"data": _remote_asset(signed)})
+    prober = _AnswerProber({signed: status})
+    findings = validate_live(CatalogGraph.load(catalog.write()), prober)
+    assert prober.range_calls == [signed]
+    assert f"{_URL} returned {status}" in findings[0].message
+    assert all("secret" not in f.message for f in findings)
+
+
+def test_a_501_is_an_answer_and_not_an_outage(catalog: CatalogBuilder) -> None:
+    graph, first, second = _two_assets(catalog)
+    assert _ids(validate_live(graph, _AnswerProber({first: 501}, gets={}))) == [LIV_HEAD_LENGTH]
+    refused = validate_live(graph, _AnswerProber({}, gets={first: 501, second: 501}))
+    assert _ids(refused) == [LIV_RANGE, LIV_CORS_ORIGIN]
 
 
 # --- the incubating Zarr store probe (PTL-ZAR-003) --------------------------
@@ -2180,9 +2478,9 @@ def _pmtiles_link(href: str = _TILES) -> dict[str, object]:
     return {"rel": "pmtiles", "href": href, "type": "application/vnd.pmtiles"}
 
 
-def _with_pmtiles_link(root: Path) -> CatalogGraph:
+def _with_pmtiles_link(root: Path, href: str = _TILES) -> CatalogGraph:
     mutate_json(
-        root / "roads" / "collection.json", lambda data: data["links"].append(_pmtiles_link())
+        root / "roads" / "collection.json", lambda data: data["links"].append(_pmtiles_link(href))
     )
     return CatalogGraph.load(root)
 
