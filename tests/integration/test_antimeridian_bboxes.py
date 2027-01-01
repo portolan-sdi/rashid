@@ -94,6 +94,14 @@ def test_a_datum_shift_keeps_longitudes_past_180_together() -> None:
     assert bounds.inner == pytest.approx([170, 10, 190, 20], abs=0.05)
 
 
+def test_a_polar_raster_matches_the_latitude_nearest_the_pole(tmp_path: Path) -> None:
+    """The nearest point to the pole lies between two samples of the western edge."""
+    _raster(tmp_path / "a.tif", [724_000, -1_973_000, 2_102_000, 2_137_000], "EPSG:3413")
+    exact = [-24.8492, 62.8293, 116.2840, 83.3238]
+    assert _item_messages(tmp_path, "a.tif", _COG, exact) == []
+    assert len(_item_messages(tmp_path, "a.tif", _COG, [*exact[:3], 83.35])) == 1
+
+
 def _rewrite_geo_bbox(path: Path, bbox: list[float]) -> None:
     table = pq.read_table(path)
     assert table.schema.metadata is not None

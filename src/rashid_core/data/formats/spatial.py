@@ -33,6 +33,11 @@ _DENSIFY_PTS = 21
 # Rounding noise, in degrees, on a box edge that lies on the antimeridian.
 _EDGE_NOISE = 1e-9
 
+# A CRS draws a pole as one point when its meridians end within this many CRS units of each
+# other, and a latitude this close to 90 degrees is the pole.
+_POLE_SPREAD = 1000.0
+_POLE_LATITUDE = 90 - 1e-6
+
 # Longitude is a circle. Boxes are compared unrolled: east >= west, and east can pass 180.
 _TURN = 360.0
 
@@ -298,6 +303,7 @@ def _bracket(
     min_max = bbox[2] == native[2]
     if transformer is None:
         return Wgs84Bounds(outer=bbox, inner=bbox if tight else None, min_max=min_max)
+    poles = _pole_points(transformer) if crs.is_projected else []
     if geographic:
         # transform_bounds wraps some points past 180 and not others; the edges hold the extremes.
         edges = _reprojected_edges(transformer, bbox, None)
@@ -315,18 +321,53 @@ def _bracket(
         # West > east crosses the antimeridian, where writers state several forms: not checked.
         if not all(math.isfinite(v) for v in outer) or outer[0] > outer[2]:
             return None
-        edges = _reprojected_edges(transformer, bbox, _centre(outer)) if tight else None
+        outer = _with_nearest_latitudes(outer, transformer, bbox, poles)
+        edges = _reprojected_edges(transformer, bbox, _centre(outer), poles) if tight else None
         if tight and edges is None:
             return None
     inner = _inner_bounds(edges) if tight and edges is not None else None
+    if inner and poles and max(-outer[1], outer[3]) >= _POLE_LATITUDE:
+        # All meridians meet at a pole, so an edge pins no longitude: each bbox covers this range.
+        inner = [180.0, inner[1], -180.0, inner[3]]
     return Wgs84Bounds(outer=outer, inner=inner, reprojected=True, min_max=min_max)
 
 
 _Edge = tuple[list[float], list[float]]
+_Point = tuple[float, float]
+
+
+def _pole_points(transformer: Transformer) -> list[_Point]:
+    """Where the source CRS draws each pole, for a pole that it draws as one point."""
+    points: list[_Point] = []
+    for latitude in (-90.0, 90.0):
+        xs, ys = transformer.transform(
+            [-90.0, 0.0, 90.0, 180.0], [latitude] * 4, direction="INVERSE"
+        )
+        if not all(math.isfinite(v) for v in (*xs, *ys)):
+            continue
+        if max(max(xs) - min(xs), max(ys) - min(ys)) < _POLE_SPREAD:
+            points.append((xs[1], ys[1]))
+    return points
+
+
+def _nearest(point: _Point, x0: float, y0: float, x1: float, y1: float) -> _Point:
+    return min(max(point[0], x0), x1), min(max(point[1], y0), y1)
+
+
+def _with_nearest_latitudes(
+    outer: list[float], transformer: Transformer, bbox: list[float], poles: list[_Point]
+) -> list[float]:
+    """Extend ``outer`` to the bbox point nearest each pole, which falls between edge samples."""
+    west, south, east, north = outer
+    for pole in poles:
+        _, latitude = transformer.transform(*_nearest(pole, *bbox))
+        if math.isfinite(latitude):
+            south, north = min(south, latitude), max(north, latitude)
+    return [west, south, east, north]
 
 
 def _reprojected_edges(
-    transformer: Transformer, bbox: list[float], centre: float | None
+    transformer: Transformer, bbox: list[float], centre: float | None, poles: Sequence[_Point] = ()
 ) -> list[_Edge] | None:
     """WGS84 longitudes and latitudes along each bbox edge; None when a point has none.
 
@@ -341,8 +382,10 @@ def _reprojected_edges(
         (minx, miny, maxx, miny),
         (minx, maxy, maxx, maxy),
     ):
-        xs = [x0 + (x1 - x0) * f for f in steps]
-        lons, lats = transformer.transform(xs, [y0 + (y1 - y0) * f for f in steps])
+        nearest = [_nearest(pole, x0, y0, x1, y1) for pole in poles]
+        xs = [*(x0 + (x1 - x0) * f for f in steps), *(x for x, _ in nearest)]
+        ys = [*(y0 + (y1 - y0) * f for f in steps), *(y for _, y in nearest)]
+        lons, lats = transformer.transform(xs, ys)
         if not all(math.isfinite(v) for v in (*lons, *lats)):
             return None
         targets = xs if centre is None else [centre] * len(xs)
