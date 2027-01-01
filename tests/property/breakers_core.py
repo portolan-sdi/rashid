@@ -217,6 +217,12 @@ def _readme_without_sections(root: Path) -> None:
     (_collection_dir(root) / "README.md").write_text("# Demo\n\nSome words.\n", encoding="utf-8")
 
 
+@breaks("PTL-FIL-006")
+def _guide_link_to_an_absent_file(root: Path) -> None:
+    with (root / "README.md").open("a", encoding="utf-8") as readme:
+        readme.write("\nSee [the guide](./docs/gone.md).\n")
+
+
 # --- titles -----------------------------------------------------------------
 
 

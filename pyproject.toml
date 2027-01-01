@@ -227,6 +227,7 @@ layers = [
     "report",
     "registry",
     "rules",
+    "_guides",
     "_media",
     "_profile | _stac | rule",
     "catalog | config",

@@ -53,6 +53,7 @@ from rashid_core.rules.conformance import (
 )
 from rashid_core.rules.files import (
     AgentsLinkRule,
+    GuideLinkRule,
     ReadmeContentRule,
     ReadmeLinkRule,
     ReadmeSectionsRule,
@@ -150,6 +151,7 @@ DEFAULT_RULES: tuple[Rule, ...] = (
     ReadmeLinkRule(),
     ReadmeContentRule(),
     ReadmeSectionsRule(),
+    GuideLinkRule(),
     TitleDescriptionRule(),
     HumanReadableTitleRule(),
     LinkTitleRule(),

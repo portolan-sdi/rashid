@@ -70,6 +70,7 @@ def test_owner_layer_contracts_cover_new_modules() -> None:
         "report",
         "registry",
         "rules",
+        "_guides",
         "_media",
         "_profile | _stac | rule",
         "catalog | config",
