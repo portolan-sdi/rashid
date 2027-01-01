@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import math
 import tempfile
+from collections.abc import Sequence
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest import mock
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -18,6 +22,7 @@ from rashid_core.data.formats import geoparquet
 from rashid_core.data.formats._files import AssetFiles
 from rashid_core.data.reader import Locator
 from tests.integration import _data_assets as assets
+from tests.property.test_native_empty_geometries import _EMPTY, _REAL
 
 _ROWS = 400
 
@@ -125,7 +130,7 @@ def _covering(path: Path) -> tuple[Any, list[int]]:
         return geoparquet._covering_bboxes(parquet, geo), parquet.groups
 
 
-def test_only_a_row_group_without_statistics_is_read(tmp_path: Path) -> None:
+def test_only_a_row_group_without_a_box_is_read(tmp_path: Path) -> None:
     path = tmp_path / "a.parquet"
     points = assets.ordered_points(12)
     assets.write_geoparquet(path, points=points, nan_rows={0, 4, 5})
@@ -133,8 +138,6 @@ def test_only_a_row_group_without_statistics_is_read(tmp_path: Path) -> None:
     assert found is not None
     assert found[1] == [0, 1, 3, 4, 5]
     assert read == [2]
-    assets.write_geoparquet(path, points=points, nan_rows={0}, null_rows={4, 5})
-    assert _covering(path)[1] == []
 
 
 @given(st.sets(st.integers(0, 11), max_size=11))
@@ -148,35 +151,141 @@ def test_real_boxes_without_statistics_still_fail(empty: set[int]) -> None:
         assert ("PTL-DAT-007", "error") in _findings(path)
 
 
-@given(
-    st.lists(
-        st.lists(st.sampled_from([4.5, math.nan, None]), min_size=4, max_size=4),
-        min_size=1,
-        max_size=4,
-    )
-)
-@example([[4.5, 4.5, 4.5, 4.5], [math.nan] * 4])
-@example([[math.nan, 4.5, 4.5, 4.5], [4.5, 4.5, 4.5, None]])
-def test_a_row_group_is_empty_when_each_box_lacks_a_corner(rows: list[list[float | None]]) -> None:
-    names = ["xmin", "ymin", "xmax", "ymax"]
-    leaves = [pa.array(column, pa.float64()) for column in zip(*rows, strict=True)]
-    with tempfile.TemporaryDirectory() as tmp:
-        path = Path(tmp) / "a.parquet"
-        pq.write_table(pa.table({"bbox": pa.StructArray.from_arrays(leaves, names=names)}), path)
-        with pq.ParquetFile(path) as parquet:
-            found = geoparquet._holds_no_box(parquet, 0, [f"bbox.{n}" for n in names])
-    assert found is not any(row == [4.5] * 4 for row in rows)
+def _write_covering(path: Path, geometry: Any, corners: Sequence[float | None]) -> None:
+    """A file with these geometries, whose covering has one value for the four corners of a row."""
+    assets.write_geoparquet(path, points=assets.ordered_points(len(corners)))
+    table = pq.read_table(path)
+    leaves = [pa.array(corners, pa.float64())] * 4
+    bbox = pa.StructArray.from_arrays(leaves, names=["xmin", "ymin", "xmax", "ymax"])
+    for name, column in {"geometry": geometry, "bbox": bbox}.items():
+        table = table.set_column(table.schema.get_field_index(name), name, column)
+    pq.write_table(table, path, row_group_size=100)
 
 
-def test_a_column_named_like_a_covering_leaf_is_not_a_corner(tmp_path: Path) -> None:
+@pytest.mark.parametrize("geometry", [*_EMPTY, _REAL])
+@pytest.mark.parametrize("corner", [None, math.nan])
+@pytest.mark.parametrize("boxed_rows", [0, 100])
+def test_a_covering_without_a_box_is_right_only_over_empty_geometries(
+    tmp_path: Path, geometry: bytes | None, corner: float | None, boxed_rows: int
+) -> None:
     path = tmp_path / "a.parquet"
-    names = ["xmin", "ymin", "xmax", "ymax"]
-    box = pa.StructArray.from_arrays([pa.array([4.5])] * 4, names=names)
-    pq.write_table(pa.table({"bbox": box, "bbox.xmin": [math.nan]}), path)
-    paths = [f"bbox.{name}" for name in names]
+    rows = pa.array([_REAL] * boxed_rows + [geometry] * 300, pa.binary())
+    _write_covering(path, rows, [4.5] * boxed_rows + [corner] * 300)
+    errors = [f for f in _findings(path) if f == ("PTL-DAT-007", "error")]
+    assert len(errors) == (geometry == _REAL)
+    if not errors and not boxed_rows:
+        assert _findings(path) == []
+
+
+_XY = [("x", pa.float64()), ("y", pa.float64())]
+_POINTS = pa.struct(_XY)
+_LINES = pa.list_(pa.list_(pa.float64(), 2))
+
+
+@pytest.mark.parametrize(
+    ("dtype", "value", "empty"),
+    [
+        (_POINTS, None, True),
+        (_POINTS, {"x": math.nan, "y": math.nan}, True),
+        (_POINTS, {"x": 4.5, "y": 50.5}, False),
+        (_LINES, None, True),
+        (_LINES, [], True),
+        (_LINES, [[4.5, 50.5], [5.0, 51.0]], False),
+        (pa.string(), "NaN", False),
+        (pa.float64(), math.nan, False),
+        (pa.struct([("value", pa.float64())]), {"value": math.nan}, False),
+        (pa.list_(pa.float64()), [math.nan], False),
+        (pa.list_(pa.list_(pa.float64())), [[math.nan, math.nan]], False),
+        (pa.list_(pa.null()), [None], False),
+        (pa.list_(pa.float64(), 2), [math.nan, math.nan], True),
+        (pa.list_(pa.float64(), 1), [math.nan], False),
+        (pa.binary(), b"010300000000000000", False),
+        (pa.binary_view(), b"010300000000000000", False),
+        (pa.binary_view(), _EMPTY[1], True),
+        (pa.binary_view(), _REAL, False),
+    ],
+)
+def test_the_coordinates_of_a_native_encoding_decide(
+    tmp_path: Path, dtype: Any, value: object, empty: bool
+) -> None:
+    path = tmp_path / "a.parquet"
+    _write_covering(path, pa.array([None, value], dtype), [None, None])
+    assert (("PTL-DAT-007", "error") in _findings(path)) is not empty
+
+
+@pytest.mark.parametrize("geometry", [_EMPTY[1], _REAL])
+def test_an_infinite_box_is_no_box(tmp_path: Path, geometry: bytes) -> None:
+    """Some writers give an empty geometry a box from infinity to minus infinity."""
+    path = tmp_path / "a.parquet"
+    assets.write_geoparquet(
+        path, points=[(0.0, 0.0)] * 300, bboxes=[(math.inf, math.inf, -math.inf, -math.inf)] * 300
+    )
+    table = pq.read_table(path)
+    column = pa.array([geometry] * 300, pa.binary())
+    table = table.set_column(table.schema.get_field_index("geometry"), "geometry", column)
+    pq.write_table(table, path, row_group_size=100)
+    expected = [("PTL-DAT-007", "error")] if geometry == _REAL else []
+    assert [f for f in _findings(path) if f[0] != "PTL-DAT-006"] == expected
+    assert geometry == _REAL or _findings(path) == []
+
+
+@pytest.mark.parametrize(("geometry", "empty"), [(_EMPTY[1], True), (_REAL, False)])
+def test_a_dictionary_of_geometries_is_decoded(
+    tmp_path: Path, geometry: bytes, empty: bool
+) -> None:
+    path = tmp_path / "a.parquet"
+    values = pa.array([None, geometry], pa.binary()).dictionary_encode()
+    _write_covering(path, values, [None, None])
+    assert (("PTL-DAT-007", "error") in _findings(path)) is not empty
+
+
+def test_an_infinite_box_gives_a_row_no_position() -> None:
+    assert geoparquet._row_box((math.inf, math.inf, -math.inf, -math.inf)) is None
+    assert geoparquet._row_box((0, 0, math.inf, 0)) == (0, 0, math.inf, 0)
+
+
+def test_one_row_group_without_statistics_makes_a_covering_unusable(tmp_path: Path) -> None:
+    """The footer then does not say which row groups a reader can skip."""
+    path = tmp_path / "a.parquet"
+    assets.write_geoparquet(path, points=assets.ordered_points(12), null_rows=set(range(6, 12)))
+    pq.write_table(pq.read_table(path), path, row_group_size=6)
     with pq.ParquetFile(path) as parquet:
-        assert not geoparquet._holds_no_box(parquet, 0, paths)
+        geo = json.loads((parquet.schema_arrow.metadata or {})[b"geo"])
+        found = geoparquet._covering_bboxes(parquet, geo)
+        assert found is not None
+        assert found[1] == [0]
+        meta = parquet.metadata
+        bare = mock.Mock(wraps=meta.row_group(1))
+        bare.column = lambda _index: SimpleNamespace(statistics=None)
+        groups = mock.Mock(wraps=meta, schema=meta.schema, num_row_groups=2)
+        groups.row_group = [meta.row_group(0), bare].__getitem__
+        partial = mock.Mock(wraps=parquet, metadata=groups, schema_arrow=parquet.schema_arrow)
+        assert geoparquet._covering_bboxes(partial, geo) is None
 
 
-def test_an_unreadable_row_group_does_not_prove_it_empty() -> None:
-    assert geoparquet._holds_no_box(None, 0, ["bbox.xmin"]) is False
+def test_an_empty_covering_does_not_excuse_a_second_geometry_column(tmp_path: Path) -> None:
+    path = tmp_path / "a.parquet"
+    _write_covering(path, pa.array([None] * 3, pa.binary()), [None] * 3)
+    other = pa.ExtensionArray.from_storage(
+        assets._wkb_geometry_type(), pa.array([_REAL] * 3, pa.binary())
+    )
+    table = pq.read_table(path).append_column("other", other)
+    pq.write_table(
+        table, path, write_statistics=["bbox.xmin", "bbox.ymin", "bbox.xmax", "bbox.ymax"]
+    )
+    assert ("PTL-DAT-007", "error") in _findings(path)
+
+
+def test_a_dotted_column_name_is_not_a_nested_field(tmp_path: Path) -> None:
+    path = tmp_path / "a.parquet"
+    nested = pa.StructArray.from_arrays([pa.array([None, None], pa.binary())], names=["b"])
+    pq.write_table(pa.table({"a": nested, "a.b": pa.array([_REAL] * 2, pa.binary())}), path)
+    with pq.ParquetFile(path) as parquet:
+        assert geoparquet._holds_no_geometry(parquet, 0, "a.b") is False
+
+
+def test_an_empty_covering_without_statistics_is_an_error(tmp_path: Path) -> None:
+    path = tmp_path / "a.parquet"
+    assets.write_geoparquet(path, points=assets.ordered_points(12), null_rows=set(range(12)))
+    pq.write_table(pq.read_table(path), path, write_statistics=False)
+    assert ("PTL-DAT-007", "error") in _findings(path)

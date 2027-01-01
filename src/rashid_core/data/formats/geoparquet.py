@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
@@ -605,10 +606,10 @@ def _rowgroup_stat_defects(
     """
     subject = subject or f"asset '{key}'"
     covering = _covering_bboxes(parquet, geo)
-    if covering is not None:
+    if covering is not None and covering[0]:
         return covering, []
-    native = _native_bboxes(parquet, geo)
-    if native is None:
+    boxes = covering or _native_bboxes(parquet, geo)
+    if boxes is None:
         return None, [
             DataDefect(
                 DAT_ROWGROUP_STATS,
@@ -625,7 +626,7 @@ def _rowgroup_stat_defects(
         and _native_bboxes(parquet, {"primary_column": name}) is None
     ]
     if bare:
-        return native, [
+        return boxes, [
             DataDefect(
                 DAT_ROWGROUP_STATS,
                 Severity.ERROR,
@@ -634,9 +635,9 @@ def _rowgroup_stat_defects(
                 key,
             )
         ]
-    if not recommend_covering:
-        return native, []
-    return native, [
+    if covering is not None or not recommend_covering:
+        return boxes, []
+    return boxes, [
         DataDefect(
             DAT_ROWGROUP_STATS,
             Severity.WARNING,
@@ -677,19 +678,63 @@ def _native_bboxes(parquet: Any, geo: dict[str, Any]) -> _Boxes | None:
     return boxes, kept
 
 
-def _holds_no_geometry(parquet: Any, group: int, column: str) -> bool:
+def _holds_no_geometry(parquet: Any, group: int, column: Any) -> bool:
     """Whether every geometry of ``column`` in row group ``group`` is null or empty.
 
-    The footer counts neither, so this reads the chunk; only when its geo statistics are empty.
+    The footer does not say so, so this reads the chunk; only for a row group with no box.
     """
     try:
-        chunk = parquet.read_row_group(group, columns=[column]).column(0)
+        chunk = parquet.read_row_group(group, columns=[column]).column(column)
+        if pa.types.is_dictionary(chunk.type):
+            chunk = chunk.cast(chunk.type.value_type)
+        if _is_text(chunk):
+            return False
         geometries = _wkb_geometries(chunk, on_invalid="raise")
+        if geometries is None:
+            return all(np.isnan(values).all() for values in _coordinates(chunk.combine_chunks()))
     except Exception:  # an unreadable chunk does not prove the statistics
         return False
-    if geometries is None:
-        return False
     return bool(np.all(shapely.is_missing(geometries) | shapely.is_empty(geometries)))
+
+
+def _is_text(chunk: Any) -> bool:
+    """Whether a binary value has no WKB byte-order mark; shapely also decodes hexadecimal text."""
+    return _is_binary(getattr(chunk.type, "storage_type", chunk.type)) and any(
+        value is not None and value[:1] not in {b"\x00", b"\x01"} for value in chunk.to_pylist()
+    )
+
+
+def _is_binary(kind: Any) -> bool:
+    return any(
+        check(kind)
+        for check in (pa.types.is_binary, pa.types.is_large_binary, pa.types.is_binary_view)
+    )
+
+
+def _coordinates(array: Any) -> Iterator[Any]:
+    """The coordinates of a native GeoArrow array, as arrays of floats with NaN for null.
+
+    A position is a struct of x and y, or a fixed-size list of two to four numbers.
+    """
+    if isinstance(array, pa.ExtensionArray):
+        array = array.storage
+    if pa.types.is_struct(array.type) and {"x", "y"} <= {field.name for field in array.type}:
+        leaves = array.flatten()
+    elif pa.types.is_fixed_size_list(array.type) and array.type.list_size in {2, 3, 4}:
+        leaves = [array.flatten()]
+    elif pa.types.is_list(array.type) or pa.types.is_large_list(array.type):
+        if pa.types.is_null(array.type.value_type):
+            raise TypeError(f"{array.type} holds no coordinates")
+        yield from _coordinates(array.flatten())
+        return
+    else:
+        leaves = [array]
+        if not pa.types.is_null(array.type):
+            raise TypeError(f"{array.type} holds no coordinates")
+    for leaf in leaves:
+        if not (pa.types.is_floating(leaf.type) or pa.types.is_null(leaf.type)):
+            raise TypeError(f"{leaf.type} is no coordinate")
+        yield leaf.to_numpy(zero_copy_only=False).astype(float)
 
 
 def _wkb_geometries(column: Any, *, on_invalid: Literal["raise", "ignore"]) -> Any:
@@ -697,7 +742,7 @@ def _wkb_geometries(column: Any, *, on_invalid: Literal["raise", "ignore"]) -> A
     column = column.combine_chunks()
     if isinstance(column, pa.ExtensionArray):
         column = column.storage
-    if not (pa.types.is_binary(column.type) or pa.types.is_large_binary(column.type)):
+    if not _is_binary(column.type):
         return None
     return shapely.from_wkb(column.to_numpy(zero_copy_only=False), on_invalid=on_invalid)
 
@@ -745,53 +790,30 @@ def _holds_numbers(column: Any) -> bool:
 def _covering_bboxes(parquet: Any, geo: dict[str, Any]) -> _Boxes | None:
     """Per-row-group boxes, with row-group indexes, from the 1.1 ``bbox`` covering's stats.
 
-    A row group with no box is left out, as the indexes show. None without covering statistics.
+    A row group with no geometry is left out, as the indexes show. None if the covering is unusable.
     """
     leaves = _covering_leaf_indices(parquet, geo)
     if leaves is None:
         return None
     meta = parquet.metadata
-
-    boxes: list[tuple[float, float, float, float]] = []
+    groups = [meta.row_group(i) for i in range(meta.num_row_groups)]
+    if any(group.column(leaf).statistics is None for group in groups for leaf in leaves.values()):
+        return None
+    primary = geo.get("primary_column")
+    boxes: list[_Box] = []
     kept: list[int] = []
-    for i in range(meta.num_row_groups):
-        group = meta.row_group(i)
-        stats = [group.column(index).statistics for index in leaves.values()]
-        if all(
-            stat is not None and stat.has_null_count and stat.null_count == group.num_rows
-            for stat in stats
-        ):
-            continue  # a known geometry-less group is prunable without a box
-        try:
-            minx = group.column(leaves["xmin"]).statistics.min
-            miny = group.column(leaves["ymin"]).statistics.min
-            maxx = group.column(leaves["xmax"]).statistics.max
-            maxy = group.column(leaves["ymax"]).statistics.max
-        except AttributeError:
-            minx = miny = maxx = maxy = None  # a leaf without statistics
-        if None in (minx, miny, maxx, maxy):
-            paths = [group.column(index).path_in_schema for index in leaves.values()]
-            if not _holds_no_box(parquet, i, paths):
-                return None
+    for i, group in enumerate(groups):
+        minx = group.column(leaves["xmin"]).statistics.min
+        miny = group.column(leaves["ymin"]).statistics.min
+        maxx = group.column(leaves["xmax"]).statistics.max
+        maxy = group.column(leaves["ymax"]).statistics.max
+        if None in (minx, miny, maxx, maxy) or _is_reversed(minx, maxx):
+            if not _holds_no_geometry(parquet, i, primary):
+                return None  # a real geometry without a box
             continue
         boxes.append((float(minx), float(miny), float(maxx), float(maxy)))
         kept.append(i)
-    return (boxes, kept) if boxes else None
-
-
-def _holds_no_box(parquet: Any, group: int, paths: list[str]) -> bool:
-    """Whether each covering box of row group ``group`` has a null or NaN corner.
-
-    NaN leaves no min/max in the footer, so this reads the four leaves of such a group.
-    """
-    try:
-        corners = parquet.read_row_group(group, columns=paths)
-        while any(pa.types.is_struct(field.type) for field in corners.schema):
-            corners = corners.flatten()
-        columns = [corners.column(path).to_numpy().astype(float) for path in paths]
-    except Exception:  # unreadable leaves do not prove that the boxes are empty
-        return False
-    return bool(np.isnan(columns).any(axis=0).all())
+    return boxes, kept
 
 
 def _column_index(meta: Any) -> dict[str, int]:
@@ -1045,7 +1067,14 @@ def _row_box(corners: tuple[Any, ...]) -> tuple[float, float, float, float] | No
     if any(value is None for value in corners):
         return None
     minx, miny, maxx, maxy = map(float, corners)
-    return None if any(map(math.isnan, (minx, miny, maxx, maxy))) else (minx, miny, maxx, maxy)
+    if _is_reversed(minx, maxx) or any(map(math.isnan, (minx, miny, maxx, maxy))):
+        return None
+    return minx, miny, maxx, maxy
+
+
+def _is_reversed(low: float, high: float) -> bool:
+    """Whether a box runs from infinity to minus infinity, as some writers box an empty geometry."""
+    return (low, high) == (math.inf, -math.inf)
 
 
 def _geometry_row_bboxes(
