@@ -471,3 +471,24 @@ def test_overarching_resource_links_resolve(catalog: CatalogBuilder, rel: str, h
     for target in ("../collection.json", "../../README.md", "https://example.org/dataset"):
         _link(root, "new", rel, target)
     assert _findings(root) == []
+
+
+@pytest.mark.parametrize("name", ["collection", "new"])
+def test_a_deprecated_resource_is_not_its_own_latest(catalog: CatalogBuilder, name: str) -> None:
+    root = _chain(catalog)
+    path = _path(root, name)
+
+    def deprecate(value: Any) -> None:
+        mutate_json(path, lambda d: d.get("properties", d).update({"deprecated": value}))
+
+    _remove(root, name, "latest-version")
+    _link(root, name, "latest-version", f"./{path.name}")
+    for value in (False, "true", None):
+        deprecate(value)
+        assert _findings(root) == []
+    deprecate(True)
+    (finding,) = _findings(root)
+    assert finding["message"] == "latest-version of a deprecated resource points to itself"
+    assert finding["severity"] == "warning"
+    _remove(root, name, "latest-version")
+    assert _findings(root) == []

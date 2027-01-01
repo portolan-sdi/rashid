@@ -20,11 +20,12 @@ _INVERSE = {"successor-version": "predecessor-version", "predecessor-version": "
 _Link = tuple[str, str, str, bool]
 
 
-def _graph(links: list[_Link]) -> CatalogGraph:
+def _graph(links: list[_Link], deprecated: frozenset[str] = frozenset()) -> CatalogGraph:
     documents: dict[str, Any] = {
         f"{name}/{name}.json": {
             "type": "Feature",
             "stac_version": "1.1.0",
+            "properties": {"deprecated": name in deprecated},
             "links": [],
         }
         for name in _NAMES
@@ -94,3 +95,15 @@ def test_a_link_to_a_file_is_reported_exactly_when_the_file_is_absent(
     exists = graph.file_exists(PurePosixPath(target, f"{target}.json"))
     assert exists is (target in _NAMES)
     assert bool(_findings(graph)) is not exists
+
+
+@given(
+    st.sampled_from(_NAMES),
+    st.sampled_from(_NAMES),
+    st.frozensets(st.sampled_from(_NAMES)),
+)
+def test_only_a_deprecated_resource_cannot_be_its_own_latest(
+    source: str, target: str, deprecated: frozenset[str]
+) -> None:
+    graph = _graph([(source, "latest-version", target, False)], deprecated)
+    assert bool(_findings(graph)) is (source == target and source in deprecated)

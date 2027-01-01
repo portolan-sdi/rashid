@@ -60,6 +60,12 @@ class VersionChainRule(Rule):
                     f"latest-version target '{target.path}' has a successor; it is not a head",
                     json_pointer=pointer,
                 )
+            elif target.path == node.path and _is_deprecated(node):
+                yield self.finding(
+                    node,
+                    "latest-version of a deprecated resource points to itself",
+                    json_pointer=pointer,
+                )
         for path in _cycle_origins(successors):
             yield self.finding(
                 graph.nodes[path],
@@ -130,6 +136,11 @@ class VersionChainRule(Rule):
             json_pointer=json_pointer("links", index, "href"),
             actual=href if isinstance(href, str) else None,
         )
+
+
+def _is_deprecated(node: Node) -> bool:
+    fields = node.data.get("properties") if node.kind == "item" else node.data
+    return isinstance(fields, dict) and fields.get("deprecated") is True
 
 
 def _version_links(node: Node) -> Iterator[tuple[int, str, object]]:

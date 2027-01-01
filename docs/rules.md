@@ -256,10 +256,11 @@ The rule produces warnings for:
 - A missing reciprocal link between a predecessor and successor, unless the partner link has a target that cannot be resolved.
 - A cycle, including a self predecessor or successor.
 - A latest link whose target has a successor in the known version graph.
+- A deprecated resource whose latest link points to itself. The extension requires the link to name the resource to use instead.
 - More than one latest link on the same resource, even when the targets are not loaded.
 - A relative `version-history`, `has-version`, or `is-version-of` link in a local catalog whose target file does not exist.
 
-A version history may be a changelog, catalog, or collection. Branches and merges are allowed. A version may link to itself as latest.
+A version history may be a changelog, catalog, or collection. Branches and merges are allowed. A version that is not deprecated may link to itself as latest.
 
 Version labels need not match IDs or dates and may repeat within a collection. Unrelated histories may have different heads. Deprecation does not change the version graph.
 
