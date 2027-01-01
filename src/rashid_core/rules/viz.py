@@ -389,7 +389,10 @@ def _bbox_area(box: Any) -> float | None:
     if not all(isinstance(v, int | float) and not isinstance(v, bool) for v in box):
         return None
     half = len(box) // 2
-    west, south, east, north = (float(box[i]) for i in (0, 1, half, half + 1))
+    try:
+        west, south, east, north = (float(box[i]) for i in (0, 1, half, half + 1))
+    except OverflowError:  # an integer past the largest float
+        return None
     # A west edge east of the east edge crosses the antimeridian.
     area = (east - west if east >= west else east - west + 360) * (north - south)
     return area if math.isfinite(area) and area > 0 else None

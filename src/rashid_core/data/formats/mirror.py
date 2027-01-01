@@ -17,7 +17,7 @@ from rashid_core.catalog import CatalogGraph, Node
 from rashid_core.data._results import DataDefect
 from rashid_core.data.formats._files import AssetFiles
 from rashid_core.data.formats.geoparquet import bbox_column_values, bbox_struct, geo_metadata
-from rashid_core.data.formats.spatial import as_bbox
+from rashid_core.data.formats.spatial import declared_bbox
 from rashid_core.ids import DAT_MIRROR
 from rashid_core.model import Severity
 
@@ -250,7 +250,7 @@ def _datetime_agrees(item: Node, value: Any) -> bool:
 
 def _bbox_agrees(item: Node, value: Any) -> bool:
     """Does one mirror row's covering box reproduce the item's ``bbox``?"""
-    declared = as_bbox(item.data.get("bbox"))
+    declared = declared_bbox(item)
     if declared is None:
         return True  # no declared bbox is nothing to compare against
     if not isinstance(value, list) or len(value) != len(declared):

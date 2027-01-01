@@ -270,14 +270,18 @@ def _fmt_bbox(bbox: list[float]) -> str:
 
 
 def declared_bbox(node: Node) -> list[float] | None:
+    """The document's own bbox, or None when it gives no numbers to compare an asset with."""
     if node.kind == "item":
-        return as_bbox(node.data.get("bbox"))
-    extent = node.data.get("extent", {})
-    spatial = extent.get("spatial", {}) if isinstance(extent, dict) else {}
-    boxes = spatial.get("bbox") if isinstance(spatial, dict) else None
-    if isinstance(boxes, list) and boxes:
-        return as_bbox(boxes[0])
-    return None
+        declared = node.data.get("bbox")
+    else:
+        extent = node.data.get("extent", {})
+        spatial = extent.get("spatial", {}) if isinstance(extent, dict) else {}
+        boxes = spatial.get("bbox") if isinstance(spatial, dict) else None
+        declared = boxes[0] if isinstance(boxes, list) and boxes else None
+    try:
+        return as_bbox(declared)
+    except OverflowError:  # an integer past the largest float, which PTL-BBX-001 reports
+        return None
 
 
 def declared_epsg(node: Node, asset: dict[str, Any]) -> _EpsgDeclaration | None:

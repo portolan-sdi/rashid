@@ -22,6 +22,15 @@ def split_href(href: str) -> SplitResult | None:
         return None
 
 
+def _has_url_form(href: str) -> bool:
+    """False for an href with a lone surrogate: JSON can escape one, but no URL can hold it."""
+    try:
+        href.encode()
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def is_absolute_href(href: str) -> bool:
     """True for hrefs with a URI scheme or a leading slash."""
     parsed = split_href(href)
@@ -192,7 +201,7 @@ def crawl_prefix(base: str, directory: str, href: str) -> str | None:
     Security: the result must stay below the root, because it names where crawled bytes are written.
     """
     parsed = split_href(href)
-    if parsed is None:
+    if parsed is None or not _has_url_form(href):
         return None
     if parsed.scheme or href.startswith("/"):
         if not is_https_href(href) or not href.startswith(base):
@@ -243,7 +252,7 @@ def live_host_href(directory: str, href: str, base: str | None) -> str | None:
     """
     parsed = split_href(href)
     publish = split_href(base) if base is not None else None
-    if parsed is None or (base is not None and publish is None):
+    if parsed is None or not _has_url_form(href) or (base is not None and publish is None):
         return None
     if is_https_href(href) and parsed.netloc:
         if publish is not None and url_authority(parsed) != url_authority(publish):
@@ -265,7 +274,7 @@ def resolve_live_base(
     named = explicit if explicit is not None else crawled
     if named is not None:
         return normalize_live_base(named), True
-    if claimed is not None and is_catalog_url(claimed):
+    if claimed is not None and is_catalog_url(claimed) and _has_url_form(claimed):
         return normalize_live_base(claimed), False
     return None, False
 

@@ -521,6 +521,34 @@ def nest_items_under_organizing_catalog(
     return organizing
 
 
+def add_catalog_beside_collection(root: Path, collection_dir: Path) -> Path:
+    """Give a collection's directory a catalog.json too, linked from the same parent catalog."""
+    links = json.loads((collection_dir / "collection.json").read_text(encoding="utf-8"))["links"]
+    title = f"{collection_dir.name} catalog"
+    beside = CatalogBuilder(
+        collection_dir,
+        f"{collection_dir.name}-catalog",
+        title,
+        depth=len(collection_dir.relative_to(root).parts),
+        updated="2026-07-01T12:00:00Z",
+    ).build()
+    path = collection_dir / "catalog.json"
+    path.write_text(json.dumps(beside), encoding="utf-8")
+    parent = next(link["href"] for link in links if link["rel"] == "parent")
+    mutate_json(
+        collection_dir / parent,
+        lambda data: data["links"].append(
+            {
+                "rel": "child",
+                "href": f"./{collection_dir.name}/catalog.json",
+                "type": "application/json",
+                "title": title,
+            }
+        ),
+    )
+    return path
+
+
 def mutate_json(path: Path, mutate: Callable[[dict[str, Any]], object]) -> None:
     """Load a JSON file, apply an in-place mutation, and write it back."""
     data = json.loads(path.read_text(encoding="utf-8"))

@@ -62,7 +62,8 @@ class RequiredLinksRule(Rule):
     kinds = ("catalog", "collection", "item")
 
     def check(self, node: Node, graph: CatalogGraph) -> Iterable[Finding]:
-        rels = {link.get("rel") for link in links_of(node)}
+        # A list, because a malformed rel can be an object or array, which no set holds.
+        rels = [link.get("rel") for link in links_of(node)]
         required = required_link_targets(graph, node)
         for rel in required:
             if rel not in rels:
@@ -279,7 +280,7 @@ class IconMediaTypeRule(Rule):
         allowed = ", ".join(sorted(ICON_MEDIA_TYPES))
         for index, link in _icon_links(node):
             actual = link.get("type")
-            if actual in ICON_MEDIA_TYPES:
+            if isinstance(actual, str) and actual in ICON_MEDIA_TYPES:
                 continue
             if actual is None:
                 message = "logo link rel:'icon' declares no type"

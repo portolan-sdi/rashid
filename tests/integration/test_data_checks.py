@@ -23,7 +23,7 @@ from pyproj import CRS, Transformer
 
 from rashid_core import _trace
 from rashid_core._stac import is_source_asset
-from rashid_core.catalog import Node
+from rashid_core.catalog import Kind, Node
 from rashid_core.data import storage
 from rashid_core.data._results import DataDefect, DataResults
 from rashid_core.data.formats import checks, geoparquet, mirror, raster, spatial
@@ -377,6 +377,14 @@ def test_expected_format_variants(media: str, expected: str | None) -> None:
 )
 def test_as_bbox(raw: object, out: list[float] | None) -> None:
     assert spatial.as_bbox(raw) == out
+
+
+@pytest.mark.parametrize("kind", ["item", "collection"])
+def test_declared_bbox_past_the_largest_float_is_no_bbox(kind: Kind) -> None:
+    box = [4.0, 50.0, 10**400, 52.0]
+    data = {"bbox": box} if kind == "item" else {"extent": {"spatial": {"bbox": [box]}}}
+    node = Node(path=PurePosixPath("x.json"), abs_path=Path("x.json"), kind=kind, id="x", data=data)
+    assert spatial.declared_bbox(node) is None
 
 
 def test_declared_bbox_collection_extent() -> None:
@@ -1120,6 +1128,8 @@ def test_bbox_agreement() -> None:
     assert not mirror._bbox_agrees(item, [4.0, 50.0, 6.0, 52.5])
     assert not mirror._bbox_agrees(item, None)
     assert mirror._bbox_agrees(_mirror_item(), None)
+    past_the_largest_float = _mirror_item(bbox=[4.0, 50.0, 10**400, 52.0])
+    assert mirror._bbox_agrees(past_the_largest_float, [4.0, 50.0, 6.0, 52.0])
 
 
 def test_bbox_agreement_drops_the_z_ordinates() -> None:

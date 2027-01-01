@@ -45,6 +45,20 @@ def test_sentinel_value(catalog: CatalogBuilder) -> None:
     assert "sentinel" in findings[0].message
 
 
+@pytest.mark.parametrize("value", [10**400, -(10**400)], ids=["positive", "negative"])
+def test_an_integer_past_the_largest_float_is_a_sentinel(
+    catalog: CatalogBuilder, value: int
+) -> None:
+    catalog.collection("roads")
+    root = catalog.write()
+    _set_collection_bbox(root, [4.0, 50.0, value, 52.0])
+    findings = validate(root).findings
+    assert [(f.rule_id, f.json_pointer, f.actual) for f in findings] == [
+        ("PTL-BBX-001", "/extent/spatial/bbox/0", value)
+    ]
+    assert "effectively-infinite sentinel value" in findings[0].message
+
+
 def test_literal_nan(catalog: CatalogBuilder) -> None:
     catalog.collection("roads")
     root = catalog.write()
@@ -87,6 +101,14 @@ def test_3d_bbox_inverted_elevation(catalog: CatalogBuilder) -> None:
     findings = findings_for(validate(root), "PTL-BBX-001")
     assert len(findings) == 1
     assert "elevation" in findings[0].message
+
+
+def test_3d_bbox_inverted_elevation_past_the_float_precision(catalog: CatalogBuilder) -> None:
+    catalog.collection("roads")
+    root = catalog.write()
+    _set_collection_bbox(root, [4.0, 50.0, 2**53 + 1, 6.0, 52.0, 2**53])
+    findings = findings_for(validate(root), "PTL-BBX-001")
+    assert [f.actual for f in findings] == [[2**53 + 1, 2**53]]
 
 
 def test_wrong_length_bbox(catalog: CatalogBuilder) -> None:

@@ -347,6 +347,34 @@ def test_crawl_does_not_follow_html_alternates(catalog: CatalogBuilder, tmp_path
     assert f"{_BASE}index.html" not in fetcher.calls
 
 
+def test_crawl_ignores_a_link_whose_rel_is_not_a_string(
+    catalog: CatalogBuilder, tmp_path: Path
+) -> None:
+    root = _nested(catalog)
+    link = {"rel": {"a": 1}, "href": "./other.json"}
+    mutate_json(root / "catalog.json", lambda data: data["links"].append(link))
+    result = crawl(_BASE, tmp_path / "mirror", DirFetcher(root))
+    assert result.documents == 5
+    assert f"{_BASE}other.json" not in result.statuses
+
+
+@pytest.mark.parametrize(
+    "href", ["./broken\ud800.json", "./broken.json?\ud800"], ids=["path", "query"]
+)
+def test_an_href_with_a_lone_surrogate_is_reported_and_not_requested(
+    catalog: CatalogBuilder, href: str
+) -> None:
+    """JSON can escape a lone surrogate, but no URL can hold one."""
+    root = _nested(catalog)
+    link = {"rel": "child", "href": href, "type": "application/json", "title": "Child"}
+    mutate_json(root / "catalog.json", lambda data: data["links"].append(link))
+    fetcher, prober = DirFetcher(root), FakeProber()
+    options = ValidationOptions(fetcher=fetcher, live_prober=prober, data=False)
+    findings = validate(_ROOT_URL, options=options).findings
+    assert [f.rule_id for f in findings if f.actual == href] == ["PTL-LNK-006"]
+    assert not [url for url in fetcher.calls + prober.head_calls if "broken" in url]
+
+
 def test_crawl_does_not_descend_non_stac_json(catalog: CatalogBuilder, tmp_path: Path) -> None:
     """An item link pointing at a style file is fetched, judged, and leads nowhere."""
     root = _nested(catalog)
