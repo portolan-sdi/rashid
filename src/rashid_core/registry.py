@@ -475,6 +475,13 @@ _PASS_CHECKS: tuple[CheckInfo, ...] = (
         stage="data",
     ),
     CheckInfo(
+        ids.DAT_GEO_BBOX,
+        "the bbox in the geo metadata matches the row-group statistics of the file",
+        Severity.WARNING,
+        ("PORTO-FMT-004",),
+        stage="data",
+    ),
+    CheckInfo(
         ids.ZAR_STORE_VERSION,
         "a Zarr store asset points at a readable Zarr v3 store",
         Severity.WARNING,

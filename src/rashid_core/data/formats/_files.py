@@ -29,6 +29,10 @@ def _raster_open(path: str, *, overview_level: int | None = None) -> Any:
     return rasterio.open(path, **options)
 
 
+# The value of ``row_boxes`` before the check; None means that the file has no complete boxes.
+NOT_READ = object()
+
+
 class AssetFiles:
     """One asset's open Parquet file and raster dataset, shared by its checks.
 
@@ -37,6 +41,8 @@ class AssetFiles:
 
     def __init__(self, located: Locator) -> None:
         self.located = located
+        # The row-group boxes that the GeoParquet check found; a group without them costs a read.
+        self.row_boxes: Any = NOT_READ
         self._parquet: Any = None
         self._parquet_error: Exception | None = None
         self._handle: Any = None

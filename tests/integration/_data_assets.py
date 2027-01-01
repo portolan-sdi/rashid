@@ -10,8 +10,9 @@ import hashlib
 import json
 import math
 import struct
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pyarrow as pa
@@ -114,13 +115,13 @@ def write_geoparquet(  # noqa: PLR0913 - keyword-only fixture settings vary inde
     ``null_rows`` get a null geometry and box; ``nan_rows`` an empty point and a NaN box.
     """
     pts = points if points is not None else ordered_points()
-    xs = [p[0] for p in pts]
-    ys = [p[1] for p in pts]
     boxes = bboxes if bboxes is not None else [(x, y, x, y) for x, y in pts]
     nulls = null_rows or set()
     nans = nan_rows or set()
     pts = [(math.nan, math.nan) if i in nans else point for i, point in enumerate(pts)]
     boxes = [(math.nan,) * 4 if i in nans else box for i, box in enumerate(boxes)]
+    empty = nulls | nans
+    placed = [box for i, box in enumerate(boxes) if i not in empty] or boxes
     wkb = [None if i in nulls else struct.pack("<BIdd", 1, 1, x, y) for i, (x, y) in enumerate(pts)]
     cols: dict[str, object] = {
         "geometry": pa.array(wkb, type=pa.binary()),
@@ -136,7 +137,7 @@ def write_geoparquet(  # noqa: PLR0913 - keyword-only fixture settings vary inde
                 "encoding": "WKB",
                 "geometry_types": ["Point"],
                 "crs": json.loads(CRS.from_epsg(epsg).to_json()),
-                "bbox": [min(xs), min(ys), max(xs), max(ys)],
+                "bbox": [f(box[i] for box in placed) for i, f in enumerate((min, min, max, max))],
             }
         },
     }
@@ -166,15 +167,47 @@ def write_geoparquet(  # noqa: PLR0913 - keyword-only fixture settings vary inde
     pq.write_table(table, path, row_group_size=row_group_size)
 
 
-def drop_geo_fields(path: Path, *fields: str) -> None:
-    """Rewrite a file of :func:`write_geoparquet` without ``fields`` in its geometry column entry."""
+def edit_geo(path: Path, edit: Callable[[dict[str, Any]], object]) -> None:
+    """Rewrite a file of :func:`write_geoparquet` with its ``geo`` metadata changed in place."""
     table = pq.read_table(path)
     assert table.schema.metadata is not None
     geo = json.loads(table.schema.metadata[b"geo"])
-    for field in fields:
-        del geo["columns"]["geometry"][field]
+    edit(geo)
     table = table.replace_schema_metadata({b"geo": json.dumps(geo).encode()})
     pq.write_table(table, path, row_group_size=2)
+
+
+def drop_geo_fields(path: Path, *fields: str) -> None:
+    """Remove ``fields`` from the geometry column entry of the ``geo`` metadata."""
+    edit_geo(path, lambda geo: [geo["columns"]["geometry"].pop(field) for field in fields])
+
+
+def convert_covering(path: Path, convert: Callable[[float], object]) -> None:
+    """Rewrite the covering column of a file of :func:`write_geoparquet` with other values."""
+    table = pq.read_table(path)
+    rows = table.column("bbox").to_pylist()
+    values = pa.array([{side: convert(value) for side, value in row.items()} for row in rows])
+    index = table.schema.get_field_index("bbox")
+    metadata = table.schema.metadata
+    table = table.set_column(index, "bbox", values).replace_schema_metadata(metadata)
+    pq.write_table(table, path, row_group_size=2)
+
+
+def write_native_geo_key(path: Path, *, bbox: list[float], bare: str = "") -> None:
+    """A GeoParquet 2.0 file with native statistics and a covering column that has none.
+
+    ``bare`` names a second native geometry column, which also has none.
+    """
+    write_geoparquet(path, version="2.0.0", geo_column={"bbox": bbox})
+    table = pq.read_table(path)
+    wkb = pa.chunked_array(table.column("geometry")).combine_chunks()
+    geometry = pa.ExtensionArray.from_storage(_wkb_geometry_type(), wkb)
+    native = table.set_column(0, "geometry", geometry).replace_schema_metadata(
+        table.schema.metadata
+    )
+    if bare:
+        native = native.append_column(bare, geometry)
+    pq.write_table(native, path, row_group_size=2, write_statistics=["geometry", "value"])
 
 
 class _WkbGeometryType(pa.ExtensionType):

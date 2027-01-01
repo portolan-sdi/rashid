@@ -24,11 +24,12 @@ from rashid_core.model import Severity, json_pointer
 # bbox comparison tolerance in degrees (~1 km); absorbs rounding and
 # reprojection gridding so only genuine divergence trips PTL-DAT-005.
 _BBOX_TOL = 0.01
+_LENGTH_TOL = 1000.0  # The same in metres, for a bbox in the units of a projected CRS.
 _WGS84 = 4326
 _PMTILES_HEADER_BYTES = 127
 # [minx, miny, maxx, maxy], or with z: [minx, miny, minz, maxx, maxy, maxz].
-_BBOX_2D = 4
-_BBOX_3D = 6
+BBOX_2D = 4
+BBOX_3D = 6
 
 # Points per bbox edge when reprojecting: a projected edge curves in WGS84 and its extremes
 # usually fall between the corners.
@@ -124,8 +125,8 @@ def check_collection_extent(
         DataDefect(
             DAT_CONSISTENCY,
             Severity.WARNING,
-            f"collection '{node.id}' declared bbox {_fmt_bbox(declared)} is inconsistent with "
-            f"its asset union {_fmt_bbox(wrapped_bbox(shortest_arc_union(outers)))}",
+            f"collection '{node.id}' declared bbox {format_bbox(declared)} is inconsistent with "
+            f"its asset union {format_bbox(wrapped_bbox(shortest_arc_union(outers)))}",
             "",
             json_pointer=json_pointer("extent", "spatial", "bbox", 0),
         )
@@ -169,18 +170,18 @@ def bbox_mismatch_message(
     """Say what the declared bbox had to satisfy, not just that it failed."""
     if bounds.inner is None:
         return (
-            f"asset '{key}' declared bbox {_fmt_bbox(declared)} is not contained by the "
-            f"asset's extent {_fmt_bbox(bounds.outer)}"
+            f"asset '{key}' declared bbox {format_bbox(declared)} is not contained by the "
+            f"asset's extent {format_bbox(bounds.outer)}"
         )
     if not bounds.reprojected:
         return (
-            f"asset '{key}' data bbox {_fmt_bbox(bounds.outer)} does not match the "
-            f"declared bbox {_fmt_bbox(declared)}"
+            f"asset '{key}' data bbox {format_bbox(bounds.outer)} does not match the "
+            f"declared bbox {format_bbox(declared)}"
         )
     return (
-        f"asset '{key}' declared bbox {_fmt_bbox(declared)} is inconsistent with its "
-        f"EPSG:{epsg} data, whose envelope contains {_fmt_bbox(bounds.inner)} and "
-        f"lies within {_fmt_bbox(bounds.outer)}"
+        f"asset '{key}' declared bbox {format_bbox(declared)} is inconsistent with its "
+        f"EPSG:{epsg} data, whose envelope contains {format_bbox(bounds.inner)} and "
+        f"lies within {format_bbox(bounds.outer)}"
     )
 
 
@@ -281,14 +282,14 @@ def geo_from_pmtiles(located: Locator) -> Geo | None:
 
 
 def as_bbox(bbox: Any) -> list[float] | None:
-    if not isinstance(bbox, list) or len(bbox) < _BBOX_2D:
+    if not isinstance(bbox, list) or len(bbox) < BBOX_2D:
         return None
     try:
         values = [float(v) for v in bbox]
     except (TypeError, ValueError):
         return None
     # Drop any z coordinates: [minx, miny, (minz,) maxx, maxy, (maxz)].
-    if len(values) == _BBOX_3D:
+    if len(values) == BBOX_3D:
         return [values[0], values[1], values[3], values[4]]
     return values[:4]
 
@@ -441,6 +442,56 @@ def bbox_within(declared: list[float], bounds: Wgs84Bounds) -> bool:
     return _joins(declared, bounds.parts or (bounds,)) and _reaches(declared, bounds)
 
 
+def extent_agrees(stated: list[float], boxes: Sequence[Sequence[float]], crs: CRS) -> bool:
+    """Is a bbox that a file states the union of its row-group ``boxes``, in the CRS of the file?
+
+    Longitudes compare on the circle; a projected bbox compares edge by edge, to about 1 km.
+    """
+    union = list(bbox_union(boxes))
+    if not crs.is_geographic:
+        return _edges_agree(stated, union, _LENGTH_TOL / crs.axis_info[0].unit_conversion_factor)
+    if not in_degrees(crs):  # an old CRS can count in grads
+        degrees = math.degrees(crs.axis_info[0].unit_conversion_factor)
+        stated = [side * degrees for side in stated]
+        boxes = [[side * degrees for side in box] for box in boxes]
+        union = list(bbox_union(boxes))
+    if any(west > east for west, _, east, _ in boxes):
+        union = shortest_arc_union(boxes)
+    elif _edges_agree(stated, union, _BBOX_TOL):
+        return True  # also for coordinates past 180, which the circle cannot place
+    bounds = wgs84_bounds(Geo(bbox=union, epsg=_WGS84, crs=None, parts=lambda: boxes))
+    if bounds is not None and bbox_within(stated, bounds):
+        return True
+    return _hides_longitudes(stated, boxes, union)
+
+
+def in_degrees(crs: CRS) -> bool:
+    return math.isclose(math.degrees(crs.axis_info[0].unit_conversion_factor), 1.0)
+
+
+def _edges_agree(stated: list[float], union: list[float], tolerance: float) -> bool:
+    return all(abs(a - b) <= tolerance for a, b in zip(stated, union, strict=True))
+
+
+def _hides_longitudes(
+    stated: list[float], boxes: Sequence[Sequence[float]], union: list[float]
+) -> bool:
+    """Can min/max boxes hide that ``stated`` is right: every longitude, or a gap inside a box?
+
+    A row that crosses the antimeridian, or rows on both sides of it, make a box too wide.
+    """
+    latitudes = _latitudes_lie_in(stated, union) and _latitudes_cover(stated, union)
+    if not latitudes or not _has_longitudes(stated):
+        return False
+    if _is_full(_unrolled(stated)):
+        rows_cross = any(west > east for west, _, east, _ in boxes)
+        return rows_cross or _width(_unrolled(union)) >= _TURN / 2 or _crosses(_unrolled(union))
+    west, _, east, _ = stated
+    gaps = [box[0] <= east + _BBOX_TOL and box[2] >= west - _BBOX_TOL for box in boxes]
+    sides = (side for box in boxes for side in (box[0], box[2]))
+    return west > east and any(gaps) and all(_holds(stated, side) for side in sides)
+
+
 def _has_longitudes(declared: list[float]) -> bool:
     """False for an infinite or huge edge, which no whole turn brings next to a file box."""
     box = _unrolled(declared)
@@ -561,7 +612,7 @@ def _may_cross(bounds: Wgs84Bounds) -> bool:
     return hidden or _crosses(bounds.outer)
 
 
-def _fmt_bbox(bbox: list[float]) -> str:
+def format_bbox(bbox: list[float]) -> str:
     return "[" + ", ".join(f"{v:.4f}" for v in bbox[:4]) + "]"
 
 

@@ -256,8 +256,8 @@ def test_projected_mismatch_names_both_bounds() -> None:
     message = spatial.bbox_mismatch_message("data", [4.0, 51.0, 6.0, 53.0], bounds, 28992)
 
     assert "EPSG:28992" in message
-    assert spatial._fmt_bbox(bounds.inner) in message
-    assert spatial._fmt_bbox(bounds.outer) in message
+    assert spatial.format_bbox(bounds.inner) in message
+    assert spatial.format_bbox(bounds.outer) in message
 
 
 def test_projected_bbox_rejects_an_under_claimed_declaration() -> None:
