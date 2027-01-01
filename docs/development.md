@@ -261,7 +261,7 @@ A Zarr store href is a key prefix, which returns 404. The pass probes the store'
 
 ### Data pass
 
-The first object whose validator raises ends the pass. The pass keeps the findings of the objects before it, cancels the objects not yet started, and reports nothing after it. The pass skips an asset that its reader declines, so `LocalOnlyReader` gives a subset of the findings and never new ones.
+A check that raises on one asset or one partition file gives a `PTL-DAT-000` warning there, and the pass goes on. An object whose validator itself raises ends the pass. The pass keeps the findings of the objects before it, cancels the objects not yet started, and reports nothing after it. The pass skips an asset that its reader declines, so `LocalOnlyReader` gives a subset of the findings and never new ones.
 
 The GeoParquet row-ordering check exists because the reference stac-geoparquet writer, given no schema, puts all items in one row group. The footer cannot judge one row group, so the row check decides. The check does not use the overlap statistic of `spatial-order.md`. Row groups from a space-filling-curve sort touch each other, so that statistic is near 1.0 for perfectly tiled data.
 

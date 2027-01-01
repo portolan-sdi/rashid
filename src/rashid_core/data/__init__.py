@@ -120,8 +120,8 @@ def validate_data(
     return findings
 
 
-class _PassEnded(Exception):
-    """A worker read after :func:`validate_data` stopped waiting for it."""
+class _PassEnded(BaseException):
+    """A worker read after :func:`validate_data` stopped waiting; no per-asset handler catches it."""
 
 
 class _EndableReader:
@@ -134,23 +134,23 @@ class _EndableReader:
         self._reader = reader
         self._ended = ended
 
-    def _check(self) -> None:
+    def check_ended(self) -> None:
         if self._ended.is_set():
             raise _PassEnded("the data pass ended before this object finished")
 
     def locate(self, node: Node, href: str) -> Locator | None:
-        self._check()
+        self.check_ended()
         return self._reader.locate(node, href)
 
     def stream(self, node: Node, href: str) -> Iterator[bytes] | None:
-        self._check()
+        self.check_ended()
         stream = self._reader.stream(node, href)
         return None if stream is None else self._chunks(stream)
 
     def _chunks(self, stream: Iterator[bytes]) -> Iterator[bytes]:
         try:
             for chunk in stream:
-                self._check()
+                self.check_ended()
                 yield chunk
         finally:
             close = getattr(stream, "close", None)

@@ -1278,8 +1278,8 @@ def _array_faults(
 # --- entry point -----------------------------------------------------------
 
 
-#: What untrusted store metadata can make the checks raise. A validator exception ends the data pass
-#: with PTL-DAT-000, so one odd store would hide the catalog's other errors; the net prevents that.
+#: What untrusted store metadata can make the checks raise. The media-type finding is kept, and
+#: one PTL-ZAR-001 info says that the checks of the store itself did not run.
 _METADATA_FAULTS = (
     ValueError,
     TypeError,

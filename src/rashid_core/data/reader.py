@@ -54,6 +54,13 @@ class AssetReader(Protocol):
         """Yield the whole object in chunks, or ``None`` when not fetchable."""
 
 
+def check_ended(reader: AssetReader) -> None:
+    """Raise once the data pass that lent ``reader`` has ended, for a worker that reads on its own."""
+    check = getattr(reader, "check_ended", None)
+    if callable(check):
+        check()
+
+
 class FilesystemHttpReader:
     """The default reader: local paths under the catalog root, plus ``https``.
 

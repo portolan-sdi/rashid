@@ -18,7 +18,7 @@ from rashid_core.data._results import DataDefect
 from rashid_core.data.reader import AssetReader
 from rashid_core.data.storage import check_bytes, expected_format
 from rashid_core.data.zarr import check_zarr
-from rashid_core.ids import DAT_COLUMN_DESCRIPTIONS
+from rashid_core.ids import DAT_COLUMN_DESCRIPTIONS, DAT_UNAVAILABLE
 from rashid_core.model import Severity, json_pointer
 
 # Bare columns one defect names before it counts the rest.
@@ -36,24 +36,41 @@ def check_node(
             continue
         with _trace.span("data.asset"):
             _trace.count("data.assets")
-            defects.extend(check_asset(node, key=key, asset=asset, reader=reader))
+            try:
+                check_asset(node, key=key, asset=asset, reader=reader, defects=defects)
+            except Exception as exc:  # one odd asset must not hide the others' findings
+                defects.append(unchecked(f"asset '{key}'", key, exc))
     return defects
+
+
+def unchecked(subject: str, key: str, exc: Exception) -> DataDefect:
+    """The ``PTL-DAT-000`` warning for one file whose checks raised."""
+    message = f"{subject} data validation could not run: {exc}"
+    return DataDefect(DAT_UNAVAILABLE, Severity.WARNING, message, key)
 
 
 def check_asset(
-    node: Node, *, key: str, asset: dict[str, Any], reader: AssetReader
-) -> list[DataDefect]:
-    """Check one asset's bytes, or the metadata inside a Zarr prefix."""
+    node: Node,
+    *,
+    key: str,
+    asset: dict[str, Any],
+    reader: AssetReader,
+    defects: list[DataDefect],
+) -> None:
+    """Check one asset's bytes, or the metadata inside a Zarr prefix.
+
+    Appends to ``defects``, so a check that raises keeps the findings before it.
+    """
     if is_zarr_store_asset(asset) and not is_source_asset(asset):
         # A prefix has no bytes of its own; read the zarr.json documents inside it.
-        return check_zarr(node, key=key, asset=asset, reader=reader)
+        defects.extend(check_zarr(node, key=key, asset=asset, reader=reader))
+        return
     media_type = asset.get("type")
     expected = expected_format(media_type) if isinstance(media_type, str) else None
-    defects = check_bytes(key, asset=asset, expected=expected, node=node, reader=reader)
+    defects.extend(check_bytes(key, asset=asset, expected=expected, node=node, reader=reader))
     if expected == "parquet":
         # Metadata only: an unreachable file still gets this check.
         defects.extend(check_column_descriptions(node, key, asset))
-    return defects
 
 
 def check_column_descriptions(node: Node, key: str, asset: dict[str, Any]) -> list[DataDefect]:

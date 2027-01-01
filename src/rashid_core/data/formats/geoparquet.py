@@ -15,7 +15,7 @@ from rashid_core import _json
 from rashid_core._stac import has_table_columns, roles_of
 from rashid_core.catalog import Node
 from rashid_core.data._results import DataDefect
-from rashid_core.data.checks import has_data_asset
+from rashid_core.data.checks import has_data_asset, unchecked
 from rashid_core.data.formats._files import NOT_READ, AssetFiles
 from rashid_core.data.formats.spatial import (
     BBOX_2D,
@@ -88,15 +88,28 @@ def check_geoparquet(
     ``subject`` names the file in messages; ``rows=False`` reads only the footer (no PTL-DAT-006).
     """
     subject = subject or f"asset '{key}'"
+    defects: list[DataDefect] = []
+    try:
+        _check_structure(key, files, defects, subject=subject, rows=rows)
+    except Exception as exc:
+        if not defects:
+            raise  # the caller reports it, and skips the checks that would raise again
+        defects.append(unchecked(subject, key, exc))
+    return defects
+
+
+def _check_structure(
+    key: str, files: AssetFiles, defects: list[DataDefect], *, subject: str, rows: bool
+) -> None:
     try:
         parquet = files.parquet()
     except Exception:  # unreadable Parquet: format/checksum checks own it
-        return []
+        return
 
     geo = geo_metadata(parquet)
     if isinstance(geo, _MalformedGeo):
-        return [unreadable_spatial_metadata(key, geo.message, subject=subject)]
-    defects: list[DataDefect] = []
+        defects.append(unreadable_spatial_metadata(key, geo.message, subject=subject))
+        return
     native = _native_geo_columns(parquet)
     has_geo_key = geo is not None
     if geo is None and native:
@@ -107,7 +120,12 @@ def check_geoparquet(
     elif isinstance(geo, dict):
         defects.extend(_check_geoparquet_version(key, geo, native=bool(native), subject=subject))
     if not isinstance(geo, dict):
-        return []  # plain Parquet
+        return  # plain Parquet
+    if native and not _describes_primary(parquet, geo):
+        # The key describes no geometry of this file, as in a file with no key.
+        # PORTO-FMT-008 recommends a covering beside native statistics for GeoParquet 2.x only.
+        has_geo_key = str(geo.get("version")).startswith("2.")
+        geo = {"primary_column": _native_primary(parquet, geo)}
     meta = parquet.metadata
     row_counts = [meta.row_group(i).num_rows for i in range(meta.num_row_groups)]
     if any(n > _MAX_ROW_GROUP_ROWS for n in row_counts):
@@ -128,20 +146,30 @@ def check_geoparquet(
     # None can also mean that another geometry column has no statistics.
     files.row_boxes = bboxes or _native_bboxes(parquet, geo)
     defects.extend(_stated_extent_defects(key, parquet, geo, files.row_boxes, subject=subject))
-    if not rows:
-        return defects
-    shape = (sum(row_counts), len(row_counts))
+    if rows:
+        defects.extend(_order_defects(key, parquet, geo, bboxes, subject=subject))
+
+
+def _order_defects(
+    key: str,
+    parquet: Any,
+    geo: dict[str, Any],
+    bboxes: _Boxes | None,
+    *,
+    subject: str,
+) -> list[DataDefect]:
+    """Spatial ordering, from the row-group boxes when the footer gives them, else from the rows."""
+    meta = parquet.metadata
+    shape = (meta.num_rows, meta.num_row_groups)
     if bboxes is None:
         # Without per-row-group boxes the footer check cannot run, so the
         # row check judges the file (formats.md, Row check).
-        defects.extend(_row_ordering_defects(key, parquet, geo, shape, subject=subject))
-        return defects
-
+        return _row_ordering_defects(key, parquet, geo, shape, subject=subject)
     boxes, kept = bboxes
+    row_counts = [meta.row_group(i).num_rows for i in kept]
     sizes = _rowgroup_compressed_sizes(meta)
-    layout = _RowGroupLayout(boxes, [row_counts[i] for i in kept], [sizes[i] for i in kept], shape)
-    defects.extend(_ordering_defects(key, parquet, geo, layout, subject=subject))
-    return defects
+    layout = _RowGroupLayout(boxes, row_counts, [sizes[i] for i in kept], shape)
+    return _ordering_defects(key, parquet, geo, layout, subject=subject)
 
 
 def _check_geoparquet_version(
@@ -182,6 +210,12 @@ _GEOPARQUET_VERSION = re.compile(r"(?:1\.1|2\.\d+)(?:\.\d+)*(?P<pre>-[0-9A-Za-z.
 def _native_geometry(parquet: Any) -> str | None:
     """The primary native GEOMETRY/GEOGRAPHY column, None when the file has none."""
     return _primary_geometry_column(parquet, {})
+
+
+def _native_primary(parquet: Any, geo: dict[str, Any]) -> str | None:
+    """The native column that the ``geo`` key names as primary, else the file's own primary one."""
+    declared = geo.get("primary_column")
+    return declared if declared in _native_geo_columns(parquet) else _native_geometry(parquet)
 
 
 def _native_geo_columns(parquet: Any) -> list[str]:
@@ -343,7 +377,10 @@ class _MalformedGeo:
 
 
 def geo_metadata(parquet: Any) -> dict[str, Any] | _MalformedGeo | None:
-    """Distinguish an absent key, malformed JSON, and a parsed metadata object."""
+    """Distinguish an absent key, malformed JSON, and a parsed metadata object.
+
+    A ``primary_column`` that is not text names no column, so the object is returned without it.
+    """
     raw = (parquet.schema_arrow.metadata or {}).get(b"geo")
     if raw is None:
         return None
@@ -353,6 +390,8 @@ def geo_metadata(parquet: Any) -> dict[str, Any] | _MalformedGeo | None:
         return _MalformedGeo(str(exc))
     if not isinstance(geo, dict):
         return _MalformedGeo(f"'{type(geo).__name__}' object has no attribute 'get'")
+    if not isinstance(geo.get("primary_column"), str):
+        geo.pop("primary_column", None)
     return geo
 
 
@@ -361,6 +400,11 @@ def _primary_entry(geo: dict[str, Any]) -> dict[str, Any]:
     columns, primary = geo.get("columns"), geo.get("primary_column")
     entry = columns.get(primary) if isinstance(columns, dict) and isinstance(primary, str) else None
     return entry if isinstance(entry, dict) else {}
+
+
+def _describes_primary(parquet: Any, geo: dict[str, Any]) -> bool:
+    """Whether the ``geo`` key has an entry for its primary column, and the file has the column."""
+    return geo.get("primary_column") in parquet.schema_arrow.names and bool(_primary_entry(geo))
 
 
 def _states_unknown_crs(geo: dict[str, Any]) -> bool:
@@ -380,6 +424,20 @@ def _unknown_crs(key: str, subject: str) -> DataDefect:
     )
 
 
+def _covering_paths(geo: dict[str, Any]) -> list[list[str]] | None:
+    """The covering's four corner paths, or None unless each is a list of names."""
+    covering = _primary_entry(geo).get("covering")
+    bbox = covering.get("bbox") if isinstance(covering, dict) else None
+    if not isinstance(bbox, dict):
+        return None
+    paths: list[Any] = [bbox.get(corner) for corner in _CORNERS]
+    if not all(
+        isinstance(path, list) and all(isinstance(name, str) for name in path) for path in paths
+    ):
+        return None
+    return paths
+
+
 def bbox_struct(
     parquet: Any, geo: dict[str, Any], *, policy: Literal["rows", "statistics"] = "rows"
 ) -> tuple[str, list[str]] | None:
@@ -387,24 +445,16 @@ def bbox_struct(
 
     ``rows`` needs four leaves in one shallow struct; ``statistics`` gives dotted names, empty root.
     """
-    columns = geo.get("columns")
-    entry = columns.get(geo.get("primary_column")) if isinstance(columns, dict) else None
-    covering = entry.get("covering") if isinstance(entry, dict) else None
-    bbox = covering.get("bbox") if isinstance(covering, dict) else None
-    if not isinstance(bbox, dict):
+    paths = _covering_paths(geo)
+    if paths is None:
         return None
-    paths: list[Any] = [bbox.get(corner) for corner in _CORNERS]
     if policy == "statistics":
-        try:
-            names = [".".join(path) for path in paths]
-        except TypeError:
-            return None
-        return "", names
-    if not all(isinstance(path, list) and len(path) == _ROW_PATH_DEPTH for path in paths):
+        return "", [".".join(path) for path in paths]
+    if not all(len(path) == _ROW_PATH_DEPTH for path in paths):
         return None
-    roots = {str(path[0]) for path in paths}
+    roots = {path[0] for path in paths}
     if len(roots) == 1 and (root := roots.pop()) in parquet.schema_arrow.names:
-        return root, [str(path[1]) for path in paths]
+        return root, [path[1] for path in paths]
     return None
 
 
@@ -494,13 +544,15 @@ def check_vector_columns(
     ]
 
 
-def partitioned_vector_columns(node: Node, parquet: Any) -> list[DataDefect]:
+def partitioned_vector_columns(node: Node, parquet: Any) -> list[DataDefect] | None:
     """PTL-DAT-017 for a partitioned vector collection with no ``table:columns`` (PORTO-FMT-046).
 
-    The first readable partition file says whether the data is vector.
+    None when the ``geo`` metadata of this partition file cannot say whether the data is vector.
     """
     geo = geo_metadata(parquet)
-    if isinstance(geo, _MalformedGeo) or (geo is None and _native_geometry(parquet) is None):
+    if isinstance(geo, _MalformedGeo):
+        return None
+    if geo is None and _native_geometry(parquet) is None:
         return []  # plain Parquet: the Tabular Data SHOULDs own it
     if has_data_asset(node) or isinstance(node.data.get("table:columns"), list):
         return []
@@ -637,15 +689,43 @@ def _all_null(parquet: Any, group: int, column: str) -> bool:
 
 
 def _covering_leaf_indices(parquet: Any, geo: dict[str, Any]) -> dict[str, int] | None:
-    """Resolve all four covering leaves only when they exist in the Parquet schema."""
+    """Resolve all four covering leaves only when they are number columns in the Parquet schema."""
     covering = bbox_struct(parquet, geo, policy="statistics")
     if covering is None:
         return None
     index = _column_index(parquet.metadata)
     paths = covering[1]
-    if not all(path in index for path in paths):
+    named = _covering_paths(geo) or []
+    if not all(path in index for path in paths) or not all(
+        _is_nested_leaf(parquet.schema_arrow, path) for path in named
+    ):
+        return None
+    schema = parquet.metadata.schema
+    footer = [schema.column(j).path for j in range(len(schema))]
+    if any(footer.count(path) != 1 for path in paths):
+        return (
+            None  # a column can have the dotted name of a leaf, and the footer tells no difference
+        )
+    if not all(_holds_numbers(schema.column(index[path])) for path in paths):
         return None
     return dict(zip(_CORNERS, (index[path] for path in paths), strict=True))
+
+
+def _is_nested_leaf(schema: Any, path: list[str]) -> bool:
+    """Whether each name of ``path`` is a field of the one before; the joined names can lie."""
+    for depth, name in enumerate(path):
+        if (depth and not pa.types.is_struct(schema)) or schema.get_field_index(name) < 0:
+            return False
+        schema = schema.field(name).type
+    return not pa.types.is_nested(schema)
+
+
+def _holds_numbers(column: Any) -> bool:
+    """Whether a schema column holds plain numbers, not text, flags, dates, or times."""
+    logical = column.logical_type.type
+    return logical == "DECIMAL" or (
+        logical in {"NONE", "INT"} and column.physical_type in {"INT32", "INT64", "FLOAT", "DOUBLE"}
+    )
 
 
 def _covering_bboxes(parquet: Any, geo: dict[str, Any]) -> _Boxes | None:
@@ -680,10 +760,7 @@ def _covering_bboxes(parquet: Any, geo: dict[str, Any]) -> _Boxes | None:
             if not _holds_no_box(parquet, i, paths):
                 return None
             continue
-        try:
-            boxes.append((float(minx), float(miny), float(maxx), float(maxy)))
-        except (TypeError, ValueError):  # not a number, such as a word or a date
-            return None
+        boxes.append((float(minx), float(miny), float(maxx), float(maxy)))
         kept.append(i)
     return (boxes, kept) if boxes else None
 
@@ -934,11 +1011,10 @@ def _covering_row_bboxes(
     """Row boxes from the covering's four float64 leaves, not the geometry.
 
     None when the leaves sit deeper than one struct level, or cannot be read."""
-    covering = geo["columns"][geo.get("primary_column")]["covering"]["bbox"]
-    paths = [covering.get(corner) for corner in _CORNERS]
-    if not all(isinstance(p, list) and len(p) == _ROW_PATH_DEPTH for p in paths):
+    paths = _covering_paths(geo)
+    if paths is None or not all(len(path) == _ROW_PATH_DEPTH for path in paths):
         return None
-    if len({p[0] for p in paths}) != 1:
+    if len({p[0] for p in paths}) != 1 or _covering_leaf_indices(parquet, geo) is None:
         return None
     try:
         flat = parquet.read(columns=[paths[0][0]]).flatten()
@@ -1167,14 +1243,12 @@ def _rows_hide_extent(
 ) -> bool:
     """Can the sides of the covering be other than its statistics say, in row group ``group``?
 
-    Text and bytes sort "10" before "9". A row that crosses the antimeridian has xmin > xmax.
+    A row that crosses the antimeridian has xmin > xmax.
     """
     chunks = parquet.metadata.row_group(group)
     sides = {side: chunks.column(leaf).statistics for side, leaf in leaves.items()}
     if any(stats is None or not stats.has_min_max for stats in sides.values()):
         return False  # the box of this group comes from native statistics
-    if not all(isinstance(stats.min, (int, float)) for stats in sides.values()):
-        return True
     xmin, xmax = sides["xmin"], sides["xmax"]
     if not circle or xmin.min > xmax.max:
         return False  # where all the rows cross, the box of the group shows it
@@ -1249,6 +1323,14 @@ def _extent_of(boxes: list[_Box], crs: CRS) -> list[float]:
     return shortest_arc_union(boxes) if crosses else list(bbox_union(boxes))
 
 
+def _has_entry(parquet: Any, geo: dict[str, Any]) -> bool:
+    """Whether the key describes the primary column; without an entry it states no CRS."""
+    primary, columns = geo.get("primary_column"), geo.get("columns", {})
+    if primary not in parquet.schema_arrow.names:
+        return False
+    return not isinstance(columns, dict) or primary in columns
+
+
 def geo_from_parquet(files: AssetFiles) -> Geo | None:
     parquet = files.parquet()
     geo = geo_metadata(parquet)
@@ -1257,9 +1339,12 @@ def geo_from_parquet(files: AssetFiles) -> Geo | None:
     if isinstance(geo, _MalformedGeo):
         # The GeoParquet checks report the malformed spatial metadata.
         return Geo(bbox=None, epsg=None, crs=None)
-    if geo is None:
-        # The spec's third accepted form: footprint and CRS from the file.
-        return _geo_from_native_parquet(parquet) or Geo(bbox=None, epsg=None, crs=None)
+    if geo is None or not _describes_primary(parquet, geo):
+        # The spec's third accepted form: footprint and CRS from the native column, if any.
+        primary = _native_primary(parquet, geo or {})
+        if primary or geo is None or not _has_entry(parquet, geo):
+            native = _geo_from_native_parquet(parquet, files.row_boxes, primary)
+            return native or Geo(bbox=None, epsg=None, crs=None)
     if _states_unknown_crs(geo):
         return Geo(bbox=None, epsg=None, crs=None)
     crs = _geo_crs(geo)
@@ -1273,15 +1358,18 @@ def geo_from_parquet(files: AssetFiles) -> Geo | None:
     return Geo(bbox=bbox, epsg=crs.to_epsg(), crs=crs, parts=lambda: boxes)
 
 
-def _geo_from_native_parquet(parquet: Any) -> Geo | None:
+def _geo_from_native_parquet(
+    parquet: Any, found: Any = NOT_READ, primary: str | None = None
+) -> Geo | None:
     """Footprint and CRS of a native-geo file without a ``geo`` key.
 
     Bbox from the row-group ``GeospatialStatistics``; an unresolved CRS skips the footprint check.
     """
-    primary = _primary_geometry_column(parquet, {})
+    primary = primary or _native_geometry(parquet)
     if primary is None:
         return None
-    found = _native_bboxes(parquet, {"primary_column": primary})
+    if found is NOT_READ:
+        found = _native_bboxes(parquet, {"primary_column": primary})
     if not found or not found[0]:
         return None
     boxes = found[0]

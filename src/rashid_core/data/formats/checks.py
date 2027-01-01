@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+from dataclasses import dataclass
 from typing import Any
 
 import rasterio
@@ -22,7 +23,7 @@ from rashid_core._stac import (
 )
 from rashid_core.catalog import CatalogGraph, Node
 from rashid_core.data._results import DataDefect, DataResults
-from rashid_core.data.checks import check_asset, check_collection_column_descriptions
+from rashid_core.data.checks import check_asset, check_collection_column_descriptions, unchecked
 from rashid_core.data.formats._files import AssetFiles
 from rashid_core.data.formats.columns import DeclaredColumns
 from rashid_core.data.formats.geoparquet import (
@@ -66,6 +67,14 @@ _REMOTE_GDAL = {
 log = logging.getLogger(__name__)
 
 
+@dataclass(frozen=True)
+class _Run:
+    """What every asset check of one object shares."""
+
+    reader: AssetReader
+    graph: CatalogGraph | None
+
+
 def check_node(
     node: Node, reader: AssetReader, graph: CatalogGraph | None = None
 ) -> list[DataDefect]:
@@ -73,33 +82,33 @@ def check_node(
 
     Without ``graph``, the item-mirror check, which needs the object's children, is skipped.
     """
+    run = _Run(reader, graph)
     results = DataResults()
     bounds: list[Wgs84Bounds] = []
     extent_complete = True
     columns = DeclaredColumns(node, graph)
     collection, partitions = check_partitions(node, reader, graph)
     results.extend(collection)
-    for defects, total in partitions:
-        results.extend(defects, partition_total=total)
+    for found, total in partitions:
+        results.extend(found, partition_total=total)
     results.extend(check_collection_column_descriptions(node))
     for _pointer, key, asset in assets_of(node):
         declared = asset.get("href")
         if not isinstance(declared, str) or not declared:
-            media_type = asset.get("type")
-            spatial = (
-                not is_source_asset(asset)
-                and isinstance(media_type, str)
-                and expected_format(media_type) in {"parquet", "tiff", "pmtiles"}
-            )
-            extent_complete = extent_complete and not spatial
+            extent_complete = extent_complete and not _has_bounds(asset)
             continue  # PTL-AST-001 reports a missing href
         if asset_refers_to_self(node, declared, graph):
             continue  # PTL-AST-003 requires both file metadata fields to be absent
         log.debug("data: %s asset %r: %s", node.path, key, declared)
         with _trace.span("data.asset"):
-            defects, actual, complete = _check_asset(
-                columns, key=key, asset=asset, reader=reader, graph=graph
-            )
+            defects: list[DataDefect] = []
+            try:
+                actual, complete = _check_asset(
+                    columns, key=key, asset=asset, run=run, defects=defects
+                )
+            except Exception as exc:  # one odd asset must not hide the others' findings
+                actual, complete = None, not _has_bounds(asset)
+                defects.append(unchecked(f"asset '{key}'", key, exc))
             results.extend(defects)
             extent_complete = extent_complete and complete
             if actual is not None:
@@ -109,34 +118,41 @@ def check_node(
     return results.build()
 
 
+def _has_bounds(asset: dict[str, Any]) -> bool:
+    """Whether the collection extent must cover the asset's own footprint."""
+    media_type = asset.get("type")
+    return (
+        not is_source_asset(asset)
+        and isinstance(media_type, str)
+        and expected_format(media_type) in {"parquet", "tiff", "pmtiles"}
+    )
+
+
 def _check_asset(
     columns: DeclaredColumns,
     *,
     key: str,
     asset: dict[str, Any],
-    reader: AssetReader,
-    graph: CatalogGraph | None = None,
-) -> tuple[list[DataDefect], Wgs84Bounds | None, bool]:
+    run: _Run,
+    defects: list[DataDefect],
+) -> tuple[Wgs84Bounds | None, bool]:
+    """Append the asset's findings; return its bounds, and whether they are all it has."""
     node = columns.node
     # An s3 href is read through its https alternate (PORTO-CORE-087); with
     # none, the bytes are unreachable and validate_data lists the asset.
     href = read_target(asset) or asset["href"]
     _trace.count("data.assets")
-    defects = check_asset(node, key=key, asset=asset, reader=reader)
+    check_asset(node, key=key, asset=asset, reader=run.reader, defects=defects)
     media_type = asset.get("type")
     expected = expected_format(media_type) if isinstance(media_type, str) else None
     if is_zarr_store_asset(asset) and not is_source_asset(asset):
-        return defects, None, True
+        return None, True
 
-    located = reader.locate(node, href)
+    located = run.reader.locate(node, href)
     if located is None or is_source_asset(asset):
         # PORTO-FMT-045: format rules bind the catalog's cloud-native assets, not a source asset,
         # which may be a Shapefile. Its checksum, size, and format are still verified above.
-        return (
-            defects,
-            None,
-            is_source_asset(asset) or expected not in {"parquet", "tiff", "pmtiles"},
-        )
+        return None, not _has_bounds(asset)
     bounds = None
     complete = True
     gdal_env = rasterio.Env(**_REMOTE_GDAL) if located.is_remote else contextlib.nullcontext()
@@ -144,7 +160,7 @@ def _check_asset(
         if is_mirror_asset(asset):
             # An item mirror must reproduce its items (PORTO-FMT-042), then takes the GeoParquet
             # checks below (PORTO-FMT-043); the tabular SHOULDs skip it (no 'data' role).
-            defects.extend(check_mirror(node, key, files, graph))
+            defects.extend(check_mirror(node, key, files, run.graph))
         if expected == "tiff":
             defects.extend(check_raster(key, asset, located, files))
             defects.extend(check_display(node, key, asset, files))
@@ -158,7 +174,7 @@ def _check_asset(
                 node, key=key, asset=asset, expected=expected, files=files
             )
             defects.extend(consistency)
-    return defects, bounds, complete
+    return bounds, complete
 
 
 def _check_consistency(

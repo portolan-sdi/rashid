@@ -68,15 +68,14 @@ def test_one_nan_corner_makes_a_box_no_box(corner: int) -> None:
 @pytest.mark.parametrize(
     ("corners", "expected"),
     [
-        (["4.5"] * 4, [(4.5, 4.5, 4.5, 4.5)]),
+        (["4.5"] * 4, None),
         (["west"] * 4, None),
-        ([None, "west", "west", "west"], [None]),
     ],
 )
 def test_covering_leaves_that_hold_text(
     tmp_path: Path, corners: list[str | None], expected: object
 ) -> None:
-    """Text that is a number is a corner; other text leaves the row boxes unreadable."""
+    """GeoParquet requires numbers, so text leaves the row boxes unreadable."""
     path = tmp_path / "a.parquet"
     assets.write_geoparquet(path, points=[(4.5, 4.5)])
     table = pq.read_table(path)
