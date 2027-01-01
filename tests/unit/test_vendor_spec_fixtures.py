@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -38,6 +39,9 @@ def _git(repo: Path, *args: str) -> None:
 
 @pytest.fixture
 def spec(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    # Git sets GIT_DIR for its hooks, and that outranks ``-C``.
+    for name in [name for name in os.environ if name.startswith("GIT_")]:
+        monkeypatch.delenv(name)
     repo = tmp_path / "spec"
     repo.mkdir()
     _git(repo, "init")
@@ -143,3 +147,16 @@ def test_wrong_schema_id_fails_before_reset(spec: Path, contents: bytes) -> None
 def test_missing_draft_fails_with_its_source_path(spec: Path) -> None:
     with pytest.raises(SystemExit, match="no draft profile schema found under"):
         vendor._vendor_draft_schema(spec)
+
+
+@pytest.fixture
+def callers_repository(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The repository that git names to the hooks and commands it runs."""
+    path = tmp_path / "caller.git"
+    monkeypatch.setenv("GIT_DIR", str(path))
+    return path
+
+
+def test_the_spec_repository_is_not_the_callers(callers_repository: Path, spec: Path) -> None:
+    assert (spec / ".git").is_dir()
+    assert not callers_repository.exists()
