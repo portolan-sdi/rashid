@@ -29,6 +29,8 @@ _JSON = st.recursive(
     ),
     max_leaves=4,
 )
+#: Numbers that JSON can spell and no float can hold.
+_HUGE = st.sampled_from([10**400, -(10**400)])
 _FILES = st.sampled_from(
     ["catalog.json", "roads/collection.json", "roads/roads-2024/roads-2024.json"]
 )
@@ -57,7 +59,7 @@ _LINK = {
 
 
 @settings(max_examples=100)
-@given(file=_FILES, field=st.sampled_from(sorted(_LINK)), value=_JSON)
+@given(file=_FILES, field=st.sampled_from(sorted(_LINK)), value=_JSON | _HUGE)
 @example(file="catalog.json", field="href", value="./\ud800.json")
 @example(file="catalog.json", field="href", value="?\ud800")
 def test_any_value_in_a_link_field_is_validated(file: str, field: str, value: Any) -> None:
@@ -70,3 +72,33 @@ def test_any_value_in_a_link_field_is_validated(file: str, field: str, value: An
         fetcher = DirFetcher(root)
         by_url = ValidationOptions(fetcher=fetcher, live_prober=FakeProber(), data=False)
         validate(f"{fetcher.base}catalog.json", options=by_url)
+
+
+@settings(max_examples=100)
+@given(
+    at_item=st.booleans(),
+    size=st.sampled_from([4, 6]),
+    slot=st.none() | st.integers(0, 5),
+    value=_JSON | _HUGE,
+)
+def test_any_bbox_value_is_validated(
+    at_item: bool, size: int, slot: int | None, value: Any
+) -> None:
+    """The value replaces one number, or the whole bbox when ``slot`` is None."""
+    box: Any = [4.0, 50.0, 6.0, 52.0] if size == 4 else [4.0, 50.0, 0.0, 6.0, 52.0, 9.0]
+    if slot is None:
+        box = value
+    else:
+        box[slot % size] = value
+
+    def mutate(data: dict[str, Any]) -> None:
+        if at_item:
+            data["bbox"] = box
+        else:
+            data["extent"]["spatial"]["bbox"] = [box]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = _write(tmp)
+        name = "roads-2024/roads-2024.json" if at_item else "collection.json"
+        mutate_json(root / "roads" / name, mutate)
+        validate(root)

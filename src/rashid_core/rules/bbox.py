@@ -44,8 +44,8 @@ class BboxValidRule(Rule):
             return
         yield from self._range_findings(node, pointer, values)
 
-    def _numeric_values(self, node: Node, pointer: str, box: Any) -> list[float] | Finding:
-        """Validate array shape and convert numbers, stopping at the first fault."""
+    def _numeric_values(self, node: Node, pointer: str, box: Any) -> list[int | float] | Finding:
+        """Validate array shape and number types, stopping at the first fault."""
         if not isinstance(box, list) or len(box) not in (4, 6):
             return self.finding(
                 node,
@@ -55,7 +55,7 @@ class BboxValidRule(Rule):
                 " (or [west, south, min_elev, east, north, max_elev])",
                 actual=box,
             )
-        values: list[float] = []
+        values: list[int | float] = []
         for value in box:
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 return self.finding(
@@ -65,13 +65,16 @@ class BboxValidRule(Rule):
                     fix_hint="replace the entry with an unquoted WGS84 degree value",
                     actual=value,
                 )
-            values.append(float(value))
+            # Not as a float: an integer can be past the largest one, or lose precision.
+            values.append(value)
         return values
 
-    def _nonfinite_finding(self, node: Node, pointer: str, values: list[float]) -> Finding | None:
+    def _nonfinite_finding(
+        self, node: Node, pointer: str, values: list[int | float]
+    ) -> Finding | None:
         """Reject the first nonfinite or sentinel coordinate."""
         for value in values:
-            if math.isnan(value) or math.isinf(value):
+            if isinstance(value, float) and not math.isfinite(value):
                 return self.finding(
                     node,
                     f"bbox contains a NaN or infinite value: {value!r}",
@@ -90,7 +93,9 @@ class BboxValidRule(Rule):
                 )
         return None
 
-    def _range_findings(self, node: Node, pointer: str, values: list[float]) -> Iterable[Finding]:
+    def _range_findings(
+        self, node: Node, pointer: str, values: list[int | float]
+    ) -> Iterable[Finding]:
         """Check WGS84 ranges and coordinate ordering after structural validation."""
         if len(values) == _BBOX_2D:
             west, south, east, north = values
