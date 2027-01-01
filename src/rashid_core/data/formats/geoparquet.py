@@ -619,7 +619,7 @@ def _covering_leaf_indices(parquet: Any, geo: dict[str, Any]) -> dict[str, int] 
 def _covering_bboxes(parquet: Any, geo: dict[str, Any]) -> _Boxes | None:
     """Per-row-group boxes, with row-group indexes, from the 1.1 ``bbox`` covering's stats.
 
-    An all-null row group has no box; the indexes let the caller drop it. None with no covering.
+    A row group with no box is left out, as the indexes show. None without covering statistics.
     """
     leaves = _covering_leaf_indices(parquet, geo)
     if leaves is None:
@@ -642,12 +642,30 @@ def _covering_bboxes(parquet: Any, geo: dict[str, Any]) -> _Boxes | None:
             maxx = group.column(leaves["xmax"]).statistics.max
             maxy = group.column(leaves["ymax"]).statistics.max
         except AttributeError:
-            return None  # a leaf without statistics does not qualify
+            minx = miny = maxx = maxy = None  # a leaf without statistics
         if None in (minx, miny, maxx, maxy):
-            return None
+            paths = [group.column(index).path_in_schema for index in leaves.values()]
+            if not _holds_no_box(parquet, i, paths):
+                return None
+            continue
         boxes.append((float(minx), float(miny), float(maxx), float(maxy)))
         kept.append(i)
     return (boxes, kept) if boxes else None
+
+
+def _holds_no_box(parquet: Any, group: int, paths: list[str]) -> bool:
+    """Whether each covering box of row group ``group`` has a null or NaN corner.
+
+    NaN leaves no min/max in the footer, so this reads the four leaves of such a group.
+    """
+    try:
+        corners = parquet.read_row_group(group, columns=paths)
+        while any(pa.types.is_struct(field.type) for field in corners.schema):
+            corners = corners.flatten()
+        columns = [corners.column(path).to_numpy().astype(float) for path in paths]
+    except Exception:  # unreadable leaves do not prove that the boxes are empty
+        return False
+    return bool(np.isnan(columns).any(axis=0).all())
 
 
 def _column_index(meta: Any) -> dict[str, int]:
