@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import re
 from collections.abc import Iterator
 from fractions import Fraction
@@ -14,7 +15,13 @@ from rio_cogeo.cogeo import cog_validate
 
 from rashid_core import _trace
 from rashid_core._media import is_overview_asset
-from rashid_core._stac import asset_class_lists, band_count, is_integer, roles_of
+from rashid_core._stac import (
+    SENTINEL_MAGNITUDE,
+    asset_class_lists,
+    band_count,
+    is_integer,
+    roles_of,
+)
 from rashid_core.catalog import Node
 from rashid_core.data._results import DataDefect
 from rashid_core.data.formats._files import AssetFiles
@@ -308,6 +315,15 @@ def _check_tile_size(key: str, files: AssetFiles) -> list[DataDefect]:
     return []
 
 
+def _never_computed(tags: dict[str, str]) -> bool:
+    """Do the statistics hold the start values of an exporter?"""
+    bounds = []
+    for key, sign in (("STATISTICS_MINIMUM", 1), ("STATISTICS_MAXIMUM", -1)):
+        with contextlib.suppress(ValueError):
+            bounds.append(sign * float(tags[key]))
+    return any(bound >= SENTINEL_MAGNITUDE for bound in bounds)
+
+
 def _check_cog_stats(key: str, files: AssetFiles) -> list[DataDefect]:
     """Every COG band MUST embed min/max/mean/stddev and SHOULD embed valid percent (formats.md:95, formats.md:121).
 
@@ -316,12 +332,15 @@ def _check_cog_stats(key: str, files: AssetFiles) -> list[DataDefect]:
     try:
         src = files.raster()
         missing: list[int] = []
+        placeholders: list[int] = []
         vp_should: list[int] = []  # valid percent absent, no nodata: SHOULD
         vp_must: list[int] = []  # valid percent absent with nodata: MUST
         for bidx in range(1, src.count + 1):
             tags = src.tags(bidx)
             if not all(stat in tags for stat in _COG_STAT_KEYS):
                 missing.append(bidx)
+            elif _never_computed(tags):
+                placeholders.append(bidx)
             if _VALID_PERCENT_KEY not in tags:
                 has_nodata = src.nodatavals[bidx - 1] is not None
                 (vp_must if has_nodata else vp_should).append(bidx)
@@ -341,6 +360,16 @@ def _check_cog_stats(key: str, files: AssetFiles) -> list[DataDefect]:
                 DAT_COG_STATS,
                 Severity.ERROR,
                 f"asset '{key}' band(s) {missing} lack embedded min/max/mean/stddev statistics",
+                key,
+            )
+        )
+    if placeholders:
+        defects.append(
+            DataDefect(
+                DAT_COG_STATS,
+                Severity.ERROR,
+                f"asset '{key}' band(s) {placeholders} embed placeholder statistics: a minimum of"
+                " DBL_MAX or a maximum of -DBL_MAX means that no pixel was read",
                 key,
             )
         )

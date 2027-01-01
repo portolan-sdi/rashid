@@ -310,6 +310,7 @@ def write_cog(  # noqa: PLR0913 - keyword-only fixture settings vary independent
     colormap: dict[int, tuple[int, int, int, int]] | None = None,
     west: float = BBOX[0],
     crs: str | None = "EPSG:4326",
+    tags: dict[str, str] | None = None,
 ) -> None:
     """A valid COG; by default it has internal overviews and statistics on band 1 only.
 
@@ -344,15 +345,15 @@ def write_cog(  # noqa: PLR0913 - keyword-only fixture settings vary independent
             dst.write_colormap(1, colormap)
         if stats:
             band = arr[0]
-            tags = {
+            computed = {
                 "STATISTICS_MINIMUM": str(float(band.min())),
                 "STATISTICS_MAXIMUM": str(float(band.max())),
                 "STATISTICS_MEAN": str(float(band.mean())),
                 "STATISTICS_STDDEV": str(float(band.std())),
             }
             if valid_percent:
-                tags["STATISTICS_VALID_PERCENT"] = "100"
-            dst.update_tags(1, **tags)
+                computed["STATISTICS_VALID_PERCENT"] = "100"
+            dst.update_tags(1, **{**computed, **(tags or {})})
 
 
 def write_tiled_tiff(path: Path, *, size: int = 1024, blockx: int = 512, blocky: int = 256) -> None:
