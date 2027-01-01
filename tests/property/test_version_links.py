@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import pytest
@@ -79,3 +79,18 @@ def test_a_crawl_reports_no_missing_link_that_the_directory_has(
     crawl = CatalogGraph(full.root_path, nodes=loaded, base_url="https://example.org/catalog.json")
     missing = {f for f in _findings(crawl) if "no reciprocal" in f[1]}
     assert missing <= _findings(full)
+
+
+@given(
+    st.sampled_from(["has-version", "is-version-of", "version-history"]),
+    st.sampled_from(_NAMES),
+    st.sampled_from((*_NAMES, "v5", "v6")),
+    st.booleans(),
+)
+def test_a_link_to_a_file_is_reported_exactly_when_the_file_is_absent(
+    rel: str, source: str, target: str, escaped: bool
+) -> None:
+    graph = _graph([(source, rel, target, escaped)])
+    exists = graph.file_exists(PurePosixPath(target, f"{target}.json"))
+    assert exists is (target in _NAMES)
+    assert bool(_findings(graph)) is not exists

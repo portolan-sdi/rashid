@@ -457,3 +457,17 @@ def test_a_crawl_does_not_judge_a_partner_link_it_cannot_follow(
         (finding,) = _findings(location, "--no-live")
         message = f"successor-version href {malformed!r} does not resolve to a STAC resource"
         assert finding["message"] == message
+
+
+@pytest.mark.parametrize("rel", ["has-version", "is-version-of"])
+@pytest.mark.parametrize("href", [None, "", "./absent.json"])
+def test_overarching_resource_links_resolve(catalog: CatalogBuilder, rel: str, href: Any) -> None:
+    root = _chain(catalog)
+    _link(root, "new", rel, href)
+    (finding,) = _findings(root)
+    assert finding["message"] == f"{rel} href {href!r} does not resolve to an existing file"
+    assert finding["severity"] == "warning"
+    _remove(root, "new", rel)
+    for target in ("../collection.json", "../../README.md", "https://example.org/dataset"):
+        _link(root, "new", rel, target)
+    assert _findings(root) == []

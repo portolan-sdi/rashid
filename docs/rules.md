@@ -257,15 +257,15 @@ The rule produces warnings for:
 - A cycle, including a self predecessor or successor.
 - A latest link whose target has a successor in the known version graph.
 - More than one latest link on the same resource, even when the targets are not loaded.
-- A relative history link in a local catalog whose target file does not exist.
+- A relative `version-history`, `has-version`, or `is-version-of` link in a local catalog whose target file does not exist.
 
 A version history may be a changelog, catalog, or collection. Branches and merges are allowed. A version may link to itself as latest.
 
 Version labels need not match IDs or dates and may repeat within a collection. Unrelated histories may have different heads. Deprecation does not change the version graph.
 
-Resolution uses the graph's existing href policy, including absolute STAC links under the language root's published self base. The metadata rule cannot check absolute history documents or targets outside that base because it does not fetch them. If an inverse link cannot be judged, the rule leaves that pair unchecked.
+Resolution uses the graph's existing href policy, including absolute STAC links under the language root's published self base. The metadata rule cannot check absolute `version-history`, `has-version`, and `is-version-of` links or targets outside that base because it does not fetch them. If an inverse link cannot be judged, the rule leaves that pair unchecked.
 
-History-file existence is checked only for local catalogs. A remote crawl mirror omits arbitrary history documents, so their absence from the mirror does not show a broken link.
+The existence of these files is checked only for local catalogs. A remote crawl mirror omits arbitrary documents, so their absence from the mirror does not show a broken link.
 
 For remote catalogs, the rule checks reciprocity, cycles, and whether latest points to a head using only targets already loaded in the graph. A predecessor or successor link to any other target leaves its pair unchecked. It enforces the limit of one latest link without fetching missing targets.
 
