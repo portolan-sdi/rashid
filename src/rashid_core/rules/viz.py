@@ -395,8 +395,9 @@ def _bbox_area(box: Any) -> float | None:
     except OverflowError:  # an integer past the largest float
         return None
     # A west edge east of the east edge crosses the antimeridian.
-    area = (east - west if east >= west else east - west + 360) * (north - south)
-    return area if math.isfinite(area) and area > 0 else None
+    width = east - west if east >= west else east - west + 360
+    area = width * (north - south)
+    return area if width > 0 and area > 0 and math.isfinite(area) else None
 
 
 def _mosaic_items(node: Node, graph: CatalogGraph) -> int:
