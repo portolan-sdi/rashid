@@ -2367,7 +2367,7 @@ def test_the_store_probes_are_capped_per_run(catalog: CatalogBuilder) -> None:
     assert len(probes) == live_mod._MAX_ZARR_PROBES
     capped = [f for f in findings if f.rule_id == ZAR_CORS]
     assert [f.severity for f in capped] == [Severity.INFO]
-    assert "were not checked" in capped[0].message
+    assert "the limit left out 5 store(s)" in capped[0].message
 
 
 # --- CORS origin (PORTO-CORE-086) ------------------------------------------
@@ -2751,10 +2751,11 @@ def test_the_store_past_the_limit_is_named_as_not_checked(catalog: CatalogBuilde
     findings = validate_live(CatalogGraph.load(catalog.write()), FakeProber())
     (limit,) = [f for f in findings if "the pass probes" in f.message]
     assert limit.json_pointer == f"/assets/z{_MAX_ZARR_PROBES:03}/href"
-    assert "this store and the ones after it were not checked" in limit.message
+    assert "the limit left out 1 store(s), this one first" in limit.message
 
 
-def test_strict_asks_the_stores_of_the_publish_host_first(catalog: CatalogBuilder) -> None:
+@pytest.mark.parametrize("strict", [False, True])
+def test_the_stores_of_the_publish_host_come_first(catalog: CatalogBuilder, strict: bool) -> None:
     kind = "application/vnd.zarr; version=3"
     hrefs = [f"https://up.example/{i}.zarr" for i in range(_MAX_ZARR_PROBES)] + ["./own.zarr"]
     assets = {f"z{i:03}": {"href": href, "type": kind} for i, href in enumerate(hrefs)}
@@ -2767,6 +2768,8 @@ def test_strict_asks_the_stores_of_the_publish_host_first(catalog: CatalogBuilde
             return super().get_range(url)
 
     findings = validate_live(
-        CatalogGraph.load(catalog.write()), _Down(), base_url=_BASE, strict=True
+        CatalogGraph.load(catalog.write()), _Down(), base_url=_BASE, strict=strict
     )
-    assert any("own.zarr" in f.message for f in findings if f.severity is Severity.ERROR)
+    assert any("connection reset" in f.message for f in findings)
+    own = [f.severity for f in findings if "own.zarr" in f.message]
+    assert (Severity.ERROR in own) == strict

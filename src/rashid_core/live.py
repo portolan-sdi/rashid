@@ -2010,9 +2010,8 @@ def _check_zarr_cors(
     """
     findings: list[Finding] = []
     failed: dict[str, Exception] = {}
-    stores = sorted(
-        stores, key=lambda s: strict_host is not None and href_host(s[2]) != strict_host
-    )
+    # The stores of the publish host come first, so the limit drops upstream ones.
+    stores = sorted(stores, key=lambda s: base is not None and href_host(s[2]) != href_host(base))
     for node, key, url in stores[:_MAX_ZARR_PROBES]:
         host = href_host(url)
         if host in failed:
@@ -2084,7 +2083,8 @@ def _check_zarr_cors(
                 node,
                 key,
                 f"the catalog declares {len(stores)} Zarr stores and the pass probes"
-                f" at most {_MAX_ZARR_PROBES}; this store and the ones after it were not checked",
+                f" at most {_MAX_ZARR_PROBES}; the limit left out {len(stores) - _MAX_ZARR_PROBES}"
+                " store(s), this one first",
             )
         )
     return findings
