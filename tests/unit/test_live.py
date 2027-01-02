@@ -1298,7 +1298,7 @@ def test_default_head_reports_a_dead_host_once(catalog: CatalogBuilder) -> None:
 
 
 def test_parallel_heads_report_a_failure_in_order(catalog: CatalogBuilder) -> None:
-    """A failure mid-batch is the host's failure only when the checks reach it."""
+    """A failure mid-batch is reported once, in its place, and hides no answer of the batch."""
     catalog.collection(
         "roads",
         assets={f"a{n}": _remote_asset(f"https://data.example.org/{n}.parquet") for n in range(6)},
@@ -1311,12 +1311,13 @@ def test_parallel_heads_report_a_failure_in_order(catalog: CatalogBuilder) -> No
             self.head_calls.append(url)
             if url == broken:
                 raise OSError("reset by peer")
-            return _good_head("999")  # every earlier asset mismatches file:size
+            return _good_head("999")  # every other asset mismatches file:size
 
     findings = validate_live(graph, BrokenProber())
 
-    assert _ids(findings) == [LIV_HEAD_LENGTH] * 3 + [LIV_UNAVAILABLE]
-    assert [f.json_pointer for f in findings[:3]] == ["/assets/a0", "/assets/a1", "/assets/a2"]
+    assert _ids(findings) == [*[LIV_HEAD_LENGTH] * 3, LIV_UNAVAILABLE, *[LIV_HEAD_LENGTH] * 2]
+    pointers = [f.json_pointer for f in findings if f.rule_id == LIV_HEAD_LENGTH]
+    assert pointers == [f"/assets/a{n}" for n in (0, 1, 2, 4, 5)]
     assert "reset by peer" in findings[3].message
 
 

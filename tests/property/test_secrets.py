@@ -243,7 +243,7 @@ def test_a_text_that_names_the_path_alone_loses_the_query() -> None:
 def test_a_status_that_needed_a_login_does_not_stand_for_an_anonymous_one() -> None:
     known = {"https://u:p@h.example/x": 200, "https://h.example/y": 200}
     heads = _HeadCache(_DefaultProber(), known)
-    assert list(heads._known) == ["https://h.example/y"]
+    assert list(heads.known) == ["https://h.example/y"]
 
 
 @pytest.mark.parametrize(

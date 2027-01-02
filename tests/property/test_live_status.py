@@ -16,6 +16,7 @@ from rashid_core._media import PARQUET_MEDIA_TYPE
 from rashid_core.catalog import CatalogGraph
 from rashid_core.ids import (
     LIV_HEAD_LENGTH,
+    LIV_LINK_TARGET,
     LIV_NOT_SERVED,
     LIV_RANGE,
     LIV_UNAVAILABLE,
@@ -376,6 +377,85 @@ def test_each_check_that_judged_a_file_says_so() -> None:
     assert coverage.checks["external_links"] == "not_run"
 
 
+@example(answers=["served", "drops", "drops", "missing"], linked=False)
+@example(answers=["served", "drops", "drops", "missing"], linked=True)
+@given(
+    answers=st.lists(st.sampled_from(["served", "missing", "drops"]), min_size=1, max_size=6),
+    linked=st.booleans(),
+)
+def test_a_dropped_head_hides_no_answer_that_came_before(
+    answers: list[str], *, linked: bool
+) -> None:
+    """One warning for the host, and each missing file that the host answered for."""
+    urls = {f"{_BASE}{index}.bin": answer for index, answer in enumerate(["served", *answers])}
+    asked: list[str] = []
+
+    class _Drops(_Host):
+        def head(self, url: str) -> ProbeResponse:
+            asked.append(url)
+            if urls.get(url) == "drops":
+                raise OSError("connection reset")
+            return ProbeResponse(
+                404 if urls.get(url) == "missing" else 200, {"content-length": "1"}
+            )
+
+    served = _Served(partial_read=True, declared=1, status=200, length=1)
+    first, *rest = urls
+    assets = {f"a{i}": _declare(served, url) for i, url in enumerate([first] if linked else urls)}
+    with TemporaryDirectory() as tmp:
+        catalog = CatalogBuilder(Path(tmp))
+        links = [{"rel": "about", "href": url} for url in rest] if linked else []
+        catalog.collection("roads", assets=assets, links=links)
+        graph = CatalogGraph.load(catalog.write())
+    findings = validate_live(graph, _Drops(dict.fromkeys(urls, served)), base_url=_BASE)
+
+    rule = LIV_LINK_TARGET if linked else LIV_NOT_SERVED
+    missing = [url for url in asked if urls.get(url) == "missing"]
+    assert len([f for f in findings if f.rule_id == rule]) == len(missing)
+    if answers[0] != "drops":  # the first request goes alone, and its failure ends the host
+        assert len(missing) == answers.count("missing")
+    assert sum("failed: connection reset" in f.message for f in findings) == ("drops" in answers)
+
+
+def test_a_host_that_is_down_hides_no_link_that_the_crawl_found_missing() -> None:
+    class _Down(_Host):
+        def get_range(self, url: str) -> ProbeResponse:
+            raise OSError("connection refused")
+
+        head = get_range
+
+    url = f"{_BASE}0.bin"
+    served = _Served(partial_read=True, declared=1, status=200, length=1)
+    known = {f"{_BASE}AGENTS.md": 404, f"{_BASE}catalog.json": 200}
+    findings = validate_live(
+        _graph({"a": _declare(served, url)}),
+        _Down({}),
+        base_url=_BASE,
+        known_statuses=known,
+        coverage=(coverage := LiveCoverage()),
+    )
+    assert [f.rule_id for f in findings] == [LIV_UNAVAILABLE, LIV_LINK_TARGET]
+    assert "GET https://" in findings[1].message  # the crawl sent no HEAD
+    assert coverage.checks["links"] == "sampled"
+
+
+def test_a_head_that_leaves_https_hides_no_link_that_the_crawl_found_missing() -> None:
+    url = f"{_BASE}AGENTS.md"
+
+    class _Moved(_Host):
+        def head(self, url: str) -> ProbeResponse:
+            return ProbeResponse(302, {"location": "http://pub.example/x"})
+
+    served = _Served(partial_read=False, declared=None, status=200, length=1)
+    findings = validate_live(
+        _graph({"a": _declare(served, url)}),
+        _Moved({url: served}),
+        base_url=_BASE,
+        known_statuses={url: 404},
+    )
+    assert [f.message for f in findings if f.rule_id == LIV_LINK_TARGET and "404" in f.message]
+
+
 def test_a_denied_head_outweighs_a_get_that_drops() -> None:
     """The denied file stands in for the missing one, so it is asked for a range too."""
 
@@ -491,6 +571,59 @@ def test_only_a_settled_answer_checks_the_access_without_a_login(
     validate_live(_graph({"a": asset}), _Moved({url: served}), coverage=coverage)
     settled = anonymous if store or status != 403 else "run"
     assert coverage.checks["anonymous_access"] == settled
+
+
+@pytest.mark.parametrize("status", [401, 403, 405])
+def test_a_head_that_the_host_refuses_is_reported_though_the_crawl_read_the_file(
+    status: int,
+) -> None:
+    url = f"{_BASE}AGENTS.md"
+    served = _Served(partial_read=False, declared=None, status=status, length=1)
+    findings = validate_live(
+        _graph({"a": _declare(served, url)}),
+        _Host({url: served}),
+        base_url=_BASE,
+        known_statuses={url: 200},
+    )
+    (found,) = [f for f in findings if f.rule_id == LIV_LINK_TARGET]
+    assert "HEAD" in found.message
+    assert str(status) in found.message
+
+
+def test_a_dead_redirect_of_a_head_hides_no_redirect_that_stopped_the_crawl() -> None:
+    url = f"{_BASE}AGENTS.md"
+
+    class _Dead(_Host):
+        def head(self, url: str) -> ProbeResponse:
+            return ProbeResponse(302, {}, failed="https://cdn.example/x, which failed")
+
+    served = _Served(partial_read=False, declared=None, status=200, length=1)
+    findings = validate_live(
+        _graph({"a": _declare(served, url)}),
+        _Dead({url: served}),
+        base_url=_BASE,
+        known_statuses={url: 302},
+    )
+    assert [f.message for f in findings if f.rule_id == LIV_LINK_TARGET and "GET" in f.message]
+
+
+def test_a_missing_file_is_reported_once_though_its_head_drops() -> None:
+    url = f"{_BASE}AGENTS.md"
+
+    class _Drops(_Host):
+        def head(self, url: str) -> ProbeResponse:
+            raise OSError("connection reset")
+
+    served = _Served(partial_read=False, declared=None, status=404, length=1)
+    findings = validate_live(
+        _graph({"a": _declare(served, url)}),
+        _Drops({url: served}),
+        base_url=_BASE,
+        known_statuses={url: 404},
+    )
+    rules = [f.rule_id for f in findings]
+    assert LIV_NOT_SERVED in rules
+    assert LIV_LINK_TARGET not in rules
 
 
 def test_a_head_of_a_pmtiles_link_settles_the_access_and_a_stopped_one_the_policy() -> None:

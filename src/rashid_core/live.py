@@ -1249,7 +1249,7 @@ class _HeadCache:
     def __init__(self, prober: Prober, known: Mapping[str, int] | None = None) -> None:
         self.prober = prober
         self._responses: dict[str, ProbeResponse] = {}
-        self._known: dict[str, int] = {
+        self.known: dict[str, int] = {
             canonical_url(u): s for u, s in (known or {}).items() if not has_credentials(u)
         }
         self.failed: dict[str, str] = {}  # host -> the first transport error
@@ -1307,7 +1307,7 @@ class _HeadCache:
         for held in (self._responses, self.ranged, self.middle):
             for url, answer in held.items():
                 self.note_busy(url, answer)
-        crawled = {href_host(url) for url, status in self._known.items() if status in _THROTTLED}
+        crawled = {href_host(url) for url, status in self.known.items() if status in _THROTTLED}
         return self.busy | crawled
 
     def prefetch(self, host: str, urls: list[str]) -> None:
@@ -1316,7 +1316,7 @@ class _HeadCache:
         The first URL goes alone; batch failures surface in check order, keeping findings stable.
         """
         pending = [
-            u for u in dict.fromkeys(urls) if u not in self._responses and u not in self._known
+            u for u in dict.fromkeys(urls) if u not in self._responses and u not in self.known
         ]
         if not pending or self.head(pending[0]) is None:
             return
@@ -1377,7 +1377,7 @@ class _HeadCache:
 
     def status(self, url: str) -> int | None:
         """The status the host answers for ``url``; None once the host failed."""
-        known = self._known.get(url)
+        known = self.known.get(url)
         if known is not None:
             _trace.count("live.known_statuses")
             return known
@@ -1406,15 +1406,19 @@ def _check_heads(
     """
     heads.prefetch(host, [target.url for target in targets])
     findings: list[Finding] = []
+    down = False
     for target in targets:
         response = heads.head(target.url)
         if response is None:
+            if down:
+                continue  # an answer that came before the failure still counts
+            down = True
             findings.append(
                 target.unreachable(
                     f"HEAD probes against host '{host}' failed: {heads.failed[host]}"
                 )
             )
-            break
+            continue
         unanswered = _unanswered(target, response, "HEAD")
         stopped = unanswered is not None and unanswered.rule_id == LIV_CORS_ORIGIN
         heads.cors_judged = heads.cors_judged or stopped
@@ -1659,13 +1663,16 @@ def _check_links(
 
     Every metadata file MUST allow HEAD (PORTO-CORE-086), so a 405 is reported, not retried as GET.
     """
-    if host in heads.failed:
-        return []
+    down = host in heads.failed  # reported already; an answer that came before still counts
     heads.prefetch(host, [target.url for target in targets])
     findings: list[Finding] = []
-    for index, target in enumerate(targets, start=1):
+    answered = 0
+    for target in targets:
         status = heads.status(target.url)
         if status is None:
+            if down:
+                continue
+            down = True
             findings.append(
                 _unreachable(
                     f"HEAD probes for link targets on host '{host}' failed: {heads.failed[host]}",
@@ -1673,21 +1680,25 @@ def _check_links(
                     strict=target.strict,
                 )
             )
-            break
-        heads.links = (index, len(targets))
+            continue
+        answered += 1
+        held = heads.response(target.url)
+        crawled = target.url in heads.known
+        refused = held is not None and held.outcome() in ("other", "denied")
+        if crawled and _store.is_success(status) and held is not None and refused:
+            status, crawled = held.status, False  # a HEAD must work as well as a GET
         if _store.is_success(status):
             continue
-        held = heads.response(target.url)
         subject = f"link rel:{shown_value(target.rel)!r} href '{shown_url(target.href)}'"
-        if held is not None and held.failed is not None and status == held.status:
+        if held is not None and held.failed is not None and not crawled:
             if target.url not in probed:
                 message = f"{subject}: HEAD redirects to {held.failed}; unreachable"
                 findings.append(_unreachable(message, target.node, strict=target.strict))
             continue
-        location = None if held is None else held.off_https()
+        location = None if held is None or crawled else held.off_https()
         # A crawl's own answer can differ from the asset HEAD, which alone was reported.
         missing = ProbeResponse(status, {}).not_served()
-        reported = missing and held is not None and held.not_served()
+        reported = missing and any(a.not_served() for a in _answers(target.url, heads))
         if target.url in probed and (reported or location is not None):
             continue  # the asset or pmtiles target HEAD already reported it
         if location is not None:
@@ -1705,16 +1716,18 @@ def _check_links(
                 rule_id=LIV_LINK_TARGET,
                 severity=Severity.ERROR,
                 message=(
-                    f"{subject}: HEAD {shown_url(target.url)} returned {status}, expected 2xx"
+                    f"{subject}: {'GET' if crawled else 'HEAD'} {shown_url(target.url)} returned"
+                    f" {status}, expected 2xx"
                 ),
                 path=str(target.node.path),
                 object_id=target.node.id,
                 json_pointer=json_pointer("links", target.index, "href"),
-                fix_hint="upload the linked document to the publish host, or correct the href",
+                fix_hint="upload the document to the publish host and let everybody GET and HEAD it, or correct the href",
                 expected="2xx",
                 actual=status,
             )
         )
+    heads.links = (answered, len(targets))
     return findings
 
 
