@@ -592,11 +592,13 @@ def test_a_check_that_raises_keeps_the_findings_before_it(
     assert "data validation could not run: no size" in crash.message
 
 
+@pytest.mark.parametrize("compression", ["snappy", "none"])
 def test_geo_metadata_that_cannot_be_parsed_is_reported_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, compression: str
 ) -> None:
     """The tabular check reads it too."""
     root = _two_collections(tmp_path)
+    assets.write_geoparquet(root / "vector-a" / "data.parquet", compression=compression)
     monkeypatch.setattr(geoparquet, "geo_metadata", mock.Mock(side_effect=RecursionError("deep")))
     found = [f.rule_id for f in _data_findings(root) if f.object_id == "vector-a"]
     assert found.count(DAT_UNAVAILABLE) == 1

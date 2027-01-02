@@ -72,14 +72,15 @@ HYPOTHESIS_PROFILE=ci uv run pytest -n 8 tests/property
 
 ### Spec coverage
 
-`tests/unit/test_spec_coverage.py` compares rashid's checks with the spec's requirements manifest. `scripts/vendor_spec_fixtures.py` copies the manifest from `specs/portolan/requirements.yaml` in portolan-spec to `tests/fixtures/requirements.yaml`. Each entry has a stable ID, an RFC 2119 severity, and an enforcement class. The class `validator` means that rashid must cite the requirement. The class `process` means that no tool can check it.
+`tests/unit/test_spec_coverage.py` compares rashid's checks with the spec's requirements manifest. `scripts/vendor_spec_fixtures.py` copies the manifest from `specs/portolan/requirements.yaml` in portolan-spec to `tests/fixtures/requirements.yaml`. Each entry has a stable ID, an RFC 2119 severity, and an enforcement class. The class `validator` means that rashid must cite the requirement. The class `process` means that the requirement is not machine-checkable from the catalog or its bytes. Examples are publish-time behavior, upstream knowledge, and guidance. rashid can still cite such a requirement when a check finds some of its violations.
 
 Metadata rules declare the IDs they enforce in `Rule.spec_ids`. The other passes declare them in `rashid_core.registry`. `rashid_core.registry.CHECKS` holds both, with the strongest severity that each check can emit. The gate requires that:
 
 - At least one check cites each `validator` MUST and SHOULD.
 - A check cites each `validator` MAY, or a permission test in `tests/unit/test_may_permissions.py` shows an empty report for the permitted form. The forms live in `tests/property/permitted.py`.
+- A check cites each `process` requirement, or `_PROCESS_REASONS` gives the reason why no check does. No requirement has both.
 - Each cited ID exists in the manifest.
-- Each MUST has at least one ERROR check, and each SHOULD has at least one WARNING or ERROR check. `_SEVERITY_EXCEPTIONS` lists the MUSTs whose finding the spec itself sets to a warning.
+- Each `validator` MUST has at least one ERROR check, and each `validator` SHOULD has at least one WARNING or ERROR check. `_SEVERITY_EXCEPTIONS` lists the MUSTs whose finding the spec itself sets to a warning.
 - At least one test runs each check that cites a spec ID.
 
 A requirement with `status: incubating` comes from `specs/incubating/`, and its findings are warnings at most. The registry refuses an ERROR declaration for such a check, and `rashid_core.runner.cap_incubating` also caps its findings.
@@ -126,7 +127,7 @@ uv run python scripts/gate_selftest.py --fault duplicate-block
 ```
 
 The script extracts `HEAD` with `git archive`, runs each gate on a clean copy, then injects its fault.
-It checks banned APIs, import boundaries, duplication, API exports and signatures, duplicate and missing IDs, pointer variants, baseline growth, loose and bare xfails, CI wiring, and exemption growth.
+It checks banned APIs, import boundaries, duplication, API exports and signatures, duplicate and missing IDs, unexplained process requirements, pointer variants, baseline growth, loose and bare xfails, CI wiring, and exemption growth.
 The self-test pins its fault count so dropping a case fails. Each fault must produce its specific diagnostic; syntax errors and clean-copy failures fail the self-test, which runs without modifying the working tree.
 
 ## Measuring performance

@@ -19,6 +19,7 @@ from typing import Any, NamedTuple, Protocol
 from rashid_core import _store, _trace
 from rashid_core._href import (
     canonical_url,
+    containment_href,
     has_credentials,
     href_host,
     iri_to_uri,
@@ -33,6 +34,7 @@ from rashid_core._href import (
     shown_text,
     shown_url,
     shown_value,
+    split_href,
     store_member_href,
     wire_url,
 )
@@ -43,6 +45,7 @@ from rashid_core._media import (
     names_a_format,
     serves_declared_type,
 )
+from rashid_core._profile import declared_schema_uris, profile_version
 from rashid_core._stac import (
     assets_of,
     https_alternate,
@@ -2099,26 +2102,66 @@ def _check_zarr_cors(
     return findings
 
 
+# Their schemas reject a ``self`` link, so a root that declares one cannot have it.
+_NO_SELF_LINK_PROFILES = frozenset({"v0.1.0", "v0.1.1", "v0.1.2"})
+
+
+def _encoded_url(url: str) -> str:
+    """``url`` with its path percent-encoded, or as it is when it has no UTF-8 form."""
+    try:
+        encoded = wire_url("", url)
+    except UnicodeEncodeError:
+        return url
+    return re.sub(r"%[0-9a-fA-F]{2}", lambda escape: escape[0].upper(), encoded)
+
+
 def _check_self_base(graph: CatalogGraph, base: str) -> list[Finding]:
-    """The root ``self`` link, when present, names the base the caller named (PORTO-CORE-081).
+    """The root has an absolute ``self`` link that names the base the caller named (PORTO-CORE-081).
 
     The two compare as URLs, so host case, a default port, or a ``./`` segment does not differ.
     """
     root = graph.root
-    claimed = graph.published_base()
-    if root is None or claimed is None:
+    if root is None:
         return []
-    claimed_location = location_key(claimed)
-    if claimed_location is not None and claimed_location == location_key(base):
+    hosted = [
+        (i, containment_href(link["href"]))
+        for i, link in indexed_links_of(root)
+        if link.get("rel") == "self"
+        and isinstance(link.get("href"), str)
+        and (url := split_href(link["href"])) is not None
+        and url.scheme
+        and url.hostname
+        and location_key(link["href"]) is not None
+    ]
+    published = _encoded_url(base)
+    if not hosted:
+        if _NO_SELF_LINK_PROFILES & {profile_version(u) for u in declared_schema_uris(root)}:
+            return []
+        return [
+            Finding(
+                rule_id=LIV_SELF_BASE,
+                severity=Severity.WARNING,
+                message=(
+                    "root catalog has no absolute self link, but it is published under"
+                    f" {shown_url(base)}"
+                ),
+                path=str(root.path),
+                object_id=root.id,
+                json_pointer=json_pointer("links"),
+                fix_hint=f"set the root self link to {published}{root.path.name}",
+            )
+        ]
+    # A link to any file of a directory, or to the directory itself, names that directory.
+    places = {
+        location_key(_encoded_url(url))
+        for _, href in hosted
+        for url in (href, href.rpartition("/")[0])
+    }
+    if location_key(published) in places:
         return []
-    index = next(
-        (
-            i
-            for i, link in indexed_links_of(root)
-            if link.get("rel") == "self" and is_absolute_href(str(link.get("href", "")))
-        ),
-        0,
-    )
+    name = root.path.name
+    claims = ((i, href.removesuffix(name)) for i, href in hosted if href.endswith(f"/{name}"))
+    index, claimed = next(claims, hosted[0])
     return [
         Finding(
             rule_id=LIV_SELF_BASE,
@@ -2133,7 +2176,7 @@ def _check_self_base(graph: CatalogGraph, base: str) -> list[Finding]:
             object_id=root.id,
             json_pointer=json_pointer("links", index, "href"),
             fix_hint=(
-                f"set the root self link to {shown_url(base)}{root.path.name}, or publish"
+                f"set the root self link to {published}{root.path.name}, or publish"
                 " the catalog at the location the self link names"
             ),
             expected=shown_url(base),

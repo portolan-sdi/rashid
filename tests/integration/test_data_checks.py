@@ -556,7 +556,7 @@ def test_asset_files_open_once_and_repeat_a_failure(opener: str) -> None:
     with _trace.counting() as delta:
         for _ in range(3):
             with pytest.raises(
-                (OSError, pa.ArrowInvalid), match=r"[/\\]no[/\\]such[/\\]file"
+                (OSError, pa.ArrowInvalid), match=r"[/\\]+no[/\\]+such[/\\]+file"
             ) as caught:
                 getattr(files, opener)()
             raised.append(caught.value)

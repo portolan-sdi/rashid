@@ -169,6 +169,7 @@ def test_a_plain_head_that_drops_hides_no_cross_origin_failure(
     assets = {name: {"href": host.url(name), "type": kind} for name, kind in types.items()}
     catalog.collection("roads", assets=assets)
 
+    catalog.self_base = host.base
     findings = validate_live(CatalogGraph.load(catalog.write()), _Drops(), base_url=host.base)
 
     rules = {f.rule_id for f in findings}

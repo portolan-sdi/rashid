@@ -91,14 +91,14 @@ def _check(
     known: dict[str, int] | None = None,
 ) -> list[Finding]:
     asset: dict[str, Any] = {"href": f"{_BASE}x.parquet", "type": PARQUET_MEDIA_TYPE}
-    builder = CatalogBuilder(Path("catalog"))
+    base = _BASE if based else None
+    builder = CatalogBuilder(Path("catalog"), self_base=base)
     builder.collection("t", assets={"x": asset})
     documents = {
         "catalog.json": builder.build(),
         "t/collection.json": builder.collections[0].build(),
     }
     graph = CatalogGraph.from_documents(Path("catalog"), documents)
-    base = _BASE if based else None
     findings = validate_live(
         graph, host, base_url=base, strict=strict, coverage=coverage, known_statuses=known
     )

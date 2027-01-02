@@ -132,6 +132,9 @@ def _http_stream(url: str) -> Iterator[bytes]:
     return _store.stream(url, _CHUNK)
 
 
+PARQUET_TAIL = 8  # the footer length and the magic bytes after a Parquet footer
+
+
 class _HttpRangeFile(io.RawIOBase):
     """A seekable, read-only file over HTTP range requests.
 
@@ -142,6 +145,8 @@ class _HttpRangeFile(io.RawIOBase):
         super().__init__()
         self._url = url
         self._pos = 0
+        # The last block read from the end of the file, where a Parquet footer is.
+        self._tail = (0, b"")
         self._size = _store.head_size(url) if size is None else size
 
     def readable(self) -> bool:
@@ -168,7 +173,15 @@ class _HttpRangeFile(io.RawIOBase):
         if self._pos >= self._size:
             return 0
         end = min(self._pos + len(buffer), self._size)
-        data = _store.get_range(self._url, self._pos, end)
+        start, tail = self._tail
+        if start <= self._pos and end <= start + len(tail):
+            data = tail[self._pos - start : end - start]
+        else:
+            data = _store.get_range(self._url, self._pos, end)
+            if end >= self._size - PARQUET_TAIL:
+                # A long footer is read in two blocks, and only the first has the last bytes.
+                rest = tail[end - start :] if start <= end else b""
+                self._tail = (self._pos, data + rest)
         n = len(data)
         buffer[:n] = data
         self._pos += n

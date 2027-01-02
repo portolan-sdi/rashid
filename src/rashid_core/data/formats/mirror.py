@@ -16,6 +16,7 @@ from shapely.geometry.base import BaseGeometry
 from rashid_core.catalog import CatalogGraph, Node
 from rashid_core.data._results import DataDefect
 from rashid_core.data.formats._files import AssetFiles
+from rashid_core.data.formats._footer import UnsafeFooterError
 from rashid_core.data.formats.geoparquet import bbox_column_values, bbox_struct, geo_metadata
 from rashid_core.data.formats.spatial import declared_bbox
 from rashid_core.ids import DAT_MIRROR
@@ -71,6 +72,8 @@ def check_mirror(  # noqa: PLR0911 - one guard per skip condition
 
     try:
         parquet = files.parquet()
+    except UnsafeFooterError:
+        raise  # the file opens, so no other check reports it
     except Exception:  # unreadable Parquet: format/checksum checks own it
         return []
 

@@ -47,6 +47,9 @@ _RUFF = (
 )
 _LAYERS = ("uv", "run", "lint-imports", "--no-cache")
 _REGISTRY = _pytest("tests/unit/test_registration_owner.py")
+_PROCESS = _pytest(
+    "tests/unit/test_spec_coverage.py::test_every_process_rule_is_cited_or_has_a_reason"
+)
 _API = _pytest("tests/unit/test_api.py::test_public_api_snapshot")
 _POINTER = _pytest("tests/unit/test_pointer_construction.py::test_no_handbuilt_pointers_in_src")
 _QUALITY = _pytest("tests/unit/test_quality_config.py::test_jscpd_baseline_only_shrinks")
@@ -235,6 +238,38 @@ FAULTS = (
         _REGISTRY,
         "test_pass_checks_use_the_id_constants_once",
     ),
+    Fault(
+        "unexplained-process-rule",
+        "src/rashid_core/registry.py",
+        '("PORTO-FMT-005",)',
+        '( "PORTO-FMT-006",)',  # not the same length, so no cached bytecode is used
+        _PROCESS,
+        "process requirements with neither a check nor a reason: ['PORTO-FMT-005']",
+    ),
+    Fault(
+        "stale-process-reason",
+        "src/rashid_core/registry.py",
+        '("PORTO-FMT-005",)',
+        '("PORTO-FMT-005", "PORTO-FMT-079")',
+        _PROCESS,
+        "requirements with a check and a reason for no check: ['PORTO-FMT-079']",
+    ),
+    Fault(
+        "unknown-process-reason",
+        "tests/unit/test_spec_coverage.py",
+        '    "PORTO-FMT-079": ',
+        '    "PORTO-FMT-999": "No rule of the manifest has this ID.",\n    "PORTO-FMT-079": ',
+        _PROCESS,
+        "reasons for requirements that are not in the process class: ['PORTO-FMT-999']",
+    ),
+    Fault(
+        "placeholder-process-reason",
+        "tests/unit/test_spec_coverage.py",
+        '"The spec does not support point clouds yet."',
+        '"TODO"',
+        _PROCESS,
+        "process requirements with a placeholder for a reason: ['PORTO-FMT-039']",
+    ),
     *(
         Fault(
             "pointer-" + name,
@@ -358,7 +393,7 @@ FAULTS = (
         "def _copy_" + "head(repo:",
         "FAULTS = FAULTS[1:]\n\ndef _copy_" + "head(repo:",
         ("uv", "run", "python", "scripts/gate_selftest.py", "--help"),
-        "expected 50 faults",
+        "expected 54 faults",
     ),
 )
 
@@ -471,8 +506,8 @@ def exercise(repo: Path, fault: Fault) -> bool:
 
 
 def main() -> int:
-    assert len(FAULTS) == 50, f"expected 50 faults, found {len(FAULTS)}"
-    assert len({fault.name for fault in FAULTS}) == 50, "fault names must be unique"
+    assert len(FAULTS) == 54, f"expected 54 faults, found {len(FAULTS)}"
+    assert len({fault.name for fault in FAULTS}) == 54, "fault names must be unique"
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fault", choices=[fault.name for fault in FAULTS])
     parser.add_argument(

@@ -22,6 +22,7 @@ from rashid_core import RulesConfig, ValidationOptions, _store, validate, valida
 from rashid_core import live as live_mod
 from rashid_core._href import resolve_live_base
 from rashid_core._media import is_partial_read_media_type
+from rashid_core._profile import profile_uri
 from rashid_core.catalog import CatalogGraph
 from rashid_core.ids import (
     LIV_CORS_EXPOSE,
@@ -360,6 +361,7 @@ def test_upstream_hosts_are_not_probed(catalog: CatalogBuilder) -> None:
     source["roles"] = ["source"]
     unroled = _remote_asset("https://api.example.gov/export.geojson")
     catalog.collection("roads", assets={"source": source, "upstream": unroled})
+    catalog.self_base = "https://data.example.org/cat"
     graph = CatalogGraph.load(catalog.write())
     prober = FakeProber()
     findings = validate_live(graph, prober, base_url="https://data.example.org/cat")
@@ -376,6 +378,7 @@ def test_absolute_href_on_the_publish_host_is_probed(catalog: CatalogBuilder) ->
     # absolute URL rather than a relative path does not put it out of scope.
     own = _remote_asset("https://data.example.org/cat/roads/data.parquet")
     catalog.collection("roads", assets={"data": own})
+    catalog.self_base = "https://data.example.org/cat"
     graph = CatalogGraph.load(catalog.write())
     prober = FakeProber()
     findings = validate_live(graph, prober, base_url="https://data.example.org/cat")
@@ -843,6 +846,7 @@ def test_head_405_is_reported_not_retried_as_get(catalog: CatalogBuilder) -> Non
 
 def test_unreachable_publish_host_degrades_to_a_warning(catalog: CatalogBuilder) -> None:
     # A catalog with no assets: the link probes are the first to touch the host.
+    catalog.self_base = _BASE
     graph = CatalogGraph.load(catalog.write())
 
     class DeadProber(StatusProber):
@@ -859,6 +863,7 @@ def test_unreachable_publish_host_degrades_to_a_warning(catalog: CatalogBuilder)
 
 
 def test_host_dead_for_assets_is_not_asked_about_links(catalog: CatalogBuilder) -> None:
+    catalog.self_base = _BASE
     graph = _nested_tree(catalog)
 
     class DeadProber(StatusProber):
@@ -958,6 +963,147 @@ def test_self_link_base_alone_raises_no_self_base_finding(catalog: CatalogBuilde
     graph = CatalogGraph.load(_self_linked_tree(catalog))
     findings = validate_live(graph, StatusProber())
     assert LIV_SELF_BASE not in _ids(findings)
+
+
+@pytest.mark.parametrize(
+    "href",
+    [
+        None,
+        "./catalog.json",
+        "/cat/",
+        "//data.example.org/cat/catalog.json",
+        "https:///catalog.json",
+        "https://:443/",
+        "https://data.example.org:99999/",
+        "https://[broken/catalog.json",
+    ],
+)
+def test_a_root_without_an_absolute_self_link_warns(
+    catalog: CatalogBuilder, href: str | None
+) -> None:
+    root = catalog.write()
+    if href is not None:
+        link = {"rel": "self", "href": href, "type": "application/json"}
+        mutate_json(root / "catalog.json", lambda d: d["links"].append(link))
+    findings = validate_live(CatalogGraph.load(root), StatusProber(), base_url=_BASE)
+    (finding,) = [f for f in findings if f.rule_id == LIV_SELF_BASE]
+    assert finding.severity is Severity.WARNING
+    assert (finding.path, finding.json_pointer) == ("catalog.json", "/links")
+    assert finding.message == (
+        f"root catalog has no absolute self link, but it is published under {_BASE}/"
+    )
+
+
+@pytest.mark.parametrize("first", ["/cat/catalog.json", "//old.example.org/catalog.json"])
+def test_a_reference_without_a_host_is_not_the_self_link(
+    catalog: CatalogBuilder, first: str
+) -> None:
+    catalog.self_base = _BASE
+    root = catalog.write()
+    link = {"rel": "self", "href": first, "type": "application/json"}
+    mutate_json(root / "catalog.json", lambda d: d["links"].insert(0, link))
+    findings = validate_live(CatalogGraph.load(root), StatusProber(), base_url=_BASE)
+    assert LIV_SELF_BASE not in _ids(findings)
+
+
+@pytest.mark.parametrize(
+    ("version", "warns"),
+    [("v0.1.0", False), ("v0.1.1", False), ("v0.1.2", False), ("v0.2.0", True)],
+)
+def test_a_profile_that_forbids_the_self_link_gives_no_absent_link_warning(
+    catalog: CatalogBuilder, version: str, *, warns: bool
+) -> None:
+    root = catalog.write()
+    mutate_json(root / "catalog.json", lambda d: d.update(stac_extensions=[profile_uri(version)]))
+    findings = validate_live(CatalogGraph.load(root), StatusProber(), base_url=_BASE)
+    assert (LIV_SELF_BASE in _ids(findings)) is warns
+
+
+@pytest.mark.parametrize("names", [("%c3%a9", "é"), ("é", "%c3%a9")])
+def test_the_case_of_a_percent_escape_is_no_mismatch(
+    catalog: CatalogBuilder, names: tuple[str, str]
+) -> None:
+    base, linked = (f"https://data.example.org/{name}" for name in names)
+    catalog.self_base = linked
+    findings = validate_live(CatalogGraph.load(catalog.write()), StatusProber(), base_url=base)
+    assert LIV_SELF_BASE not in _ids(findings)
+
+
+def test_the_suggested_self_link_clears_the_finding(catalog: CatalogBuilder) -> None:
+    base = "https://data.example.org/my catalog/é[1]/"
+    root = catalog.write()
+    findings = validate_live(CatalogGraph.load(root), StatusProber(), base_url=base)
+    (finding,) = [f for f in findings if f.rule_id == LIV_SELF_BASE]
+    href = "https://data.example.org/my%20catalog/%C3%A9%5B1%5D/catalog.json"
+    assert finding.fix_hint == f"set the root self link to {href}"
+    link = {"rel": "self", "href": href, "type": "application/json"}
+    mutate_json(root / "catalog.json", lambda d: d["links"].append(link))
+    findings = validate_live(CatalogGraph.load(root), StatusProber(), base_url=base)
+    assert LIV_SELF_BASE not in _ids(findings)
+
+
+def test_a_self_link_that_has_no_utf_8_form_is_a_mismatch(catalog: CatalogBuilder) -> None:
+    catalog.self_base = "https://data.example.org/\ud800"
+    findings = validate_live(CatalogGraph.load(catalog.write()), StatusProber(), base_url=_BASE)
+    assert _ids(findings).count(LIV_SELF_BASE) == 1
+
+
+def _self_base_findings(catalog: CatalogBuilder, *hrefs: str) -> tuple[CatalogGraph, list[Any]]:
+    root = catalog.write()
+    links = [{"rel": "self", "href": href, "type": "application/json"} for href in hrefs]
+    mutate_json(root / "catalog.json", lambda d: d["links"].extend(links))
+    graph = CatalogGraph.load(root)
+    findings = validate_live(graph, StatusProber(), base_url=_BASE)
+    return graph, [f for f in findings if f.rule_id == LIV_SELF_BASE]
+
+
+def test_the_self_base_finding_points_to_the_link_that_gives_the_base(
+    catalog: CatalogBuilder,
+) -> None:
+    hrefs = ("https://old.example.org/", "https://old.example.org/catalog.json")
+    graph, (finding,) = _self_base_findings(catalog, *hrefs)
+    assert (
+        finding.json_pointer
+        == f"/links/{_link_index(graph, 'catalog.json', 'self', hrefs[1])}/href"
+    )
+
+
+@pytest.mark.parametrize("href", [f"{_BASE}/", _BASE, f"{_BASE}/index.json", f"{_BASE}/?f=json"])
+def test_a_self_link_to_the_directory_of_the_base_is_quiet(
+    catalog: CatalogBuilder, href: str
+) -> None:
+    _graph, findings = _self_base_findings(catalog, href)
+    assert findings == []
+
+
+@pytest.mark.parametrize(
+    "href",
+    [
+        "https://old.example.org/cat/",
+        "https://old.example.org/cat",
+        "https://old.example.org",
+        "https://old.example.org/cat/index.json",
+        f"{_BASE}/other/",
+    ],
+)
+def test_a_self_link_to_another_directory_is_a_mismatch(catalog: CatalogBuilder, href: str) -> None:
+    graph, (finding,) = _self_base_findings(catalog, href)
+    assert finding.severity is Severity.WARNING
+    assert finding.json_pointer == f"/links/{_link_index(graph, 'catalog.json', 'self', href)}/href"
+    assert finding.message == (
+        f"root self link places the catalog under {href} but it is published under {_BASE}/"
+    )
+
+
+@pytest.mark.parametrize("right", [f"{_BASE}/", f"{_BASE}/catalog.json"])
+@pytest.mark.parametrize(
+    "wrong", ["https://old.example.org/", "https://old.example.org/catalog.json"]
+)
+def test_one_self_link_that_gives_the_base_is_enough_in_any_order(
+    catalog: CatalogBuilder, right: str, wrong: str
+) -> None:
+    for hrefs in ((right, wrong), (wrong, right)):
+        assert _self_base_findings(catalog, *hrefs)[1] == []
 
 
 def test_caller_base_wins_over_the_self_link(catalog: CatalogBuilder) -> None:
@@ -1664,6 +1810,7 @@ def test_head_length_applies_to_partial_read_assets_only(catalog: CatalogBuilder
 
 def _metadata_only_tree(catalog: CatalogBuilder) -> CatalogGraph:
     """A tree whose only assets live on another host: the publish host serves metadata."""
+    catalog.self_base = _BASE
     catalog.collection("roads", assets={"data": _remote_asset()})
     return CatalogGraph.load(catalog.write())
 
@@ -1952,6 +2099,7 @@ def test_a_missing_asset_sends_no_preflight(catalog: CatalogBuilder) -> None:
 def test_a_missing_file_named_by_a_link_and_a_target_is_reported_once(
     catalog: CatalogBuilder,
 ) -> None:
+    catalog.self_base = _BASE
     catalog.collection("roads")
     graph = _with_pmtiles_link(catalog.write(), "./roads.pmtiles")
     missing = f"{_BASE}/roads/roads.pmtiles"

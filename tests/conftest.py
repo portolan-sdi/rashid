@@ -233,9 +233,11 @@ class CatalogBuilder:
         catalog_id: str = "root",
         title: str = "Demo Catalog",
         depth: int = 0,
+        self_base: str | None = None,
         **overrides: Any,
     ):
         self.root = root
+        self.self_base = self_base  # the URL prefix that an absolute self link names
         self.catalog_id = catalog_id
         self.title = title
         self.depth = depth
@@ -294,6 +296,9 @@ class CatalogBuilder:
             }
             for subcatalog in self.subcatalogs
         )
+        if self.self_base is not None:
+            href = f"{self.self_base.removesuffix('/')}/catalog.json"
+            links.append({"rel": "self", "href": href, "type": "application/json"})
         data: dict[str, Any] = {
             "type": "Catalog",
             "stac_version": "1.1.0",
