@@ -113,7 +113,13 @@ def _check_structure(
         defects.append(unreadable_spatial_metadata(key, geo.message, subject=subject))
         return
     native = _native_geo_columns(parquet)
-    has_geo_key = geo is not None
+    # PORTO-FMT-008 recommends a covering beside native statistics for GeoParquet 2.x only.
+    version = geo.get("version") if isinstance(geo, dict) else None
+    recommend = (
+        isinstance(version, str)
+        and version.startswith("2.")
+        and _GEOPARQUET_VERSION.fullmatch(version) is not None
+    )
     if geo is None and native:
         # PORTO-FMT-004 accepts a native-geo file with no ``geo`` key. Its crs field is held to
         # PORTO-FMT-081 instead, and the version rule applies only to a ``geo`` key.
@@ -128,8 +134,6 @@ def _check_structure(
         return  # plain Parquet
     replaced = bool(native) and not _describes_primary(parquet, geo)
     if replaced:
-        # PORTO-FMT-008 recommends a covering beside native statistics for GeoParquet 2.x only.
-        has_geo_key = str(geo.get("version")).startswith("2.")
         geo = _native_geo(parquet, geo)
     meta = parquet.metadata
     row_counts = [meta.row_group(i).num_rows for i in range(meta.num_row_groups)]
@@ -145,7 +149,7 @@ def _check_structure(
         )
 
     bboxes, stat_defects = _rowgroup_stat_defects(
-        key, parquet, geo, recommend_covering=has_geo_key, subject=subject
+        key, parquet, geo, recommend_covering=recommend, subject=subject
     )
     defects.extend(stat_defects)
     # A covering can hide a row that crosses the antimeridian, and the native extent cannot tell.

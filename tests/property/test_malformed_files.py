@@ -499,6 +499,27 @@ def test_a_geo_key_that_only_names_a_native_column_keeps_that_choice(
     assert read.bbox == [100.0, 10.0, 105.0, 10.0]
 
 
+@pytest.mark.parametrize(
+    ("version", "count"), [("1.1.0", 0), ("2.0.0", 1), ("2.x", 0), (2.0, 0), (None, 0)]
+)
+def test_only_geoparquet_2_is_told_to_add_a_covering(
+    tmp_path: Path, version: object, count: int
+) -> None:
+    """The spec recommends it "for GeoParquet 2.x" (PORTO-FMT-008)."""
+    path = tmp_path / "a.parquet"
+    assets.write_native_geoparquet(path)
+    with pq.ParquetFile(path) as parquet:
+        table = parquet.read()
+    entry = {"encoding": "WKB", "geometry_types": ["Point"]}
+    geo = {"version": version, "primary_column": "geometry", "columns": {"geometry": entry}}
+    pq.write_table(table.replace_schema_metadata({b"geo": json.dumps(geo).encode()}), path)
+    with AssetFiles(Locator(is_remote=False, source=str(path))) as files:
+        found = check_geoparquet("data", files, rows=False)
+    assert [d.severity for d in found if d.rule_id == DAT_ROWGROUP_STATS] == (
+        [Severity.WARNING] * count
+    )
+
+
 def test_a_native_column_without_statistics_gets_no_default_crs(tmp_path: Path) -> None:
     path = tmp_path / "a.parquet"
     assets.write_native_geoparquet(path)
