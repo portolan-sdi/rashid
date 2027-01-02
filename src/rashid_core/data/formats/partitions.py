@@ -11,7 +11,7 @@ from typing import Any, TypeVar
 from urllib.parse import quote
 
 from rashid_core import _store
-from rashid_core._href import bucket_glob, is_absolute_href, is_https_href, split_href
+from rashid_core._href import bucket_glob, is_absolute_href, is_https_href, shown_text, split_href
 from rashid_core._stac import assets_of
 from rashid_core.catalog import CatalogGraph, Node
 from rashid_core.data._results import DataDefect
@@ -106,7 +106,7 @@ def _read_partitions(
                         )
                     )
         except Exception as exc:  # one odd file must not hide the others' findings
-            found.append(unchecked(f"partition file '{match}'", match, exc))
+            found.append(unchecked(f"partition file '{match}'", match, shown_text(str(exc), match)))
     collection = (documented or []) + (declared_columns or [])
     return collection + _partition_schema_defects(schemas), found
 

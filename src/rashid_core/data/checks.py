@@ -5,10 +5,12 @@ from __future__ import annotations
 from typing import Any
 
 from rashid_core import _trace
+from rashid_core._href import shown_text
 from rashid_core._media import is_zarr_store_asset
 from rashid_core._stac import (
     asset_refers_to_self,
     assets_of,
+    https_alternate,
     is_source_asset,
     roles_of,
     table_declarations,
@@ -39,13 +41,21 @@ def check_node(
             try:
                 check_asset(node, key=key, asset=asset, reader=reader, defects=defects)
             except Exception as exc:  # one odd asset must not hide the others' findings
-                defects.append(unchecked(f"asset '{key}'", key, exc))
+                defects.append(unchecked(f"asset '{key}'", key, asset_error(exc, asset)))
     return defects
 
 
-def unchecked(subject: str, key: str, exc: Exception) -> DataDefect:
+def asset_error(exc: Exception, asset: dict[str, Any]) -> str:
+    """What ``exc`` says, without the query of a URL that the asset declares."""
+    text = str(exc)
+    for url in (asset.get("href"), https_alternate(asset)):
+        text = shown_text(text, url) if isinstance(url, str) else text
+    return text
+
+
+def unchecked(subject: str, key: str, reason: str) -> DataDefect:
     """The ``PTL-DAT-000`` warning for one file whose checks raised."""
-    message = f"{subject} data validation could not run: {exc}"
+    message = f"{subject} data validation could not run: {reason}"
     return DataDefect(DAT_UNAVAILABLE, Severity.WARNING, message, key)
 
 

@@ -160,15 +160,16 @@ def _is_within(path: PurePosixPath, prefix: PurePosixPath) -> bool:
 
 @dataclass
 class CatalogGraph:
-    """The catalog file tree in memory; ``base_url`` is the https URL it was read from, if any.
+    """The catalog file tree in memory, which must not change after load: queries index it once.
 
-    Containment queries use indexes built on first use, so the graph must not change after load.
+    ``base_url`` is the https URL it was read from, ``live_base_url`` the one the caller names.
     """
 
     root_path: Path
     nodes: dict[PurePosixPath, Node] = field(default_factory=dict)
     dir_listing: dict[PurePosixPath, set[str]] = field(default_factory=dict)
     base_url: str | None = None
+    live_base_url: str | None = field(default=None, init=False)
     _translation_roots: list[Node] | None = field(default=None, repr=False, compare=False)
     _by_kinds: dict[frozenset[Kind], list[Node]] = field(
         default_factory=dict, repr=False, compare=False
@@ -198,6 +199,11 @@ class CatalogGraph:
         This is the catalog's own claim; ``base_url`` is the caller's. See :func:`self_link_base`.
         """
         return self_link_base(self.root)
+
+    def known_bases(self) -> list[str]:
+        """Every URL prefix the tree is known to be served under, each with a trailing slash."""
+        bases = (self.base_url, self.live_base_url, self.published_base())
+        return [base for base in bases if base is not None]
 
     def translation_roots(self) -> list[Node]:
         """The root catalogs of the alternate-language trees (core.md, Alternate-Language Trees).

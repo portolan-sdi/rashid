@@ -98,9 +98,7 @@ class Wgs84Bounds:
     parts: tuple[Wgs84Bounds, ...] = ()
 
 
-def unreadable_spatial_metadata(
-    key: str, error: Exception | str, *, subject: str | None = None
-) -> DataDefect:
+def unreadable_spatial_metadata(key: str, error: str, *, subject: str | None = None) -> DataDefect:
     subject = subject or f"asset '{key}'"
     return DataDefect(
         DAT_CONSISTENCY,

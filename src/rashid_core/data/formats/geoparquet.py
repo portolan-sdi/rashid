@@ -18,7 +18,7 @@ from rashid_core._stac import has_table_columns, roles_of
 from rashid_core.catalog import Node
 from rashid_core.data._results import DataDefect
 from rashid_core.data.checks import has_data_asset, unchecked
-from rashid_core.data.formats._files import NOT_READ, AssetFiles
+from rashid_core.data.formats._files import NOT_READ, AssetFiles, error_text
 from rashid_core.data.formats.spatial import (
     BBOX_2D,
     BBOX_3D,
@@ -96,7 +96,7 @@ def check_geoparquet(
     except Exception as exc:
         if not defects:
             raise  # the caller reports it, and skips the checks that would raise again
-        defects.append(unchecked(subject, key, exc))
+        defects.append(unchecked(subject, key, error_text(exc, files)))
     return defects
 
 

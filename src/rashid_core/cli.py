@@ -13,10 +13,10 @@ from typing import Any
 import click
 
 from rashid_core import ValidationOptions, _json, _profile, _trace
-from rashid_core._href import is_catalog_url, is_uri_reference, split_href
+from rashid_core._href import is_catalog_url, is_uri_reference, normalize_live_base, split_href
 from rashid_core.data.reader import LocalOnlyReader
 from rashid_core.model import Severity
-from rashid_core.report import Report
+from rashid_core.report import LiveCoverage, Report
 from rashid_core.runner import validate
 
 _SEVERITY_TAGS = {
@@ -157,6 +157,25 @@ def main(
     ctx.obj = {"timings": timings_mode is not None}
 
 
+def _check_live_options(
+    catalog: Path | str, *, live: bool | None, base_url: str | None, strict: bool
+) -> None:
+    from_url = isinstance(catalog, str)
+    if strict and not (from_url if live is None else live):
+        raise click.UsageError("--live-strict requires the hosting checks; pass --live.")
+    if base_url is not None and from_url:
+        raise click.UsageError(
+            "--live-base-url is not needed with a catalog URL; the URL is the base."
+        )
+
+
+def _publish_base(_ctx: click.Context, _param: click.Parameter, value: str | None) -> str | None:
+    try:
+        return None if value is None else normalize_live_base(value)
+    except ValueError as exc:
+        raise click.BadParameter(str(exc)) from exc
+
+
 @main.command()
 @click.argument("catalog", type=CatalogLocation(), metavar="CATALOG")
 @click.option("--json", "as_json", is_flag=True, help="Emit the report as JSON.")
@@ -225,9 +244,16 @@ def main(
 @click.option(
     "--live-base-url",
     metavar="URL",
+    callback=_publish_base,
     default=None,
     help="Publish base URL for a directory. Not needed for a catalog URL, nor when the "
     "root catalog carries an absolute self link.",
+)
+@click.option(
+    "--live-strict",
+    is_flag=True,
+    help="Fail when a file on the publish host does not answer (429, 5xx except 501, or no connection). "
+    "Without this flag, that is a warning for an asset.",
 )
 @click.option(
     "--all",
@@ -254,6 +280,7 @@ def check(  # noqa: PLR0913, PLR0917 - Click passes one argument per CLI option
     deep_raster: bool,
     live: bool | None,
     live_base_url: str | None,
+    live_strict: bool,
     list_all: bool,
     force_summary: bool,
 ) -> None:
@@ -275,10 +302,7 @@ def check(  # noqa: PLR0913, PLR0917 - Click passes one argument per CLI option
         raise click.UsageError("--deep-raster and --no-data ask for opposite things.")
     if data_scope != "all" and isinstance(catalog, str):
         raise click.UsageError("--data-scope local reads the tree on disk; a catalog URL has none.")
-    if live_base_url is not None and isinstance(catalog, str):
-        raise click.UsageError(
-            "--live-base-url is not needed with a catalog URL; the URL is the base."
-        )
+    _check_live_options(catalog, live=live, base_url=live_base_url, strict=live_strict)
     with _trace.span("check"):
         report = validate(
             catalog,
@@ -293,6 +317,7 @@ def check(  # noqa: PLR0913, PLR0917 - Click passes one argument per CLI option
                 deep_raster=deep_raster,
                 live=live,
                 live_base_url=live_base_url,
+                live_strict=live_strict,
             ),
         )
     root = click.get_current_context().find_root().obj or {}
@@ -306,6 +331,8 @@ def check(  # noqa: PLR0913, PLR0917 - Click passes one argument per CLI option
         click.echo(json_module.dumps(output, indent=2))
     else:
         _print_human(report, list_all=list_all, force_summary=force_summary)
+        if report.live is not None:
+            _print_coverage(report.live)
         if show_timings:
             click.echo(_trace.format_timings(_trace.timings()), err=True)
     raise SystemExit(0 if report.passed else 1)
@@ -324,6 +351,17 @@ def _print_human(report: Report, *, list_all: bool = False, force_summary: bool 
         _print_summary(report, note=not force_summary)
     else:
         _print_listing(report)
+
+
+def _print_coverage(live: LiveCoverage) -> None:
+    """One line on what the live pass could say about the declared assets."""
+    fields = ("served", "absent", "denied", "unreachable", "other", "not_probed")
+    counts = ((name.replace("_", " "), getattr(live, name)) for name in fields)
+    shown = ", ".join(f"{count} {name}" for name, count in counts if count) or "none"
+    click.echo(
+        f"Live: {live.declared} asset(s) declared: {shown}."
+        f" Size checked on {live.size_checked}, ranges on {live.range_checked}."
+    )
 
 
 def _echo_document_text(text: str) -> None:

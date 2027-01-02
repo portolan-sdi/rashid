@@ -20,7 +20,6 @@ from rasterio.windows import Window
 from rio_cogeo.cogeo import cog_validate
 
 from rashid_core import _trace
-from rashid_core._href import containment_href
 from rashid_core._media import is_overview_asset
 from rashid_core._stac import (
     SENTINEL_MAGNITUDE,
@@ -31,7 +30,7 @@ from rashid_core._stac import (
 )
 from rashid_core.catalog import Node
 from rashid_core.data._results import DataDefect
-from rashid_core.data.formats._files import AssetFiles
+from rashid_core.data.formats._files import AssetFiles, error_text
 from rashid_core.data.formats.spatial import Geo
 from rashid_core.data.reader import Locator
 from rashid_core.ids import (
@@ -79,7 +78,7 @@ def check_raster(
             DataDefect(
                 DAT_COG,
                 Severity.INFO,
-                f"asset '{key}' could not be read as a raster ({exc})",
+                f"asset '{key}' could not be read as a raster ({error_text(exc, files)})",
                 key,
             )
         ]
@@ -124,7 +123,7 @@ def _check_length(key: str, files: AssetFiles) -> list[DataDefect]:
     except Exception as exc:
         return [
             _length_defect(
-                key, Severity.INFO, f"block index could not be read ({_reason(exc, files)})"
+                key, Severity.INFO, f"block index could not be read ({error_text(exc, files)})"
             )
         ]
     if end is None:  # past the limit, entries remain that may still list a block
@@ -132,7 +131,7 @@ def _check_length(key: str, files: AssetFiles) -> list[DataDefect]:
     try:
         complete = files.reaches(end - 1)
     except OSError as exc:
-        detail = f"last image block could not be read ({_reason(exc, files)})"
+        detail = f"last image block could not be read ({error_text(exc, files)})"
         return [_length_defect(key, Severity.INFO, detail)]
     detail = f"is cut short: the file ends before its last image block, which ends at byte {end}"
     return [] if complete else [_length_defect(key, Severity.ERROR, detail)]
@@ -210,20 +209,11 @@ def _check_empty_index(key: str, src: Any, files: AssetFiles) -> list[DataDefect
         if files.located.is_remote:  # the network can also be the cause
             return [
                 _length_defect(
-                    key, Severity.INFO, f"block index could not be read ({_reason(exc, files)})"
+                    key, Severity.INFO, f"block index could not be read ({error_text(exc, files)})"
                 )
             ]
         return [_length_defect(key, Severity.ERROR, "is cut short: its block index is incomplete")]
     return []
-
-
-def _reason(exc: BaseException, files: AssetFiles) -> str:
-    """What ``exc`` or its cause says, without the query of the asset's URL, which can be secret."""
-    url, text = files.located.source, str(exc.__cause__ or exc)
-    query = url.removeprefix(containment_href(url)) if files.located.is_remote else ""
-    for part in (query, query.rpartition("/")[2]):  # GDAL can name only what follows the last slash
-        text = text.replace(part, "") if part else text
-    return text
 
 
 def _length_defect(key: str, severity: Severity, detail: str) -> DataDefect:
@@ -291,7 +281,7 @@ def _check_class_colors(key: str, asset: dict[str, Any], files: AssetFiles) -> l
             DataDefect(
                 DAT_CLASS_COLORS,
                 Severity.INFO,
-                f"asset '{key}' color table could not be read ({exc})",
+                f"asset '{key}' color table could not be read ({error_text(exc, files)})",
                 key,
             )
         ]
@@ -482,7 +472,7 @@ def _check_cog_stats(key: str, files: AssetFiles) -> list[DataDefect]:
             DataDefect(
                 DAT_COG_STATS,
                 Severity.INFO,
-                f"asset '{key}' band statistics could not be read ({exc})",
+                f"asset '{key}' band statistics could not be read ({error_text(exc, files)})",
                 key,
             )
         ]
@@ -562,7 +552,7 @@ def check_base_pixels(
                 DataDefect(
                     DAT_RASTER_BASE,
                     severity,
-                    f"asset '{key}' {reason} ({_reason(exc, files)})",
+                    f"asset '{key}' {reason} ({error_text(exc, files)})",
                     key,
                 )
             ]
@@ -600,7 +590,7 @@ def _check_coarsest(
     try:
         coarsest = files.overview(len(src.overviews(1)) - 1)
     except RasterioError as exc:
-        reason = f"has a coarsest overview that could not be read ({_reason(exc, files)})"
+        reason = f"has a coarsest overview that could not be read ({error_text(exc, files)})"
         return [DataDefect(DAT_RASTER_BASE, Severity.INFO, f"asset '{key}' {reason}", key)]
     empty: list[int] = []
     constant: list[int] = []
@@ -621,7 +611,7 @@ def _check_coarsest(
                 with files.overview(0) if wraps else contextlib.nullcontext(coarsest) as overview:
                     shown = _shown(overview, band, pixels.first, check_ended)
             except RasterioError as exc:
-                unread[band] = _reason(exc, files)
+                unread[band] = error_text(exc, files)
                 continue
             if pixels.first is None and shown.first is not None:
                 empty.append(band)

@@ -5,9 +5,12 @@ from __future__ import annotations
 from pathlib import Path, PurePosixPath
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from rashid_core._href import (
     crawl_prefix,
+    href_host,
     is_absolute_href,
     is_catalog_url,
     is_https_href,
@@ -15,6 +18,7 @@ from rashid_core._href import (
     location_key,
     normalize_live_base,
     object_location,
+    redirect_url,
     relative_path,
     resolve_live_base,
     safe_crawl_path,
@@ -368,3 +372,170 @@ def test_wire_url_maps_an_iri_query_and_fragment_to_utf8() -> None:
     assert wire_url("https://h/", "東.parquet?name=東&x=%20#東") == (
         "https://h/%E6%9D%B1.parquet?name=%E6%9D%B1&x=%20#%E6%9D%B1"
     )
+
+
+# --- redirects and authorities ---------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("location", "target"),
+    [
+        ("a//b", "https://h/d/a//b"),
+        ("/a//b", "https://h/a//b"),
+        ("./a//b/../c", "https://h/d/a//c"),
+        ("../x", "https://h/x"),
+        ("../../x", "https://h/x"),
+        ("a//", "https://h/d/a//"),
+        ("..", "https://h/"),
+        ("", "https://h/d/e?q=1"),
+        ("?p=//x/../y", "https://h/d/e?p=//x/../y"),
+        ("x?", "https://h/d/x?"),
+        ("//other/a//b", "https://other/a//b"),
+        ("https://other/a//b", "https://other/a//b"),
+        ("//other/a/../b//c", "https://other/b//c"),
+        ("https://other", "https://other"),
+        ("https:///cdn.example/file", "https://cdn.example/file"),
+        ("https:x", "https://h/d/x"),
+        ("2026-01-01T12:00:00Z.parquet", "https://h/d/2026-01-01T12:00:00Z.parquet"),
+        ("x y", "https://h/d/x%20y"),
+    ],
+)
+def test_a_redirect_keeps_every_segment_of_its_location(location: str, target: str) -> None:
+    assert redirect_url("https://h/d/e?q=1", location) == target
+
+
+_SEGMENTS = st.lists(st.sampled_from(["", "", "a", "b.c", "%2F", "..x"]), min_size=1, max_size=6)
+
+
+@given(segments=_SEGMENTS, rooted=st.booleans(), climb=st.integers(0, 3))
+def test_a_relative_redirect_differs_from_its_location_by_dots_alone(
+    segments: list[str], *, rooted: bool, climb: int
+) -> None:
+    """A climb drops one directory each time, and nothing else of the path changes."""
+    path = "/".join(["x", *segments])
+    base = ["d", "e"][: max(0, 2 - climb)]
+    location = ("/" if rooted else "../" * climb) + path
+    expected = "/".join([] if rooted else base)
+    assert (
+        redirect_url("https://h/d/e/f", location)
+        == f"https://h/{expected}{'/' if expected else ''}{path}"
+    )
+
+
+@given(
+    port=st.integers(1, 65535),
+    zeros=st.integers(0, 3),
+    host=st.sampled_from(["h.org", "H.ORG", "[::1]", "u:1@h.org"]),
+)
+def test_one_port_has_one_authority(port: int, zeros: int, host: str) -> None:
+    spelled = f"https://{host}:{'0' * zeros}{port}/x"
+    plain = host.lower()
+    bare = plain.rpartition("@")[2]  # a host has no user
+    assert href_host(spelled) == (bare if port == 443 else f"{bare}:{port}")
+
+
+@pytest.mark.parametrize("host", ["h.org", "[::1]", "u:1@h.org"])
+def test_an_empty_port_is_the_default_port(host: str) -> None:
+    assert href_host(f"https://{host}:/x") == host.rpartition("@")[2]
+
+
+@pytest.mark.parametrize("authority", ["h:99999", "h:port"])
+def test_an_invalid_port_stays_as_written(authority: str) -> None:
+    assert href_host(f"https://{authority}/x") == authority
+
+
+@pytest.mark.parametrize(
+    ("location", "target"),
+    [("", "a//../b?"), ("#x", "a//../b?#x"), ("?y", "a//../b?y")],
+)
+def test_a_reference_without_a_path_keeps_the_base_path(location: str, target: str) -> None:
+    assert redirect_url("https://h.example/a//../b?", location) == f"https://h.example/{target}"
+
+
+@pytest.mark.parametrize("claimed", ["https://h.example:99999/c/", "https://h.example:x/c/"])
+def test_a_self_link_with_a_bad_port_gives_no_base(claimed: str) -> None:
+    assert resolve_live_base(None, None, claimed) == (None, False)
+
+
+@pytest.mark.parametrize(
+    ("location", "target"),
+    [
+        ("%2e%2E/x", "https://h.example/x"),
+        (".%2e/x%2ey", "https://h.example/x%2ey"),
+        ("%2e", "https://h.example/d/"),
+        ("\\\\cdn.example\\file?a\\b", "https://cdn.example/file?a\\b"),
+    ],
+)
+def test_a_redirect_is_read_as_a_browser_reads_it(location: str, target: str) -> None:
+    assert redirect_url("https://h.example/d/e", location) == target
+
+
+def test_a_crawled_base_with_a_space_is_a_base() -> None:
+    crawled = "https://pub.example/my catalog/"  # the transport encodes the space
+    assert resolve_live_base(None, crawled, None) == (crawled, True)
+
+
+@pytest.mark.parametrize("host", ["bad host", "a<b", "", ":443", "h:port"])
+def test_a_publish_base_needs_a_host_that_a_url_can_name(host: str) -> None:
+    with pytest.raises(ValueError, match="live base_url must be an https URL"):
+        normalize_live_base(f"https://{host}/c/")
+
+
+def test_an_escaped_slash_does_not_change_how_a_path_compares() -> None:
+    """Such a path stays encoded, and a raw character in it is its own escape."""
+    raw, escaped = (f"https://pub.example/{name}%2Fv/x" for name in ("東", "%E6%9D%B1"))
+    assert object_location(raw) == object_location(escaped)
+
+
+@pytest.mark.parametrize(
+    ("raw", "escaped"),
+    [
+        ("https://h/x?v=\u6771", "https://h/x?v=%E6%9D%B1"),
+        ("https://h/my catalog%2Fv/x", "https://h/my%20catalog%2Fv/x"),
+    ],
+)
+def test_a_location_is_compared_as_the_request_sends_it(raw: str, escaped: str) -> None:
+    assert object_location(raw) == object_location(escaped) is not None
+
+
+def test_a_url_that_no_request_can_hold_has_no_location() -> None:
+    assert object_location("https://h/\ud800.json?v=1") is None
+
+
+def test_a_fragment_that_no_url_can_hold_does_not_hide_the_file() -> None:
+    assert object_location("https://h/x#\ud800") == object_location("https://h/x")
+
+
+def test_a_publish_base_needs_a_path_that_a_url_can_hold() -> None:
+    with pytest.raises(ValueError, match="live base_url must be"):
+        normalize_live_base("https://h/\ud800/")
+
+
+@pytest.mark.parametrize(
+    ("host", "ascii_host"),
+    [
+        ("münchen.example", "xn--mnchen-3ya.example"),
+        ("MÜNCHEN.Example:443", "xn--mnchen-3ya.example"),
+        ("mu\u0308nchen.example", "xn--mnchen-3ya.example"),
+        ("www.straße.example:8443", "www.xn--strae-oqa.example:8443"),
+        ("\uff48.example", "h.example"),
+        ("münchen\u3002example", "xn--mnchen-3ya.example"),
+        ("\uff3b.example", "\uff3b.example"),
+        ("\u039f\u0394\u039f\u03a3-1.example", "xn---1-k9b7bby.example"),
+        (".".join(["u\u0308" * 45] * 3), ".".join(["xn--tda" + "a" * 44] * 3)),
+        ("XN--MNCHEN-3YA.example", "xn--mnchen-3ya.example"),
+        ("[::1]:8443", "[::1]:8443"),
+    ],
+)
+def test_both_spellings_of_an_international_host_are_one_host(host: str, ascii_host: str) -> None:
+    url = f"https://{host}/a"
+    assert href_host(url) == ascii_host
+    assert object_location(url) == object_location(f"https://{ascii_host}/a")
+    assert live_host_href("", url, f"https://{ascii_host}/") == url
+    assert href_host(split_catalog_url(url)[0]) == ascii_host
+
+
+@given(st.text(max_size=80))
+def test_any_host_gets_one_stable_spelling(host: str) -> None:
+    once = href_host(f"https://{host}/")
+    assert href_host(f"https://{once}/") == once

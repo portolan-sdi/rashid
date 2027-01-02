@@ -42,6 +42,7 @@ class Route:
     latency: float = 0.0
     fail_first: int = 0
     fail_agent: str = ""
+    with_origin: Route | None = None  # the answer to a request that has an Origin header
     echo_origin: bool = False  # answer the request's own Origin in Access-Control-Allow-Origin
 
 
@@ -63,6 +64,7 @@ class HttpsServer:
         self.seen: list[Seen] = []
         self.base = ""
         self.ca_pem = b""
+        self.http_1_0 = False  # answer as a server that speaks only HTTP/1.0
         self.in_flight = 0
         self.peak_in_flight = 0
         self.counted: Callable[[str], bool] = lambda _path: True
@@ -115,11 +117,31 @@ class _Handler(BaseHTTPRequestHandler):
         if params.get("list-type") == ["2"] and path in self.state.buckets:
             return Route(body=_list_bucket(self.state.buckets[path], params))
         by_method = self.state.routes.get(f"{self.command} {self.path}")
-        return by_method or self.state.routes.get(self.path, Route(status=404))
+        route = by_method or self.state.routes.get(
+            self.path, Route(status=404, headers={"Access-Control-Allow-Origin": "*"})
+        )
+        return (self.headers.get("Origin") and route.with_origin) or route
 
     def _headers_of(self, route: Route) -> dict[str, str]:
         origin = self.headers.get("Origin") if route.echo_origin else None
         return {**route.headers, **({"Access-Control-Allow-Origin": origin} if origin else {})}
+
+    def _select(self, route: Route, headers: dict[str, str]) -> tuple[bytes, int]:
+        """The bytes and status for the conditional and range headers; adds ``Content-Range``."""
+        body, size = route.body, len(route.body)
+        if headers.get("ETag", "") == self.headers.get("If-None-Match"):
+            return b"", 304
+        byte_range = self.headers.get("Range")
+        if not byte_range or not route.honor_range or self.command != "GET":
+            return body, 200
+        first, last = byte_range.removeprefix("bytes=").split("-")
+        start = int(first) if first else max(size - int(last), 0)
+        end = min(int(last), size - 1) if first and last else size - 1
+        if start > end:
+            headers["Content-Range"] = f"bytes */{size}"
+            return b"", 416
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+        return body[start : end + 1], 206
 
     def _respond(self, send_body: bool) -> None:
         self.state.seen.append(
@@ -132,14 +154,9 @@ class _Handler(BaseHTTPRequestHandler):
         if self.state.take_failure(route, self.headers.get("User-Agent", "")):
             body, status = b"", 503
         headers = self._headers_of(route)
-        byte_range = self.headers.get("Range")
-        if byte_range and route.honor_range and status == 200:
-            first, last = byte_range.removeprefix("bytes=").split("-")
-            start, end = int(first), min(int(last), len(body) - 1)
-            total = len(body)
-            served = f"{start}-{end}" if start < total else "*"
-            headers["Content-Range"] = f"bytes {served}/{total}"
-            body, status = body[start : end + 1], 206 if start < total else 416
+        if status == 200:
+            body, status = self._select(route, headers)
+        self.protocol_version = "HTTP/1.0" if self.state.http_1_0 else "HTTP/1.1"
         self.send_response(status)
         for name, value in headers.items():
             self.send_header(name, value)

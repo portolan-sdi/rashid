@@ -26,6 +26,7 @@ from rashid_core.ids import (
     LIV_SELF_BASE,
     LIV_UNAVAILABLE,
 )
+from rashid_core.live import ProbeResponse
 from rashid_core.model import Severity
 from rashid_core.remote import (
     Crawl,
@@ -834,6 +835,65 @@ def test_cli_rejects_http_with_a_clear_message() -> None:
     result = CliRunner().invoke(main, ["check", "http://h/cat"])
     assert result.exit_code == 2
     assert "only https" in result.output
+
+
+@pytest.mark.parametrize(
+    "base",
+    [
+        "http://pub.example/",
+        "pub.example",
+        "https://",
+        "https://[",
+        "https://:443/",
+        "https://pub.example:99999/",
+        "https://pub.example/c/#v",
+        "https://pub.example/c?v=1",
+    ],
+)
+@pytest.mark.parametrize("live", ["--live", "--no-live"])
+def test_cli_refuses_a_live_base_url_that_is_not_https(
+    tmp_path: Path, base: str, live: str
+) -> None:
+    result = CliRunner().invoke(main, ["check", str(tmp_path), live, "--live-base-url", base])
+    assert result.exit_code == 2
+    assert "must be an https URL" in result.output
+
+
+@pytest.mark.parametrize("live", [[], ["--no-live"]])
+def test_cli_refuses_live_strict_without_the_live_pass(tmp_path: Path, live: list[str]) -> None:
+    result = CliRunner().invoke(main, ["check", str(tmp_path), "--live-strict", *live])
+    assert result.exit_code == 2
+    assert "pass --live" in result.output
+
+
+def test_live_strict_fails_the_run_for_a_host_that_does_not_answer(
+    catalog: CatalogBuilder,
+) -> None:
+    """A closed port is enough to fail."""
+    root = str(catalog.write())
+    options = ["--live", "--live-base-url", "https://127.0.0.1:9/", "--no-data"]
+    codes = [
+        CliRunner().invoke(main, ["check", root, *options, *flag]).exit_code
+        for flag in ([], ["--live-strict"])
+    ]
+    assert codes == [0, 1]
+
+
+def test_live_strict_needs_no_live_flag_with_a_url(
+    catalog: CatalogBuilder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class _Down(FakeProber):
+        def get_range(self, url: str) -> ProbeResponse:
+            raise OSError("connection reset")
+
+    root = catalog.write()
+    monkeypatch.setattr(remote_mod, "_StoreFetcher", lambda: DirFetcher(root))
+    monkeypatch.setattr("rashid_core.live._DefaultProber", _Down)
+
+    def run(*flags: str) -> int:
+        return CliRunner().invoke(main, ["check", _ROOT_URL, "--no-data", *flags]).exit_code
+
+    assert [run(), run("--live-strict"), run("--live-strict", "--no-live")] == [0, 1, 2]
 
 
 def test_cli_refuses_live_base_url_with_a_url() -> None:

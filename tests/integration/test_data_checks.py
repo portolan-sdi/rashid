@@ -11,15 +11,24 @@ import struct
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
+from typing import Any
+from unittest import mock
 
 import pytest
 
+from rashid_core import validate_data
+from rashid_core._media import COG_MEDIA_TYPE
+from rashid_core.catalog import CatalogGraph
+from tests.conftest import CatalogBuilder
+
 pytest.importorskip("pyarrow")
 pytest.importorskip("pyproj")
+pytest.importorskip("rasterio")
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 from pyproj import CRS, Transformer
+from rasterio.errors import RasterioIOError
 
 from rashid_core import _trace
 from rashid_core._stac import is_source_asset
@@ -473,6 +482,52 @@ def test_check_raster_reader_error_is_info() -> None:
     defects = raster.check_raster("data", {}, located, AssetFiles(located))
     assert [d.rule_id for d in defects] == [DAT_COG]
     assert defects[0].severity is Severity.INFO
+
+
+@pytest.mark.parametrize("query", ["?sig=secret", "?sig=abc/secret"])
+@pytest.mark.parametrize("named", ["url", "last part"])
+def test_a_raster_error_does_not_show_the_signature_of_the_url(
+    monkeypatch: pytest.MonkeyPatch, query: str, named: str
+) -> None:
+    """GDAL names the whole URL in some errors and what follows its last slash in others."""
+    located = Locator(is_remote=True, source=f"https://data.example.com/a.tif{query}")
+    path = located.gdal_path() if named == "url" else located.source.rpartition("/")[2]
+    error = RasterioIOError(f"'{path}' not recognized, band 1: IReadBlock failed")
+    fails = mock.Mock(side_effect=error)
+    monkeypatch.setattr(raster, "cog_validate", fails)
+    unread = raster.check_raster("data", {}, located, AssetFiles(located))
+    monkeypatch.setattr(raster, "cog_validate", lambda *_args, **_kwargs: (True, [], []))
+    monkeypatch.setattr(AssetFiles, "raster", fails)
+    asset = {"classification:classes": [{"value": 1, "color_hint": "FF0000"}]}
+    found = [
+        d.message for d in unread + raster.check_raster("data", asset, located, AssetFiles(located))
+    ]
+    for what in ("as a raster", "band statistics", "color table"):
+        assert any(what in message and "IReadBlock" in message for message in found)
+    assert not any("secret" in message for message in found)
+
+
+@pytest.mark.parametrize("alternate", [False, True])
+@pytest.mark.parametrize("named", ["https://data.example.com/a.tif?sig=secret", "a.tif?sig=secret"])
+def test_an_error_of_one_asset_does_not_show_the_signature_of_its_url(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, named: str, *, alternate: bool
+) -> None:
+    """The spatial check, and the warning for an asset whose checks raise, name no secret."""
+    signed = "https://data.example.com/a.tif?sig=secret"
+    asset: dict[str, Any] = {"href": signed, "type": COG_MEDIA_TYPE}
+    if alternate:
+        asset.update(href="s3://bucket/a.tif", alternate={"https": {"href": signed}})
+    catalog = CatalogBuilder(tmp_path)
+    catalog.collection("t", assets={"data": asset})
+    graph = CatalogGraph.load(catalog.write())
+    error = RasterioIOError(f"{named}: 403")
+    monkeypatch.setattr(raster, "cog_validate", lambda *_args, **_kwargs: (True, [], []))
+    for owner, name in ((AssetFiles, "raster"), (checks, "_check_consistency")):
+        with monkeypatch.context() as patch:
+            patch.setattr(owner, name, mock.Mock(side_effect=error))
+            found = [f.message for f in validate_data(graph) if "403" in f.message]
+        assert found
+        assert not any("secret" in message for message in found)
 
 
 def test_geo_from_parquet_without_geo_metadata(tmp_path: Path) -> None:

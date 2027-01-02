@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from pathlib import PurePosixPath
 from typing import Any, Literal
+from urllib.parse import unquote
 
 from rashid_core._href import split_href
 from rashid_core._stac import assets_of, is_source_asset, roles_of
@@ -10,6 +12,7 @@ from rashid_core.catalog import Node
 
 PMTILES_MEDIA_TYPE = "application/vnd.pmtiles"
 PARQUET_MEDIA_TYPE = "application/vnd.apache.parquet"
+STYLE_MEDIA_TYPE = "application/vnd.mapbox.style+json"
 COPC_MEDIA_TYPE = "application/vnd.laszip+copc"
 # incubating/zarr.md, Access: a Zarr store asset has this media type with a version parameter,
 # and MAY add more such as `profile=multiscales`. PTL-ZAR-004 judges the whole declaration.
@@ -69,6 +72,78 @@ def media_base_type(value: object) -> str:
     if not isinstance(value, str):
         return ""
     return value.split(";", 1)[0].strip().lower()
+
+
+# Names that servers use for one format, beside the JSON, XML, and plain-text families.
+_SAME_FORMAT = (
+    frozenset({PARQUET_MEDIA_TYPE, "application/parquet", "application/x-parquet"}),
+    frozenset({"application/zip", "application/x-zip", "application/x-zip-compressed"}),
+    frozenset({"application/gzip", "application/x-gzip"}),
+    frozenset({"image/jpeg", "image/jpg"}),
+    frozenset({_TIFF_MEDIA_TYPE, "image/tif"}),
+    frozenset({"image/png", "image/x-png"}),
+    frozenset({"text/csv", "application/csv"}),
+    frozenset({"text/markdown", "text/x-markdown"}),
+)
+
+
+def _structured_syntax(base: str) -> str | None:
+    """``json`` or ``xml`` for a base type of that syntax, by its name or its ``+`` suffix."""
+    syntax = base.rpartition("/")[2].rpartition("+")[2]
+    return syntax if syntax in ("json", "xml") else None
+
+
+def names_a_format(value: object) -> bool:
+    """Whether a media type says more than that the file holds bytes."""
+    return media_base_type(value) not in _UNTYPED
+
+
+def serves_declared_type(declared: object, served: str) -> bool:
+    """Whether a Content-Type names the declared format; parameters such as the charset do not count.
+
+    True as well when either side names no format. ``text/plain`` shows any text file as its text.
+    """
+    wanted, given = media_base_type(declared), media_base_type(served)
+    if wanted in _UNTYPED or not given or wanted == given:
+        return True
+    if given == "text/plain" and wanted.startswith("text/"):
+        return True
+    if given == "application/xhtml+xml":  # a page, and no other XML format
+        return wanted.endswith("/xml")
+    family = _structured_syntax(wanted)
+    if family is not None and family == _structured_syntax(given):
+        return True
+    return any({wanted, given} <= names for names in _SAME_FORMAT)
+
+
+# The type of each filename suffix that stands for one format.
+_SUFFIX_TYPES = {
+    ".md": "text/markdown",
+    ".json": "application/json",
+    ".geojson": "application/geo+json",
+    ".csv": "text/csv",
+    ".parquet": PARQUET_MEDIA_TYPE,
+    ".pmtiles": PMTILES_MEDIA_TYPE,
+    ".tif": _TIFF_MEDIA_TYPE,
+    ".tiff": _TIFF_MEDIA_TYPE,
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+}
+
+
+def suffix_media_type(href: str) -> str | None:
+    """The type that the filename suffix of ``href`` stands for; None when it stands for none.
+
+    A query can choose what the server sends, so its href has no suffix.
+    """
+    parsed = split_href(href)
+    if parsed is None or parsed.scheme == "data" or "?" in href.partition("#")[0]:
+        return None
+    name = unquote(parsed.path.rpartition("/")[2])
+    # An escaped slash at the end names a directory, as a plain one does.
+    return None if name.endswith("/") else _SUFFIX_TYPES.get(PurePosixPath(name).suffix.lower())
 
 
 def names_a_zarr_store(value: object) -> bool:
@@ -133,7 +208,9 @@ def is_raster_data_asset(asset: dict[str, Any]) -> bool:
     if not isinstance(href, str):
         return False
     parsed = split_href(href)
-    return parsed is not None and parsed.path.lower().endswith(TIFF_SUFFIXES)
+    if parsed is None or parsed.scheme == "data":  # a data URL holds the file, and no name
+        return False
+    return unquote(parsed.path).lower().endswith(TIFF_SUFFIXES)
 
 
 def is_overview_asset(asset: dict[str, Any]) -> bool:

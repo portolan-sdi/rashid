@@ -14,6 +14,7 @@ from typing import Any
 import rasterio
 
 from rashid_core import _trace
+from rashid_core._href import shown_url
 from rashid_core._media import is_zarr_store_asset
 from rashid_core._stac import (
     asset_refers_to_self,
@@ -24,8 +25,13 @@ from rashid_core._stac import (
 )
 from rashid_core.catalog import CatalogGraph, Node
 from rashid_core.data._results import DataDefect, DataResults
-from rashid_core.data.checks import check_asset, check_collection_column_descriptions, unchecked
-from rashid_core.data.formats._files import AssetFiles
+from rashid_core.data.checks import (
+    asset_error,
+    check_asset,
+    check_collection_column_descriptions,
+    unchecked,
+)
+from rashid_core.data.formats._files import AssetFiles, error_text
 from rashid_core.data.formats.columns import DeclaredColumns
 from rashid_core.data.formats.geoparquet import (
     check_geoparquet,
@@ -110,7 +116,7 @@ def check_node(
             continue  # PTL-AST-001 reports a missing href
         if asset_refers_to_self(node, declared, graph):
             continue  # PTL-AST-003 requires both file metadata fields to be absent
-        log.debug("data: %s asset %r: %s", node.path, key, declared)
+        log.debug("data: %s asset %r: %s", node.path, key, shown_url(declared))
         with _trace.span("data.asset"):
             defects: list[DataDefect] = []
             try:
@@ -119,7 +125,7 @@ def check_node(
                 )
             except Exception as exc:  # one odd asset must not hide the others' findings
                 actual, complete = None, not _has_bounds(asset)
-                defects.append(unchecked(f"asset '{key}'", key, exc))
+                defects.append(unchecked(f"asset '{key}'", key, asset_error(exc, asset)))
             results.extend(defects)
             extent_complete = extent_complete and complete
             if actual is not None:
@@ -202,7 +208,7 @@ def _check_consistency(
     try:
         geo = _extract_geo(expected, files)
     except Exception as exc:  # unreadable header is advisory, not fatal
-        return [unreadable_spatial_metadata(key, exc)], None, False
+        return [unreadable_spatial_metadata(key, error_text(exc, files))], None, False
     if geo is None:
         return [], None, expected == "parquet"
 

@@ -28,6 +28,7 @@ from rashid_core.ids import (
     LIV_CORS_ORIGIN,
     LIV_CORS_PREFLIGHT,
     LIV_HEAD_LENGTH,
+    LIV_HTTP_VERSION,
     LIV_LINK_TARGET,
     LIV_NOT_SERVED,
     LIV_OFF_HTTPS,
@@ -36,10 +37,10 @@ from rashid_core.ids import (
     LIV_UNAVAILABLE,
     ZAR_CORS,
 )
-from rashid_core.live import ProbeResponse, _DefaultProber
+from rashid_core.live import _MAX_ZARR_PROBES, ProbeResponse, _DefaultProber
 from rashid_core.model import Severity
 from tests._https import HttpsServer, Route
-from tests.conftest import VALID_MULTIHASH, CatalogBuilder, mutate_json
+from tests.conftest import VALID_MULTIHASH, CatalogBuilder, default_asset, mutate_json
 
 pytestmark = pytest.mark.unit
 
@@ -486,6 +487,7 @@ def test_disabling_every_live_check_skips_pass(catalog: CatalogBuilder) -> None:
             {
                 LIV_RANGE,
                 LIV_HEAD_LENGTH,
+                LIV_HTTP_VERSION,
                 LIV_CORS_ORIGIN,
                 LIV_CORS_EXPOSE,
                 LIV_CORS_PREFLIGHT,
@@ -598,6 +600,16 @@ def test_relative_hrefs_probe_the_publish_host_only(catalog: CatalogBuilder) -> 
     validate_live(graph, prober, base_url="https://data.example.org/cat")
     hosts = {u.split("/")[2] for u in prober.range_calls}
     assert hosts == {"data.example.org"}
+
+
+def test_the_metadata_rules_know_the_live_base_url(catalog: CatalogBuilder) -> None:
+    catalog.collection(
+        "roads",
+        assets={"me": {**default_asset(), "href": "https://pub.example/c/roads/collection.json"}},
+    )
+    options = ValidationOptions(data=False, live_base_url="https://pub.example/c")
+    report = validate(catalog.write(), options=options)
+    assert "self-referencing" in " ".join(f.message for f in report.findings)
 
 
 def test_runner_threads_live_base_url(catalog: CatalogBuilder) -> None:
@@ -724,8 +736,8 @@ def test_root_link_from_every_object_is_probed_once(catalog: CatalogBuilder) -> 
     assert prober.head_calls.count(f"{_BASE}/catalog.json") == 1
 
 
-def test_link_on_another_host_is_not_probed(catalog: CatalogBuilder) -> None:
-    # PORTO-CORE-073: the publish host is probed, upstream servers are not.
+def test_link_on_another_host_is_not_judged_by_the_publish_rules(catalog: CatalogBuilder) -> None:
+    # PORTO-CORE-073: the publish host must serve its links, an upstream server need not.
     catalog.collection(
         "roads",
         links=[
@@ -1156,7 +1168,7 @@ def _record(monkeypatch: pytest.MonkeyPatch, probe: str) -> Request:
     """Run one probe kind against a recording opener and return its Request."""
     requests: list[Request] = []
     monkeypatch.setattr(_store._probe_opener(), "open", _recorder(requests))
-    monkeypatch.setattr(_store, "head_size", _store_fails)
+    monkeypatch.setattr(_store, "head", _store_fails)
     getattr(_DefaultProber(), probe)(_URL)
     (request,) = requests
     return request
@@ -1226,7 +1238,7 @@ def test_default_head_falls_back_to_urllib(
         raise failure
 
     requests: list[Request] = []
-    monkeypatch.setattr(_store, "head_size", fail)
+    monkeypatch.setattr(_store, "head", fail)
     monkeypatch.setattr(_store._probe_opener(), "open", _recorder(requests))
 
     response = _DefaultProber().head(_URL)
@@ -1236,25 +1248,30 @@ def test_default_head_falls_back_to_urllib(
     assert request.get_method() == "HEAD"
 
 
-def test_default_head_does_not_ask_a_dead_host_twice(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A transport failure has no answer to read again; urllib would only wait again."""
+def test_default_head_asks_a_dead_host_once_more(monkeypatch: pytest.MonkeyPatch) -> None:
+    """obstore does not say which host of a redirect failed, so urllib asks once, without a retry."""
     dead = _store.StoreError("HEAD https://data.example.org/x: error sending request")
 
     def fail(url: str) -> int:  # noqa: ARG001 - replacement HEAD probe accepts a URL
         raise dead
 
     requests: list[Request] = []
-    monkeypatch.setattr(_store, "head_size", fail)
-    monkeypatch.setattr(_store._probe_opener(), "open", _recorder(requests))
+
+    def refuse(request: Request, *, timeout: float) -> None:  # noqa: ARG001 - network opener signature
+        requests.append(request)
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(_store, "head", fail)
+    monkeypatch.setattr(_store._probe_opener(), "open", refuse)
 
     with pytest.raises(_store.StoreError, match="error sending request") as raised:
         _DefaultProber().head(_URL)
     assert raised.value is dead
-    assert requests == []
+    assert len(requests) == 1
 
 
 def test_default_head_reports_a_dead_host_once(catalog: CatalogBuilder) -> None:
-    """The real prober against a closed port: one PTL-LIV-000, no urllib retry."""
+    """The real prober against a closed port: one PTL-LIV-000."""
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
@@ -1281,7 +1298,7 @@ def test_default_head_reports_a_dead_host_once(catalog: CatalogBuilder) -> None:
 
 
 def test_parallel_heads_report_a_failure_in_order(catalog: CatalogBuilder) -> None:
-    """A failure mid-batch is the host's failure only when the checks reach it."""
+    """A failure mid-batch is reported once, in its place, and hides no answer of the batch."""
     catalog.collection(
         "roads",
         assets={f"a{n}": _remote_asset(f"https://data.example.org/{n}.parquet") for n in range(6)},
@@ -1294,12 +1311,13 @@ def test_parallel_heads_report_a_failure_in_order(catalog: CatalogBuilder) -> No
             self.head_calls.append(url)
             if url == broken:
                 raise OSError("reset by peer")
-            return _good_head("999")  # every earlier asset mismatches file:size
+            return _good_head("999")  # every other asset mismatches file:size
 
     findings = validate_live(graph, BrokenProber())
 
-    assert _ids(findings) == [LIV_HEAD_LENGTH] * 3 + [LIV_UNAVAILABLE]
-    assert [f.json_pointer for f in findings[:3]] == ["/assets/a0", "/assets/a1", "/assets/a2"]
+    assert _ids(findings) == [*[LIV_HEAD_LENGTH] * 3, LIV_UNAVAILABLE, *[LIV_HEAD_LENGTH] * 2]
+    pointers = [f.json_pointer for f in findings if f.rule_id == LIV_HEAD_LENGTH]
+    assert pointers == [f"/assets/a{n}" for n in (0, 1, 2, 4, 5)]
     assert "reset by peer" in findings[3].message
 
 
@@ -2039,13 +2057,18 @@ def test_a_failed_connection_of_a_whole_file_keeps_the_range_refusal(
 
 
 @pytest.mark.parametrize(
-    ("dropped", "status", "refused"),
-    [("GET", 206, True), ("OPTIONS", 200, True), ("OPTIONS", 206, False)],
+    ("dropped", "status", "host_rules"),
+    [
+        ("GET", 206, [LIV_RANGE]),
+        ("OPTIONS", 200, [LIV_RANGE, LIV_CORS_ORIGIN]),
+        ("OPTIONS", 206, []),
+        ("OPTIONS", 403, [LIV_UNAVAILABLE]),
+    ],
 )
 def test_a_range_refusal_falls_once_another_file_serves_a_range(
-    catalog: CatalogBuilder, dropped: str, status: int, *, refused: bool
+    catalog: CatalogBuilder, dropped: str, status: int, host_rules: list[str]
 ) -> None:
-    """The second file settles it only when a 206 came back before the connection failed."""
+    """The second file settles it by its GET alone, whatever becomes of its preflight."""
     graph, first, second = _two_assets(catalog)
 
     class _Drops(_AnswerProber):
@@ -2059,8 +2082,10 @@ def test_a_range_refusal_falls_once_another_file_serves_a_range(
 
     gets = {first: 503} if status == 206 else {first: 503, second: status}
     findings = validate_live(graph, _Drops({}, gets=gets))
-    refusal = [LIV_RANGE] if refused else []
-    assert _ids(findings) == [LIV_UNAVAILABLE, *refusal, LIV_UNAVAILABLE]
+    refusal = [LIV_RANGE] if status == 403 else []  # a denied GET does not settle it
+    assert sorted(_ids(findings)) == sorted(
+        [LIV_UNAVAILABLE, *host_rules, LIV_UNAVAILABLE, *refusal]
+    )
 
 
 def test_a_failed_head_of_another_asset_keeps_the_range_refusal(catalog: CatalogBuilder) -> None:
@@ -2342,7 +2367,7 @@ def test_the_store_probes_are_capped_per_run(catalog: CatalogBuilder) -> None:
     assert len(probes) == live_mod._MAX_ZARR_PROBES
     capped = [f for f in findings if f.rule_id == ZAR_CORS]
     assert [f.severity for f in capped] == [Severity.INFO]
-    assert "were not checked" in capped[0].message
+    assert "the limit left out 5 store(s)" in capped[0].message
 
 
 # --- CORS origin (PORTO-CORE-086) ------------------------------------------
@@ -2463,7 +2488,7 @@ def test_an_s3_href_without_an_https_alternate_is_listed_once(catalog: CatalogBu
     notes = [f for f in findings if f.severity is Severity.INFO]
     assert len(notes) == 1
     assert notes[0].rule_id == LIV_UNAVAILABLE
-    assert "2 asset(s) not probed" in notes[0].message
+    assert "2 asset(s) or link(s) not probed" in notes[0].message
     assert "#/assets/data" in notes[0].message
     assert "#/assets/copy" in notes[0].message
 
@@ -2567,3 +2592,184 @@ def test_an_alternate_off_the_publish_host_is_listed_as_not_probed(
 def test_tests_without_the_network_marker_cannot_resolve_other_hosts() -> None:
     with pytest.raises(OSError, match="reached the network"):
         socket.getaddrinfo("example.com", 443)
+
+
+def test_two_spellings_of_one_link_are_asked_and_reported_once(catalog: CatalogBuilder) -> None:
+    """The port, the case of the host, and a fragment name no other file; the path and query do."""
+    missing = [
+        "https://data.example.org:8443/x",
+        " HTT\tPS://DATA.example.org:08443/x#part",
+        "https://data.example.org:8443/X",
+        "https://data.example.org:8443/x?v=1",
+    ]
+    catalog.collection("roads", links=[{"rel": "about", "href": href} for href in missing])
+
+    class _Missing(FakeProber):
+        def head(self, url: str) -> ProbeResponse:
+            self.head_calls.append(url)
+            return ProbeResponse(404 if "/x" in url.lower() else 200, {})
+
+    prober = _Missing()
+    graph = CatalogGraph.load(catalog.write())
+    findings = validate_live(graph, prober, base_url="https://data.example.org:08443/")
+
+    asked = sorted(url for url in prober.head_calls if "/x" in url.lower())
+    host = "https://data.example.org:8443"
+    assert asked == [f"{host}/X", f"{host}/x", f"{host}/x?v=1"]
+    assert sum(f.rule_id == LIV_LINK_TARGET and "/x" in f.message.lower() for f in findings) == 3
+
+
+@pytest.mark.parametrize("answer", [503, None, "moved", "blocked"])
+@pytest.mark.parametrize("host", ["data.example.org", "upstream.example"])
+@pytest.mark.parametrize("strict", [False, True])
+def test_strict_covers_the_metadata_of_a_zarr_store_on_the_publish_host(
+    catalog: CatalogBuilder, answer: object, host: str, *, strict: bool
+) -> None:
+    class _NoStore(FakeProber):
+        def get_range(self, url: str) -> ProbeResponse:
+            if not url.endswith("zarr.json"):
+                return super().get_range(url)
+            if answer is None:
+                raise OSError("connection reset")
+            headers = {"access-control-allow-origin": "*"}
+            if answer == "moved":
+                return ProbeResponse(302, headers, failed="https://cdn.example/x, which failed")
+            hop = ProbeResponse(302, {}, url=url)
+            return ProbeResponse(503, headers, redirects=(hop,) if answer == "blocked" else ())
+
+    graph = _graph_with_store(catalog, f"https://{host}/z.zarr")
+    findings = validate_live(graph, _NoStore(), base_url=_BASE, strict=strict)
+
+    errors = [f.rule_id for f in findings if f.severity is Severity.ERROR]
+    assert errors == ([LIV_UNAVAILABLE] if strict and host in _BASE else [])
+    assert [f.severity for f in findings if f.rule_id == ZAR_CORS] == [
+        Severity.WARNING if answer == "blocked" else Severity.INFO
+    ]
+
+
+def test_a_store_with_an_https_alternate_on_another_host_is_not_listed_as_unprobed(
+    catalog: CatalogBuilder,
+) -> None:
+    other = {"https": {"href": "https://cdn.example/x.zarr"}}
+    asset = {"href": "s3://b/x.zarr", "type": "application/vnd.zarr; version=3", "alternate": other}
+    catalog.collection("roads", assets={"z": asset})
+    graph = CatalogGraph.load(catalog.write())
+    findings = validate_live(graph, FakeProber(), base_url=_BASE)
+    assert not [f for f in findings if "not probed" in f.message]
+
+
+def test_a_self_link_that_differs_by_its_credentials_says_so(catalog: CatalogBuilder) -> None:
+    root = _self_linked_tree(catalog, "https://user:secret@data.example.org/cat/catalog.json")
+    findings = validate_live(CatalogGraph.load(root), FakeProber(), base_url=_BASE)
+    (finding,) = [f for f in findings if f.rule_id == LIV_SELF_BASE]
+    assert "the link has a user name or a password" in finding.message
+    assert "secret" not in f"{finding.message} {finding.actual}"
+
+
+def test_two_spellings_of_one_zarr_store_are_asked_once(catalog: CatalogBuilder) -> None:
+    hrefs = ["./x.zarr", "https://DATA.example.org:443/cat/roads/x.zarr"]
+    kind = "application/vnd.zarr; version=3"
+    assets = {f"z{i}": {"href": href, "type": kind} for i, href in enumerate(hrefs)}
+    catalog.collection("roads", assets=assets)
+
+    class _Counts(FakeProber):
+        def __init__(self) -> None:
+            super().__init__()
+            self.stores: list[str] = []
+
+        def get_range(self, url: str) -> ProbeResponse:
+            self.stores += [url] if url.endswith("zarr.json") else []
+            return super().get_range(url)
+
+    prober = _Counts()
+    graph = CatalogGraph.load(catalog.write())
+    validate_live(graph, prober, base_url="https://data.example.org:443/cat/")
+    assert prober.stores == ["https://data.example.org/cat/roads/x.zarr/zarr.json"]
+
+
+@pytest.mark.parametrize("drops", [False, True])
+def test_a_denied_document_leaves_the_host_to_the_next_one(
+    catalog: CatalogBuilder, *, drops: bool
+) -> None:
+    asked: list[str] = []
+
+    class _Denies(FakeProber):
+        def get_range(self, url: str) -> ProbeResponse:
+            asked.append(url)
+            if len(asked) > 1 and drops:
+                raise OSError("connection reset")
+            return ProbeResponse(403 if len(asked) == 1 else 200, {})
+
+    catalog.collection("roads", assets={})
+    graph = CatalogGraph.load(catalog.write())
+    findings = validate_live(graph, _Denies(), base_url=_BASE)
+    assert len(asked) == 2
+    assert (LIV_CORS_ORIGIN in {f.rule_id for f in findings}) is not drops
+    assert any("denied access with 403" in f.message for f in findings)
+
+
+@pytest.mark.parametrize("fragment", ["", "#map"])
+def test_an_asset_without_a_type_is_read_in_ranges_when_a_pmtiles_link_names_it(
+    catalog: CatalogBuilder, fragment: str
+) -> None:
+    url = f"{_BASE}x.bin"
+
+    class _Whole(FakeProber):
+        def get_range(self, url: str) -> ProbeResponse:
+            return replace(super().get_range(url), status=200)
+
+    link = {"rel": "pmtiles", "href": url + fragment}
+    catalog.collection("roads", assets={"x": {"href": url}}, links=[link])
+    graph = CatalogGraph.load(catalog.write())
+    findings = validate_live(graph, _Whole(), base_url=_BASE)
+    assert [f.rule_id for f in findings if f.severity is Severity.ERROR] == [LIV_RANGE]
+
+
+@pytest.mark.parametrize("href", ["https:cdn.example/x.zarr", "https://:8443/x.zarr"])
+def test_a_zarr_href_without_a_host_is_not_asked(catalog: CatalogBuilder, href: str) -> None:
+    graph = _graph_with_store(catalog, href)
+    prober = FakeProber()
+    validate_live(graph, prober)
+    assert not any("x.zarr" in url for url in prober.range_calls)
+
+
+@pytest.mark.parametrize("live", [None, False])
+def test_strict_without_the_live_pass_is_refused(
+    catalog: CatalogBuilder, live: bool | None
+) -> None:
+    with pytest.raises(ValueError, match="live_strict needs the live pass"):
+        validate(catalog.write(), options=ValidationOptions(live=live, live_strict=True))
+
+
+def test_the_store_past_the_limit_is_named_as_not_checked(catalog: CatalogBuilder) -> None:
+    kind = "application/vnd.zarr; version=3"
+    assets = {
+        f"z{i:03}": {"href": f"https://h.example/{i:03}.zarr", "type": kind}
+        for i in range(_MAX_ZARR_PROBES + 1)
+    }
+    catalog.collection("roads", assets=assets)
+    findings = validate_live(CatalogGraph.load(catalog.write()), FakeProber())
+    (limit,) = [f for f in findings if "the pass probes" in f.message]
+    assert limit.json_pointer == f"/assets/z{_MAX_ZARR_PROBES:03}/href"
+    assert "the limit left out 1 store(s), this one first" in limit.message
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_the_stores_of_the_publish_host_come_first(catalog: CatalogBuilder, strict: bool) -> None:
+    kind = "application/vnd.zarr; version=3"
+    hrefs = [f"https://up.example/{i}.zarr" for i in range(_MAX_ZARR_PROBES)] + ["./own.zarr"]
+    assets = {f"z{i:03}": {"href": href, "type": kind} for i, href in enumerate(hrefs)}
+    catalog.collection("roads", assets=assets)
+
+    class _Down(FakeProber):
+        def get_range(self, url: str) -> ProbeResponse:
+            if "own.zarr" in url:
+                raise OSError("connection reset")
+            return super().get_range(url)
+
+    findings = validate_live(
+        CatalogGraph.load(catalog.write()), _Down(), base_url=_BASE, strict=strict
+    )
+    assert any("connection reset" in f.message for f in findings)
+    own = [f.severity for f in findings if "own.zarr" in f.message]
+    assert (Severity.ERROR in own) == strict

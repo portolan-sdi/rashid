@@ -263,11 +263,7 @@ def asset_refers_to_self(node: Node, href: str, graph: CatalogGraph | None = Non
         and is_absolute_href(link["href"])
     )
     if graph is not None:
-        locations.extend(
-            wire_url(base, str(graph.href_path(node)))
-            for base in (graph.base_url, graph.published_base())
-            if base is not None
-        )
+        locations.extend(wire_url(base, str(graph.href_path(node))) for base in graph.known_bases())
     return any(
         (known := object_location(location)) is not None
         and object_location(href, base=location) == known
@@ -289,8 +285,7 @@ def is_on_another_host(asset: dict[str, Any], graph: CatalogGraph) -> bool:
     hosts = {_serving_host(href) for href in hrefs if isinstance(href, str)}
     if not hosts or "" in hosts:
         return False
-    bases = (graph.base_url, graph.published_base())
-    return hosts.isdisjoint(_serving_host(base) for base in bases if base is not None)
+    return hosts.isdisjoint(_serving_host(base) for base in graph.known_bases())
 
 
 # Column names that identify geometry. ``shape`` is the Esri default and

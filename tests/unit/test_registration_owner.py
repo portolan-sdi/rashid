@@ -139,16 +139,17 @@ def test_schema_pass_gates_exclude_diagnostics(
 
 
 @pytest.mark.parametrize("stage", ["data", "live"])
-def test_networked_pass_gates_include_every_check_except_availability(
+def test_networked_pass_gates_include_every_check_that_enforces_the_spec(
     stage: registry.PassName,
 ) -> None:
     expected = {
         info.id for info in registry.CHECKS.values() if info.stage == stage and info.spec_ids
     }
-    unavailable = {"data": ids.DAT_UNAVAILABLE, "live": ids.LIV_UNAVAILABLE}[stage]
     enabling = registry.check_ids(stage, enables_pass_only=True)
     assert enabling >= expected
-    assert registry.check_ids(stage) - enabling == {unavailable}
+    advisory = registry.check_ids(stage) - enabling
+    assert any(check_id.endswith("-000") for check_id in advisory)
+    assert all(registry.CHECKS[check_id].spec_note for check_id in advisory)
 
 
 def test_an_incubating_check_may_not_declare_an_error() -> None:

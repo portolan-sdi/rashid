@@ -8,7 +8,7 @@ from collections.abc import Iterator
 from typing import Any
 
 from rashid_core import _trace
-from rashid_core._href import is_absolute_href
+from rashid_core._href import is_absolute_href, shown_text
 from rashid_core._media import is_tiff_media_type
 from rashid_core._multihash import decode_multihash
 from rashid_core._stac import read_target
@@ -70,13 +70,13 @@ def check_bytes(
         try:
             head = _read_head(stream)
         except OSError as exc:
-            return [_unread(key, exc)]
+            return [_unread(key, href, exc)]
         return _verify_checksum(key, decoded, algo, hasher) + _verify_format(key, expected, head)
 
     try:
         head, count = _consume(stream, hasher)
     except OSError as exc:
-        return [_unread(key, exc)]
+        return [_unread(key, href, exc)]
 
     defects: list[DataDefect] = []
     defects.extend(_verify_checksum(key, decoded, algo, hasher))
@@ -156,12 +156,12 @@ def _close(stream: Iterator[bytes]) -> None:
         close()
 
 
-def _unread(key: str, exc: OSError) -> DataDefect:
+def _unread(key: str, href: str, exc: OSError) -> DataDefect:
     """A read that failed is unverified, not nonconformant."""
     return DataDefect(
         DAT_CHECKSUM,
         Severity.INFO,
-        f"asset '{key}' bytes could not be read ({exc}); not verified",
+        f"asset '{key}' bytes could not be read ({shown_text(str(exc), href)}); not verified",
         key,
     )
 

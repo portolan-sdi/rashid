@@ -12,6 +12,7 @@ from typing import Any
 from rashid_core._media import (
     COPC_MEDIA_TYPE,
     PMTILES_MEDIA_TYPE,
+    STYLE_MEDIA_TYPE,
     is_cog_media_type,
     is_overview_asset,
     is_pmtiles_asset,
@@ -33,7 +34,6 @@ from rashid_core.catalog import CatalogGraph, Node
 from rashid_core.model import Finding, Severity, json_pointer
 from rashid_core.rule import Rule
 
-STYLE_MEDIA_TYPE = "application/vnd.mapbox.style+json"
 _THUMBNAIL_TYPES = ("image/png", "image/jpeg", "image/webp")
 _WEB_MAP_LINKS_PREFIX = "https://stac-extensions.github.io/web-map-links/"
 # Render-from-source is plausible for small files; above this, a missing

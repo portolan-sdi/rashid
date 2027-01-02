@@ -23,6 +23,7 @@ from rashid_core.rules.assets import (
     CogMediaTypeRule,
     CollectionDataRule,
     DataAssetSingleFileRule,
+    DeclaredTypeRule,
     ItemDataRule,
     PMTilesDataRule,
 )
@@ -168,6 +169,7 @@ DEFAULT_RULES: tuple[Rule, ...] = (
     DataAssetSingleFileRule(),
     AssetTitleDescriptionRule(),
     CogMediaTypeRule(),
+    DeclaredTypeRule(),
     AssetFileFieldsRule(),
     ChecksumMultihashRule(),
     CatalogAssetsRule(),
@@ -644,7 +646,7 @@ _PASS_CHECKS: tuple[CheckInfo, ...] = (
     CheckInfo(
         ids.LIV_UNAVAILABLE,
         "the live pass could reach a host to probe",
-        Severity.WARNING,
+        Severity.ERROR,
         (),
         stage="live",
         enables_pass=False,
@@ -687,7 +689,8 @@ _PASS_CHECKS: tuple[CheckInfo, ...] = (
     ),
     CheckInfo(
         ids.LIV_LINK_TARGET,
-        "every link target under the publish base answers HEAD with 2xx",
+        "every link target under the publish base answers HEAD with 2xx, and no source or license page"
+        " on another host is gone",
         Severity.ERROR,
         ("PORTO-CORE-035", "PORTO-CORE-036", "PORTO-CORE-086", "PORTO-CORE-073"),
         stage="live",
@@ -711,6 +714,32 @@ _PASS_CHECKS: tuple[CheckInfo, ...] = (
         "the probed host serves every asset: no request for one answers 404 or 410",
         Severity.ERROR,
         ("PORTO-CORE-086", "PORTO-CORE-073"),
+        stage="live",
+    ),
+    CheckInfo(
+        ids.LIV_RANGE_CLIENTS,
+        "the server answers suffix ranges, revalidation, and a HEAD with a Range, and lets browsers"
+        " read its error answers",
+        Severity.WARNING,
+        (),
+        stage="live",
+        enables_pass=False,
+        spec_note="Browsers and range readers send these requests; the spec does not require them.",
+    ),
+    CheckInfo(
+        ids.LIV_MEDIA_TYPE,
+        "the server sends each file with a Content-Type that names its declared format",
+        Severity.WARNING,
+        (),
+        stage="live",
+        enables_pass=False,
+        spec_note="The spec sets the declared media type; it does not set the served one.",
+    ),
+    CheckInfo(
+        ids.LIV_HTTP_VERSION,
+        "a server that hosts metadata or asset files speaks HTTP/1.1 or later",
+        Severity.ERROR,
+        ("PORTO-CORE-044",),
         stage="live",
     ),
     CheckInfo(

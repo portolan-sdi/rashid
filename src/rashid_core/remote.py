@@ -104,7 +104,12 @@ def crawl(
     level = [root]
     depth = 0
     while level:
-        log.debug("crawl depth %d: fetching %d document(s) under %s", depth, len(level), base)
+        log.debug(
+            "crawl depth %d: fetching %d document(s) under %s",
+            depth,
+            len(level),
+            _href.shown_url(base),
+        )
         with ThreadPoolExecutor(max_workers=_WORKERS) as pool:
             outcomes = _trace.pool_map(
                 pool, lambda rel: _fetch_one(fetcher, _href.wire_url(base, rel)), level
@@ -164,7 +169,7 @@ def _fetch_one(fetcher: Fetcher, url: str) -> Fetched | str:
     try:
         return fetcher.get(url)
     except FetchError as exc:
-        return str(exc)
+        return _href.shown_text(str(exc), url)
 
 
 def _write(dest: Path, rel: str, body: bytes) -> str | None:

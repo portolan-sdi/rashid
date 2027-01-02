@@ -445,3 +445,21 @@ def test_an_iri_is_requested_as_its_utf8_uri(https_server: HttpsServer, query: s
     assert _store.head_size(url) == 10
     assert [hop.status for hop in _store.probe(url, "HEAD", {})] == [200]
     assert [s.path for s in https_server.seen] == [wire] * 3
+
+
+@pytest.mark.parametrize("path", ["typed.bin", "a//typed.bin"], ids=["obstore", "urllib"])
+def test_head_keeps_the_content_type(https_server: HttpsServer, path: str) -> None:
+    https_server.routes[f"/{path}"] = Route(body=b"abc", headers={"Content-Type": "image/png"})
+    assert _store.head(https_server.url(path)) == {
+        "content-length": "3",
+        "content-type": "image/png",
+    }
+
+
+def test_urllib_refuses_a_redirect_to_a_url_with_a_password(https_server: HttpsServer) -> None:
+    target = https_server.url("new.json").replace("https://", "https://user:secret@")
+    https_server.routes["/old.json?v=1"] = Route(status=302, headers={"Location": target})
+    with pytest.raises(_store.StoreError, match="user name or a password refused") as raised:
+        _store.get(https_server.url("old.json?v=1"))
+    assert "secret" not in str(raised.value)
+    assert len(https_server.seen) == 1

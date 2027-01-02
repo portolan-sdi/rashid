@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from rashid_core import _store, _trace
-from rashid_core._href import is_catalog_url, split_catalog_url
+from rashid_core._href import is_catalog_url, normalize_live_base, shown_url, split_catalog_url
 from rashid_core._jsonschema import SchemaError
 from rashid_core._profile import declared_schema_uris
 from rashid_core.catalog import ROOT_CATALOG, CatalogGraph
@@ -31,7 +31,7 @@ from rashid_core.remote import (
     FetchError,
     crawl,
 )
-from rashid_core.report import Report
+from rashid_core.report import LiveCoverage, Report
 from rashid_core.rule import Rule
 from rashid_core.schema import validate_schema
 from rashid_core.structural import validate_structural
@@ -79,6 +79,8 @@ class ValidationOptions:
     live_prober: LiveProber | None = None
     #: The https URL the root is published under; else the catalog URL, else the root ``self`` link.
     live_base_url: str | None = None
+    #: Report a file of the publish host that does not answer as an error, not a warning.
+    live_strict: bool = False
     #: A replacement document fetcher for a catalog URL, chiefly for tests.
     fetcher: Fetcher | None = None
     #: The most documents a crawl of a catalog URL fetches.
@@ -91,12 +93,13 @@ def _optional_passes(
     options: ValidationOptions,
     *,
     known_statuses: Mapping[str, int] | None = None,
-    ran: list[str],
-) -> list[Finding]:
+    coverage: LiveCoverage,
+) -> tuple[list[Finding], list[str]]:
     """Run the structural, extension, schema, data, and live passes, honouring disable ids.
 
-    Appends the name of each pass that runs to ``ran``.
+    Also returns the name of each pass that ran. The live pass fills in ``coverage``.
     """
+    ran: list[str] = []
     findings: list[Finding] = []
     if options.structural and not config.disabled >= check_ids(
         "structural", enables_pass_only=True
@@ -161,11 +164,13 @@ def _optional_passes(
                     options.live_prober,
                     base_url=options.live_base_url,
                     known_statuses=known_statuses,
+                    coverage=coverage,
+                    strict=options.live_strict,
                 ),
             )
             if f.rule_id not in config.disabled
         )
-    return findings
+    return findings, ran
 
 
 def _stage(name: str, run: Callable[[], Iterable[Finding]]) -> list[Finding]:
@@ -193,6 +198,8 @@ def validate(
     options = dataclasses.replace(
         options, live=(options.live is not False) if url_mode else bool(options.live)
     )
+    if options.live_strict and not options.live:
+        raise ValueError("live_strict needs the live pass, so set live to True")
     if url_mode:
         return _validate_url(str(catalog_path), config, options)
 
@@ -246,10 +253,12 @@ def _validate_url(
             return _missing_root(f"root catalog.json cannot be fetched: {exc}")
         status = crawled.statuses.get(root_url)
         if status is None:  # pragma: no cover - crawl raises FetchError for the root
-            return _missing_root(f"root catalog.json cannot be fetched: GET {root_url} failed")
+            return _missing_root(
+                f"root catalog.json cannot be fetched: GET {shown_url(root_url)} failed"
+            )
         if not _store.is_success(status):
             return _missing_root(
-                f"root catalog.json cannot be fetched: GET {root_url} returned {status}"
+                f"root catalog.json cannot be fetched: GET {shown_url(root_url)} returned {status}"
             )
         graph = _load(Path(tmp))
         graph.base_url = base
@@ -285,7 +294,7 @@ def _partial_tree_findings(crawled: Crawl, root_url: str) -> list[Finding]:
             rule_id=GEN_PARTIAL_TREE,
             severity=Severity.INFO,
             message=(
-                f"catalog read by following links from {root_url}: {crawled.documents}"
+                f"catalog read by following links from {shown_url(root_url)}: {crawled.documents}"
                 " document(s); a file no link names is invisible, so PTL-LNK-002 cannot"
                 " report an unlinked object and PTL-COL-005 cannot see undeclared scene files"
             ),
@@ -311,9 +320,9 @@ def _partial_tree_findings(crawled: Crawl, root_url: str) -> list[Finding]:
             Finding(
                 rule_id=GEN_PARTIAL_TREE,
                 severity=Severity.WARNING,
-                message=f"document could not be read: {failed_url}: {error}",
+                message=f"document could not be read: {shown_url(failed_url)}: {error}",
                 path=str(ROOT_CATALOG),
-                fix_hint=f"check that the host serves {failed_url} as a plain https document",
+                fix_hint=f"check that the host serves {shown_url(failed_url)} as a plain https document",
             )
         )
     return findings
@@ -365,6 +374,8 @@ def _validate_graph(
 ) -> Report:
     """Run every rule and every requested pass over a loaded graph."""
     findings: list[Finding] = list(preamble)
+    if options.live_base_url is not None:
+        graph.live_base_url = normalize_live_base(options.live_base_url)
 
     root_node = graph.nodes.get(ROOT_CATALOG)
     if root_node is None or graph.root is None:
@@ -401,10 +412,11 @@ def _validate_graph(
         rules = DEFAULT_RULES
 
     findings.extend(_stage("rules", lambda: _run_rules(graph, rules, config)))
-    ran = ["metadata"]
-    findings.extend(
-        _optional_passes(graph, config, options, known_statuses=known_statuses, ran=ran)
+    coverage = LiveCoverage()
+    found, ran = _optional_passes(
+        graph, config, options, known_statuses=known_statuses, coverage=coverage
     )
+    findings.extend(found)
 
     if config.severity_overrides:
         findings = [
@@ -421,5 +433,6 @@ def _validate_graph(
         findings=findings,
         files_checked=len(graph.nodes),
         declared_profile=declared[0] if len(declared) == 1 else None,
-        passes=tuple(ran),
+        passes=("metadata", *ran),
+        live=coverage if "live" in ran else None,
     )
