@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import socket
 import ssl
-from collections.abc import Callable
 from datetime import timedelta
 from importlib.metadata import version
 from pathlib import Path, PurePosixPath
@@ -38,23 +37,6 @@ def test_get_reports_the_status(https_server: HttpsServer, status: int) -> None:
         _store.get(https_server.url("x.json"))
     assert raised.value.status == status
     assert f"returned {status}" in str(raised.value)
-
-
-@pytest.mark.parametrize("read", ["get", "get_range", "stream", "head"])
-def test_an_error_text_has_no_time_in_it(https_server: HttpsServer, read: str) -> None:
-    """Two runs over one catalog give one report."""
-    for method in ("GET", "HEAD"):
-        https_server.routes[f"{method} /x"] = Route(302, headers={"Location": "ftp://h/x"})
-    url = https_server.url("x")
-    calls: dict[str, Callable[[], object]] = {
-        "get": lambda: _store.get(url),
-        "get_range": lambda: _store.get_range(url, 0, 4),
-        "stream": lambda: list(_store.stream(url, 10)),
-        "head": lambda: _store.head(url),
-    }
-
-    with pytest.raises(_store.StoreError, match=r"performing \w+ \S+ - HTTP error"):
-        calls[read]()
 
 
 def test_a_failure_is_an_os_error(https_server: HttpsServer) -> None:
@@ -472,53 +454,6 @@ def test_head_keeps_the_content_type(https_server: HttpsServer, path: str) -> No
         "content-length": "3",
         "content-type": "image/png",
     }
-
-
-@pytest.mark.parametrize("query", ["", "?q=1"], ids=["obstore", "urllib"])
-@pytest.mark.parametrize("size", [1, 15, 16, 17])
-def test_a_range_past_the_end_gives_the_bytes_that_exist(
-    https_server: HttpsServer, size: int, query: str
-) -> None:
-    https_server.routes[f"/x{query}"] = Route(body=b"a" * size)
-    url = https_server.url(f"x{query}")
-    assert _store.get_range(url, 0, 16, or_whole=False) == b"a" * min(size, 16)
-
-
-@pytest.mark.parametrize(
-    "served",
-    ["bytes 0-3/9", "bytes 1-3/4", "bytes 0-3/*", "bytes 0-9/10", "bytes 0-3/5", "", "bytes 0-3"],
-)
-def test_a_range_that_stops_early_is_refused(https_server: HttpsServer, served: str) -> None:
-    https_server.routes["/x?q=1"] = Route(206, headers={"Content-Range": served}, body=b"aaaa")
-    with pytest.raises(_store.StoreError, match="another part"):
-        _store.get_range(https_server.url("x?q=1"), 0, 8, or_whole=False)
-
-
-@pytest.mark.parametrize("limit", [None, 10, 20])
-def test_a_body_shorter_than_its_length_is_no_whole_file(
-    https_server: HttpsServer, limit: int | None
-) -> None:
-    """A checksum of such a body would call a right file wrong."""
-    headers = {"Content-Length": "10", "Connection": "close"}
-    https_server.routes["/x?q=1"] = Route(body=b"abcd", headers=headers, length=False)
-    with pytest.raises(_store.StoreError, match="ended after 4 of 10 bytes"):
-        list(_store.stream(https_server.url("x?q=1"), 100, limit))
-
-
-@pytest.mark.parametrize("status", [202, 203, 204, 206])
-def test_another_success_can_be_another_file(https_server: HttpsServer, status: int) -> None:
-    body = b"" if status == 204 else b"abcd"
-    https_server.routes["/x"] = Route(status, body=body)
-    first, *rest = _store.stream(https_server.url("x"), 100, 4)
-    assert isinstance(first, _store.Unsure)
-    assert first.why == f"answered with status {status}"
-    assert first + b"".join(rest) == body
-
-
-def test_a_head_of_a_part_gives_no_headers(https_server: HttpsServer) -> None:
-    https_server.routes["/x"] = Route(206, headers={"Content-Range": "bytes 0-3/9"}, body=b"abcd")
-    with pytest.raises(_store.StoreError, match="returned 206"):
-        _store.head(https_server.url("x"), {})
 
 
 def test_urllib_refuses_a_redirect_to_a_url_with_a_password(https_server: HttpsServer) -> None:

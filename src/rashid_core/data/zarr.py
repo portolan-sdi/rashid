@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, TypeGuard
 from urllib.parse import unquote
 
-from rashid_core import _json, _store, _trace
+from rashid_core import _json, _trace
 from rashid_core._href import shown_text, shown_url, store_member_href
 from rashid_core._media import ZARR_MEDIA_TYPE, media_base_type, media_parameters
 from rashid_core._stac import is_integer, read_target
@@ -184,7 +184,6 @@ class _Store:
         self.unreadable: str | None = None
         self.root_status: int | None = None
         self.exhausted = False
-        self.cut = False  # a document was longer than the rest of the download budget
         self.failed = False  # a read gave no answer, so a node can exist that rashid did not find
 
     def read(self, path: str) -> _Meta | None:
@@ -200,7 +199,7 @@ class _Store:
         return meta
 
     def unread(self, path: str) -> bool:
-        """Whether ``path`` went unread because the document or download budget ran out.
+        """Whether ``path`` went unread because the document budget ran out.
 
         Tells "the group says nothing" (a defect) from "rashid never asked" (rashid's limit).
         """
@@ -225,13 +224,8 @@ class _Store:
             # rashid_core._store raises an OSError that carries the HTTP status it
             # read; a local read raises one that does not.
             status = getattr(exc, "status", None)
-            reason = shown_text(str(exc), member)
-            if isinstance(exc, _store.TooLargeError):
-                self.exhausted = self.cut = True
-                self._budget = 0
-                reason = "a full read would pass the download budget"
             self.failed = self.failed or status != HTTPStatus.NOT_FOUND
-            self._note(path, reason, status)
+            self._note(path, shown_text(str(exc), member), status)
             return None
         if stream is None:
             if not path and self._local_v2():
@@ -1536,20 +1530,7 @@ def _check_store(key: str, store: _Store, *, node: Node, asset: dict[str, Any]) 
                 " the variables in cube:variables or bands",
             )
         )
-    if store.cut:
-        # An unread document can hold what the other checks look for.
-        defects = [
-            *_check_root(key, root),
-            *_check_conventions(key, root, pyramid=len(levels) > 1),
-            _defect(
-                ZAR_STORE_VERSION,
-                Severity.INFO,
-                key,
-                "the download budget ended before the last metadata document;"
-                " only the checks of the root document ran",
-            ),
-        ]
-    elif store.exhausted:
+    if store.exhausted:
         defects.append(
             _defect(
                 ZAR_STORE_VERSION,

@@ -51,7 +51,6 @@ class Seen:
     method: str
     path: str
     headers: dict[str, str]
-    sent: int = 0  # the length of the body that answered it
 
 
 class HttpsServer:
@@ -145,8 +144,9 @@ class _Handler(BaseHTTPRequestHandler):
         return body[start : end + 1], 206
 
     def _respond(self, send_body: bool) -> None:
-        seen = Seen(self.command, self.path, {k.lower(): v for k, v in self.headers.items()})
-        self.state.seen.append(seen)
+        self.state.seen.append(
+            Seen(self.command, self.path, {k.lower(): v for k, v in self.headers.items()})
+        )
         route = self._route()
         if route.latency:
             time.sleep(route.latency)
@@ -167,7 +167,6 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         if not send_body:
             return
-        seen.sent = len(body)
         if not route.delay:
             self.wfile.write(body)
             return
@@ -294,7 +293,7 @@ class ServedTree:
 
     def seen(self) -> list[Seen]:
         """Every request since the start or the last :meth:`reset`."""
-        return [Seen(*fields) for fields in self._ask("seen")["seen"]]
+        return [Seen(method, path, headers) for method, path, headers in self._ask("seen")["seen"]]
 
     def peak_in_flight(self) -> int:
         """The most asset requests open at once. Documents do not count."""
@@ -357,7 +356,7 @@ def _serve_tree(root: Path, latency: float) -> None:
         for line in sys.stdin:
             command = line.strip()
             if command == "seen":
-                seen = [[s.method, s.path, s.headers, s.sent] for s in list(server.seen)]
+                seen = [[s.method, s.path, s.headers] for s in list(server.seen)]
                 reply: dict[str, Any] = {"seen": seen}
             elif command == "peak":
                 reply = {"peak": server.peak_in_flight}

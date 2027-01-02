@@ -53,9 +53,6 @@ _IDLE = timedelta(seconds=30)
 # obstore's errors name the status as "status code: 404 Not Found".
 _STATUS = re.compile(r"status code: (\d{3})\b")
 
-# They also give the time that the request took, which differs between two runs.
-_ELAPSED = re.compile(r" in [\d.]+[^\W\d]?s\b")
-
 # obstore's text for a response with no Content-Length, and for a redirect
 # it would not follow.
 _NO_LENGTH = "MissingContentLength"
@@ -91,46 +88,6 @@ class StoreError(OSError):
         super().__init__(shown_text(message))
         self.status = status
         self.refused = refused
-
-
-class RangeIgnoredError(StoreError):
-    """The host answers, and sends another part than the one asked for, or the whole object."""
-
-
-class TooLargeError(StoreError):
-    """A body longer than its caller allows; ``size`` is its length, when the host states one."""
-
-    def __init__(
-        self, url: str, limit: int, size: int | None = None, *, unsure: bool = False
-    ) -> None:
-        super().__init__(f"GET {shown_url(url)}: body exceeds {limit} bytes")
-        self.limit, self.size = limit, size
-        self.unsure = unsure  # whether the limit and the size count bytes that are not the file's
-
-
-class Unsure(bytes):
-    """An empty first chunk of an answer that can differ from the file, and ``why``."""
-
-    why = ""
-
-
-def _unsure(coding: str | None, status: int = HTTPStatus.OK) -> Iterator[Unsure]:
-    """One :class:`Unsure` for a compressed answer, or for a status other than 200."""
-    if is_compressed(coding or "") or status != HTTPStatus.OK:
-        chunk = Unsure()
-        chunk.why = (
-            "compressed it" if is_compressed(coding or "") else f"answered with status {status}"
-        )
-        yield chunk
-
-
-# An uploader can also set a value that changes no bytes, such as ``utf-8``.
-_COMPRESSIONS = {"gzip", "x-gzip", "deflate", "compress", "x-compress", "br", "zstd", "dcb", "dcz"}
-
-
-def is_compressed(coding: str) -> bool:
-    """Whether a ``Content-Encoding`` says that the answer is a compressed form of the file."""
-    return not _COMPRESSIONS.isdisjoint(part.strip().lower() for part in coding.split(","))
 
 
 @cache
@@ -170,7 +127,7 @@ def _error(method: str, url: str, exc: Exception) -> StoreError:
         return StoreError(f"{method} {url} returned {match[1]}", int(match[1]))
     if isinstance(exc, FileNotFoundError):
         return StoreError(f"{method} {url} returned 404", 404)
-    reason = _ELAPSED.sub("", text.splitlines()[0]) if text else type(exc).__name__
+    reason = text.splitlines()[0] if text else type(exc).__name__
     refused = _NO_LENGTH in text or _REDIRECT in text
     return StoreError(f"{method} {url}: {reason}", refused=refused)
 
@@ -275,10 +232,7 @@ def _build_opener(*, follow: bool, public: bool = False) -> OpenerDirector:
                 raise StoreError(
                     f"redirect to a non-https URL refused: {shown_url(newurl)}", refused=True
                 )
-            moved = super().redirect_request(req, fp, code, msg, headers, newurl)
-            if moved is not None and req.get_method() == "HEAD":
-                moved.method = "HEAD"  # Python 3.11 follows the redirect of a HEAD with a GET
-            return moved
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
 
     class _NoRedirects(HTTPRedirectHandler):
         def http_error_302(self, *_args: Any) -> None:
@@ -603,14 +557,14 @@ def _stated(size: int, served: dict[str, str | None]) -> dict[str, str]:
     return {"content-length": str(size), **{k: v for k, v in served.items() if v is not None}}
 
 
-def head(url: str, extra: dict[str, str] | None = None) -> dict[str, str]:
+def head(url: str) -> dict[str, str]:
     """The length, type, and ETag that a HEAD of ``url`` answers, by header name.
 
-    With ``extra`` headers to send, over urllib, it gives every header of a 200, also with no length.
+    Only a path obstore cannot parse falls back to urllib; a missing length has no fallback.
     """
     _trace.count("http.heads")
     with _trace.span("http.head"):
-        located = None if extra is not None else _locate(url)
+        located = _locate(url)
         if located is not None:
             import obstore
             from obstore.exceptions import InvalidPathError
@@ -627,15 +581,8 @@ def head(url: str, extra: dict[str, str] | None = None) -> dict[str, str]:
                     error = _error("HEAD", url, exc)
                     log.debug("%s", error)
                     raise error from exc
-        if extra is None:
-            _fallback("HEAD", url, "obstore cannot request this path")
-        with _urlopen(url, "HEAD", extra) as response:
-            if extra is not None:
-                if response.status != HTTPStatus.OK:  # such as a 206, whose headers describe a part
-                    status = response.status
-                    raise StoreError(f"HEAD {shown_url(url)} returned {status}", status)
-                sent = response.headers
-                return {name.lower(): ", ".join(sent.get_all(name)) for name in sent}
+        _fallback("HEAD", url, "obstore cannot request this path")
+        with _urlopen(url, "HEAD") as response:
             length = content_length(response.headers.get("Content-Length"))
             served = {name: response.headers.get(name) for name in ("content-type", "etag")}
         if length is None:
@@ -644,47 +591,6 @@ def head(url: str, extra: dict[str, str] | None = None) -> dict[str, str]:
 
 
 _RANGE_IGNORED = "GET {} returned the whole object, or another part, in place of a range"
-
-
-def _strict_range(response: Any, url: str, start: int, end: int) -> tuple[bytes, int | None]:
-    """The bytes of a 206 for ``start`` to ``end``, or to the end of a shorter object, and its size."""
-    part: bytes = response.read(end - start) if response.status != HTTPStatus.OK else b""
-    served = response.headers.get("Content-Range") or ""
-    match = re.fullmatch(rf"bytes {start}-([0-9]{{1,18}})/(\*|[0-9]{{1,18}})", served)
-    if match is not None and response.status == HTTPStatus.PARTIAL_CONTENT:
-        stop, size = int(match[1]) + 1, None if match[2] == "*" else int(match[2])
-        whole = stop == end and (size is None or size >= end)
-        if part and stop - start == len(part) and (whole or (stop < end and size == stop)):
-            return part, size
-    raise RangeIgnoredError(_RANGE_IGNORED.format(shown_url(url)))
-
-
-def get_start(url: str, end: int) -> tuple[bytes, int | None, str]:
-    """The bytes before ``end``, the size of the whole object if stated, and the Content-Encoding.
-
-    A server that ignores ``Range`` raises a RangeIgnoredError.
-    """
-    _trace.count("http.ranges")
-    with _trace.span("http.range"):
-        located = _locate(url)
-        if located is None:
-            _fallback("GET", url, "obstore cannot request this path")
-        else:
-            import obstore
-            from obstore.exceptions import NotSupportedError
-
-            try:
-                answer = obstore.get(*located, options={"range": (0, end)})
-                coding = answer.attributes.get("Content-Encoding", "")
-                return bytes(answer.bytes()), int(answer.meta["size"]), str(coding)
-            except NotSupportedError:
-                raise RangeIgnoredError(_RANGE_IGNORED.format(shown_url(url))) from None
-            except Exception as exc:  # obstore raises several types; the text has the status
-                if not _urllib_can_read(exc):
-                    raise _error("GET", url, exc) from exc
-                _fallback("GET", url, exc)
-        with _urlopen(url, "GET", {"Range": f"bytes=0-{end - 1}"}) as response:
-            return *_strict_range(response, url, 0, end), response.headers["Content-Encoding"] or ""
 
 
 def get_range(url: str, start: int, end: int, *, or_whole: bool = True) -> bytes:
@@ -703,7 +609,7 @@ def get_range(url: str, start: int, end: int, *, or_whole: bool = True) -> bytes
                 return obstore.get_range(*located, start=start, end=end).to_bytes()
             except NotSupportedError:
                 if not or_whole:
-                    raise RangeIgnoredError(_RANGE_IGNORED.format(shown_url(url))) from None
+                    raise StoreError(_RANGE_IGNORED.format(shown_url(url))) from None
                 log.debug("GET %s: range ignored; reading the whole object", shown_url(url))
                 return get(url)[start:end]
             except Exception as exc:  # obstore raises several types; the text has the status
@@ -715,21 +621,27 @@ def get_range(url: str, start: int, end: int, *, or_whole: bool = True) -> bytes
         with _urlopen(url, "GET", {"Range": f"bytes={start}-{end - 1}"}) as response:
             ignored = response.status == HTTPStatus.OK
             if not or_whole:
-                return _strict_range(response, url, start, end)[0]
+                served = response.headers.get("Content-Range") or ""
+                total = re.fullmatch(rf"bytes {start}-{end - 1}/(\*|[0-9]+)", served)
+                part: bytes = b"" if ignored else response.read(end - start)
+                right = total is not None and (total[1] == "*" or int(total[1]) >= end)
+                if (
+                    response.status != HTTPStatus.PARTIAL_CONTENT
+                    or not right
+                    or len(part) < end - start
+                ):
+                    raise StoreError(_RANGE_IGNORED.format(shown_url(url)))
+                return part
             data: bytes = response.read()
         return data[start:end] if ignored else data
 
 
-def stream(url: str, chunk_size: int, limit: int | None = None) -> Iterator[bytes]:
-    """The body of ``url`` in chunks. No request leaves until iteration starts.
-
-    A body past ``limit`` bytes raises :class:`TooLargeError`, unread when the host states its length.
-    """
+def stream(url: str, chunk_size: int) -> Iterator[bytes]:
+    """The body of ``url`` in chunks. No request leaves until iteration starts."""
     _trace.count("http.streams")
     log.debug("GET %s: streaming", shown_url(url))
     located = _locate(url)
-    # obstore drops an answer that states no length, so the body of a limited read could come twice.
-    if located is not None and limit is None:
+    if located is not None:
         import obstore
 
         try:
@@ -739,34 +651,15 @@ def stream(url: str, chunk_size: int, limit: int | None = None) -> Iterator[byte
                 raise _error("GET", url, exc) from exc
             _fallback("GET", url, exc)
         else:
-            yield from _unsure(result.attributes.get("Content-Encoding"))
             try:
                 for chunk in result.stream(min_chunk_size=chunk_size):
                     yield bytes(chunk)
             except Exception as exc:  # obstore raises several types; the text has the status
                 raise _error("GET", url, exc) from exc
             return
-    elif limit is None:
+    else:
         _fallback("GET", url, "obstore cannot request this path")
     with _urlopen(url, "GET") as response:
-        yield from _read_body(response, url, chunk_size, limit)
-
-
-def _read_body(response: Any, url: str, chunk_size: int, limit: int | None) -> Iterator[bytes]:
-    """An open response, up to ``limit`` bytes; one more byte is asked for, to see the end."""
-    stated = content_length(response.headers.get("Content-Length"))
-    doubt = list(_unsure(response.headers.get("Content-Encoding"), response.status))
-    if limit is not None and stated is not None and stated > limit:
-        raise TooLargeError(url, limit, stated, unsure=bool(doubt))
-    yield from doubt
-    got = 0
-    # A filling read can consume EOF with a short chunk, then read TLS past EOF on Windows.
-    while chunk := response.read1(
-        chunk_size if limit is None else min(chunk_size, limit - got) or 1
-    ):
-        got += len(chunk)
-        if limit is not None and got > limit:
-            raise TooLargeError(url, limit, unsure=bool(doubt))
-        yield chunk
-    if stated is not None and got < stated:
-        raise StoreError(f"GET {shown_url(url)} ended after {got} of {stated} bytes")
+        # A filling read can consume EOF with a short chunk, then read TLS past EOF on Windows.
+        while chunk := response.read1(chunk_size):
+            yield chunk
