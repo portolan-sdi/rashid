@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 
 from rashid_core import validate
+from rashid_core.model import Severity
 from tests.conftest import CatalogBuilder, findings_for, mutate_json
 
 pytestmark = pytest.mark.unit
@@ -81,3 +82,44 @@ def test_host_with_email_only_passes(catalog: CatalogBuilder) -> None:
         providers=[{"name": "Demo Org", "roles": ["producer", "host"], "email": "gis@example.org"}],
     )
     assert findings_for(validate(catalog.write()), "PTL-PRV-003") == []
+
+
+def test_a_list_of_providers_in_one_name_is_one_warning(catalog: CatalogBuilder) -> None:
+    catalog.collection(
+        "fields",
+        providers=[
+            {"name": "Maker Org", "roles": ["producer"]},
+            {
+                "name": "Agency <https://a.example.org>, Institute <https://i.example.org>",
+                "roles": ["host"],
+                "url": "https://a.example.org",
+            },
+        ],
+    )
+    (finding,) = findings_for(validate(catalog.write()), "PTL-PRV-004")
+    assert finding.severity is Severity.WARNING
+    assert finding.json_pointer == "/providers/1/name"
+    assert "the name of provider 2 holds" in finding.message
+
+
+@pytest.mark.parametrize("name", ["USDA > NRCS > NGCE", "A -> B", "Hack<>Lab"])
+def test_a_lone_angle_bracket_is_part_of_a_name(catalog: CatalogBuilder, name: str) -> None:
+    provider = {"name": name, "roles": ["producer", "host"], "url": "https://a.example.org"}
+    catalog.collection("fields", providers=[provider])
+    assert findings_for(validate(catalog.write()), "PTL-PRV-004") == []
+
+
+def test_markdown_in_a_provider_description_is_clean(catalog: CatalogBuilder) -> None:
+    """STAC lets a provider description use CommonMark, where ``<url>`` is a link."""
+    catalog.collection(
+        "fields",
+        providers=[
+            {
+                "name": "Agency",
+                "description": "See <https://a.example.org> for the data.",
+                "roles": ["producer", "host"],
+                "url": "https://a.example.org",
+            }
+        ],
+    )
+    assert findings_for(validate(catalog.write()), "PTL-PRV-004") == []

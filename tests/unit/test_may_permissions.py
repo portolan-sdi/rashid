@@ -17,7 +17,7 @@ from tests.property import permitted
 pytestmark = pytest.mark.unit
 
 #: Each uncited validator ``MAY``, mapped to the test that proves rashid accepts the permitted form.
-#: PTL-PRV-004 and PTL-VIZ-004 cite PORTO-CORE-055 and PORTO-CORE-066 at INFO, so they are absent.
+#: PTL-PRO-002 and PTL-VIZ-004 cite PORTO-CORE-055 and PORTO-CORE-066 at INFO, so they are absent.
 PERMISSION_TESTS: dict[str, str] = {
     "PORTO-CORE-003": "test_catalogs_may_nest_into_sub_catalogs",
     "PORTO-CORE-021": "test_partitioned_collection_may_represent_partitions_as_items",

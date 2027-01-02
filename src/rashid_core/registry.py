@@ -91,7 +91,12 @@ from rashid_core.rules.provenance import (
     MirrorViaLinkRule,
     OfficialNoUpstreamLinksRule,
 )
-from rashid_core.rules.providers import HostContactRule, ProducerPresentRule, SingleHostRule
+from rashid_core.rules.providers import (
+    HostContactRule,
+    ProducerPresentRule,
+    ProviderTextRule,
+    SingleHostRule,
+)
 from rashid_core.rules.statistics import PlaceholderStatisticsRule
 from rashid_core.rules.temporal import DatetimePresentRule, DatetimeValidRule
 from rashid_core.rules.titles import (
@@ -174,6 +179,7 @@ DEFAULT_RULES: tuple[Rule, ...] = (
     ProducerPresentRule(),
     SingleHostRule(),
     HostContactRule(),
+    ProviderTextRule(),
     LicenseDeclaredRule(),
     OtherLicenseLinkRule(),
     NoProprietaryLicenseRule(),

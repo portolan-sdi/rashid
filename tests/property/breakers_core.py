@@ -348,6 +348,11 @@ breaks("PTL-PRV-002")(
     )
 )
 breaks("PTL-PRV-003")(_providers({"name": "A", "roles": ["producer", "host"]}))
+breaks("PTL-PRV-004")(
+    _providers(
+        {"name": "A <https://a.example>", "roles": ["producer", "host"], "url": "https://a.example"}
+    )
+)
 
 breaks("PTL-LIC-001")(_edit_collection(lambda data: data.__setitem__("license", "")))
 breaks("PTL-LIC-002")(_edit_collection(lambda data: data.__setitem__("license", "other")))
