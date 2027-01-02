@@ -16,7 +16,7 @@ from rashid_core import ValidationOptions, _json, _profile, _trace
 from rashid_core._href import is_catalog_url, is_uri_reference, normalize_live_base, split_href
 from rashid_core.data.reader import LocalOnlyReader
 from rashid_core.model import Severity
-from rashid_core.report import LiveCoverage, Report
+from rashid_core.report import IntegrityCoverage, LiveCoverage, Report
 from rashid_core.runner import validate
 
 _SEVERITY_TAGS = {
@@ -353,6 +353,8 @@ def check(  # noqa: PLR0913, PLR0917 - Click passes one argument per CLI option
         click.echo(json_module.dumps(output, indent=2))
     else:
         _print_human(report, list_all=list_all, force_summary=force_summary)
+        if report.integrity is not None:
+            _print_file_fields(report.integrity)
         if report.live is not None:
             _print_coverage(report.live)
         if show_timings:
@@ -373,6 +375,23 @@ def _print_human(report: Report, *, list_all: bool = False, force_summary: bool 
         _print_summary(report, note=not force_summary)
     else:
         _print_listing(report)
+
+
+def _print_file_fields(integrity: IntegrityCoverage) -> None:
+    """One line for each role: the share of its assets that declare each field, and have it verified."""
+    rows = integrity.by_role()
+    if rows:
+        click.echo("Assets with each file field, by role:")
+    for row in rows:
+        # Rounded down, so that 100% means every asset.
+        size, checksum = (
+            f"{100 * row[f'{name}_declared'] // row['assets']}%"
+            f" ({100 * row[f'{name}_verified'] // row['assets']}% verified)"
+            for name in ("size", "checksum")
+        )
+        role = "no role" if row["role"] is None else row["role"]
+        role = "".join(c if c.isprintable() else repr(c)[1:-1] for c in role)
+        _echo_document_text(f"  {role}: size {size}, checksum {checksum}")
 
 
 def _print_coverage(live: LiveCoverage) -> None:

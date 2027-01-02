@@ -159,7 +159,7 @@ A `PTL-ZAR` check gives a warning at most, also for a MUST requirement. `rashid_
 
 rashid checks every catalog against the requirements of the newest Portolan profile version that it bundles. `rashid --version` lists the bundled versions and the portolan-spec commit they come from. A root catalog can declare an older or a newer version. Then `PTL-CNF-005` gives one information finding on the root. The finding states the declared version and the version that rashid applies.
 
-The `validator` block of the `--json` report gives the same facts. Its fields are `bundled_profiles`, `applied_profile`, `declared_profile`, `spec_commit`, and `passes`. The `$schema` field names the JSON Schema of the report, and `report_version` gives its version. Each GitHub release of rashid carries that schema as `rashid-report-v1.1.0.schema.json`, and the wheel carries it too. The `live` block is present when the live pass ran. It says for how many declared assets the host served the file, had no such file, denied access, or did not answer, and how many were not probed. Its `hosting` field gives the publish base, the time of the check, and whether each hosting check ran on every file, on a sample, or not at all. The text report gives the same counts in its last line. The `$schema` URI resolves only after the specification site publishes the schema.
+The `validator` block of the `--json` report gives the same facts. Its fields are `bundled_profiles`, `applied_profile`, `declared_profile`, `spec_commit`, and `passes`. The `$schema` field names the JSON Schema of the report, and `report_version` gives its version. Each GitHub release of rashid carries that schema as `rashid-report-v1.1.0.schema.json`, and the wheel carries it too. The `live` block is present when the live pass ran. It says for how many declared assets the host served the file, had no such file, denied access, or did not answer, and how many were not probed. Its `hosting` field gives the publish base, the time of the check, and whether each hosting check ran on every file, on a sample, or not at all. The text report gives the same counts in its last line. The `integrity` block is present when the data pass ran with `--download-budget`; see [Limit full downloads](#limit-full-downloads). The `$schema` URI resolves only after the specification site publishes the schema.
 
 The `--schema` pass is different. It validates each object against the schema of the version that the root declares. It uses a bundled copy when one exists. Otherwise it fetches the schema with `--schema-allow-network`, or it uses a schema from `--schema-map`.
 
@@ -212,6 +212,16 @@ These reads count against the budget:
 - The `zarr.json` documents of remote Zarr stores. The stores share what the other assets leave.
 
 Local files do not count. Range reads do not count either: format signatures, Parquet footers and columns, COG headers, and PMTiles headers. A column of a large Parquet file can be many bytes. With a budget, rashid refuses an answer that ignores the `Range` header, because that answer is the whole file.
+
+The report states what happened to each file. The `integrity` block of the `--json` report gives one entry for each asset, with one of these values of `status`:
+
+- `verified`: a digest matches `file:checksum`. It comes from a full read or from the host.
+- `size_mismatch`: the file does not have the size that `file:size` gives.
+- `digest_mismatch`: a digest does not match `file:checksum`.
+- `digest_unavailable`: rashid had no digest to compare. The asset has no `file:checksum`, rashid cannot compute its hash function, the file could not be read, or the host sent other bytes than the file, such as a compressed answer.
+- `deferred`: the checksum needs a full read that did not fit in the budget.
+
+The `method` field gives the source of the result: `full_read`, `partial_read`, `server_digest`, `headers`, or `none`. The `coverage` field counts, for each role and for each directory at the root of the catalog, the assets that declare each field and those with a verified value. The text report gives one line for each role, such as `thumbnail: size 100% (100% verified), checksum 40% (25% verified)`. Each first number is the share of assets that declare the field, and the number in parentheses is the share with a verified value. Zarr stores and assets that refer to their own STAC object are not in the block.
 
 The budget counts the bytes that rashid reads. The network can carry more. When a file is larger than its host or its `file:size` states, rashid stops at the limit and closes the connection. The host can have sent up to one network buffer more by then, for each read that stops. This is often some hundred kilobytes, and it can be some megabytes on a fast connection.
 

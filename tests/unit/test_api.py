@@ -30,6 +30,8 @@ pytestmark = pytest.mark.unit
 EXPORTS = {
     "CatalogGraph": "rashid_core.catalog",
     "ExpectedLink": "rashid_core.catalog",
+    "AssetIntegrity": "rashid_core.report",
+    "IntegrityCoverage": "rashid_core.report",
     "LiveCoverage": "rashid_core.report",
     "LocalOnlyReader": "rashid_core.data.reader",
     "Node": "rashid_core.catalog",

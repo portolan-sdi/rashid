@@ -21,7 +21,7 @@ from rashid_core._stac import asset_refers_to_self, assets_of, read_target, role
 from rashid_core.catalog import CatalogGraph, Kind, Node
 from rashid_core.data import checks
 from rashid_core.data._results import DataDefect
-from rashid_core.data.budget import DownloadPlan, locate, make_plan
+from rashid_core.data.budget import DownloadPlan, fill_integrity, locate, make_plan, reset_integrity
 from rashid_core.data.reader import (
     BUCKET_PROBE,
     AssetReader,
@@ -33,6 +33,7 @@ from rashid_core.data.reader import (
 from rashid_core.data.storage import REFRESH_HINT
 from rashid_core.ids import DAT_UNAVAILABLE
 from rashid_core.model import Finding, Severity, json_pointer
+from rashid_core.report import IntegrityCoverage
 
 log = logging.getLogger(__name__)
 
@@ -70,22 +71,24 @@ def default_validator(graph: CatalogGraph | None = None, *, deep_raster: bool = 
     return partial(checks.check_node, graph=graph, deep_raster=deep_raster)
 
 
-def validate_data(
+def validate_data(  # noqa: PLR0913 - one keyword for each setting of the pass
     graph: CatalogGraph,
     validator: Validator | None = None,
     *,
     reader_factory: ReaderFactory | None = None,
     deep_raster: bool = False,
     download_budget: int | None = None,
+    integrity: IntegrityCoverage | None = None,
 ) -> list[Finding]:
     """Verify every asset's bytes against its declared metadata, as ``PTL-DAT-*`` findings.
 
-    Objects run on threads; findings keep catalog order. ``download_budget`` limits the bytes of full remote reads.
+    Objects run on threads; findings keep catalog order. ``download_budget`` limits the bytes of full remote reads, and ``integrity`` gets its result per asset.
     """
     if download_budget is not None and download_budget < 0:
         raise ValueError(f"download_budget must not be negative, got {download_budget}")
     if download_budget is not None and validator is not None:
         raise ValueError("download_budget needs the default validator; yours reads what it wants")
+    reset_integrity(integrity, download_budget)
     unavailable: list[Finding] = []
     reader = (reader_factory or FilesystemHttpReader)(graph)
     nodes = [node for node in graph.iter(*_DATA_KINDS) if node.parse_error is None]
@@ -123,6 +126,7 @@ def validate_data(
     shared = _EndableReader(reader, ended, plan)
     remote = ThreadPoolExecutor(_REMOTE_WORKERS, thread_name_prefix="data-remote")
     local = ThreadPoolExecutor(_LOCAL_WORKERS, thread_name_prefix="data-local")
+    done: list[Node] = []
     try:
         futures = [
             _trace.submit(remote if _reads_remote(node, reader) else local, validator, node, shared)
@@ -140,11 +144,14 @@ def validate_data(
                         path=".",
                     )
                 )
+                fill_integrity(integrity, done, graph, plan)
                 return findings
+            done.append(node)
             findings.extend(_to_findings(node, defects, hosted=graph.base_url is not None))
         if default:  # a caller's validator reads what it wants
             findings.extend(_absent_note(nodes, graph, shared))
         findings.extend(_budget_note(plan))
+        fill_integrity(integrity, nodes, graph, plan)
     finally:
         # Normal path: every future is done. On failure or interrupt, cancel unstarted objects and
         # return without waiting; ending the reader stops running threads at their next chunk.

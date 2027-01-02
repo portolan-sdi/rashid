@@ -65,10 +65,10 @@ def check_bytes(  # noqa: PLR0913 - one argument for each part of the check
     node: Node,
     reader: AssetReader,
     limit: int | None = None,
-) -> list[DataDefect]:
-    """Verify checksum, size, and format magic, reading only what they need.
+) -> tuple[list[DataDefect], bool]:
+    """Verify checksum, size, and format magic; also say whether every byte was read.
 
-    Checksum and size read every byte, which raises ``TooLargeError`` past ``limit``; magic reads few.
+    Only checksum and size read them all, which raises ``TooLargeError`` past ``limit``.
     """
     # An s3 href is read through its https alternate (PORTO-CORE-087).
     href = read_target(asset) or asset["href"]
@@ -76,7 +76,7 @@ def check_bytes(  # noqa: PLR0913 - one argument for each part of the check
         reader.stream(node, href) if limit is None else stream_limited(reader, node, href, limit)
     )
     if stream is None:
-        return []  # not fetchable; metadata pass owns missing/foreign hrefs
+        return [], False  # not fetchable; metadata pass owns missing/foreign hrefs
 
     decoded = decode_multihash(asset.get("file:checksum"))
     algo, hasher = _hasher_for(decoded)
@@ -84,20 +84,20 @@ def check_bytes(  # noqa: PLR0913 - one argument for each part of the check
     if not reads_whole(asset):
         if expected is None:
             _close(stream)
-            return _verify_checksum(key, decoded, algo, hasher)
+            return _verify_checksum(key, decoded, algo, hasher), False
         try:
             head = _read_head(stream)
         except OSError as exc:
-            return [unread(key, href, exc)]
+            return [unread(key, href, exc)], False
         defects = _verify_checksum(key, decoded, algo, hasher)
-        return defects + _verify_format(key, expected, head)
+        return defects + _verify_format(key, expected, head), False
 
     try:
         head, count, doubt = _consume(stream, hasher)
     except _store.TooLargeError:
         raise
     except OSError as exc:
-        return [unread(key, href, exc)]
+        return [unread(key, href, exc)], False
 
     defects = _verify_checksum(key, decoded, algo, hasher)
     if hasher is not None and not defects:
@@ -117,7 +117,7 @@ def check_bytes(  # noqa: PLR0913 - one argument for each part of the check
             for defect in defects
         ]
     defects.extend(_verify_format(key, expected, head))
-    return defects
+    return defects, not doubted
 
 
 def check_head(

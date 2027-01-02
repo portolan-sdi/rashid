@@ -17,6 +17,7 @@ from hypothesis import strategies as st
 
 from rashid_core import Finding, Severity, _store, validate_data
 from rashid_core.catalog import CatalogGraph
+from rashid_core.report import IntegrityCoverage
 from tests._https import HttpsServer, Route, serving
 from tests.conftest import CatalogBuilder
 from tests.unit.test_data_zarr import STORES, zarr_asset
@@ -169,6 +170,40 @@ def test_a_budget_adds_no_error_and_hides_none_in_silence(
             f.json_pointer is not None and f.json_pointer.startswith(f"/assets/{key}")
             for f in limited
         )
+
+
+@given(files=_FILES, budget=_BUDGETS)
+def test_no_status_says_more_than_the_bytes(
+    server: HttpsServer, files: list[_File], budget: int
+) -> None:
+    graph = _serve(server, files)
+    integrity = IntegrityCoverage(budget)
+    findings = validate_data(graph, download_budget=budget, integrity=integrity)
+
+    assert [found.asset for found in integrity.assets] == [f"a{i}" for i in range(len(files))]
+    for file, found in zip(files, integrity.assets, strict=True):
+        assert found.size_declared is (file.claim is not None)
+        assert found.checksum_declared is (file.checksum != "absent")
+        assert not found.size_verified or file.claim == 0
+        assert not found.checksum_verified or file.checksum == "right"
+        pointers = {f.json_pointer for f in findings if f.severity is Severity.ERROR}
+        fields = (f"/assets/{found.asset}/file:size", f"/assets/{found.asset}/file:checksum")
+        if found.status == "verified":
+            assert found.checksum_verified
+            assert not pointers & set(fields)
+        elif found.status == "size_mismatch":
+            assert file.claim != 0
+            assert fields[0] in pointers
+        elif found.status == "digest_mismatch":
+            assert file.checksum == "wrong"
+            assert fields[1] in pointers
+        elif found.status == "deferred":
+            assert file.checksum != "absent"
+            assert not pointers & set(fields)
+    rows = integrity.by_subtree()
+    assert [row["assets"] for row in rows] == [len(files)]
+    for name in ("size_declared", "size_verified", "checksum_declared", "checksum_verified"):
+        assert rows[0][name] == sum(getattr(found, name) for found in integrity.assets)
 
 
 @given(files=_FILES)

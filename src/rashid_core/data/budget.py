@@ -16,11 +16,13 @@ from typing import Any
 from rashid_core import _store, _trace
 from rashid_core._href import store_member_href
 from rashid_core._media import is_zarr_store_asset
+from rashid_core._multihash import decode_multihash
 from rashid_core._stac import (
     asset_refers_to_self,
     assets_of,
     is_source_asset,
     read_target,
+    roles_of,
 )
 from rashid_core.catalog import CatalogGraph, Node
 from rashid_core.data._results import DataDefect
@@ -38,6 +40,9 @@ from rashid_core.data.storage import (
     verify_stated_digest,
     verify_stated_size,
 )
+from rashid_core.ids import DAT_CHECKSUM, DAT_SIZE
+from rashid_core.model import Severity
+from rashid_core.report import AssetIntegrity, IntegrityCoverage
 
 # HEADs sent at once for the assets that declare no size.
 _WORKERS = 32
@@ -47,6 +52,16 @@ _UNSIGNED = {HTTPStatus.BAD_REQUEST, HTTPStatus.FORBIDDEN}
 
 # One asset: the path of its object, and its key.
 _Asset = tuple[PurePosixPath, str]
+
+
+@dataclass(frozen=True)
+class Checked:
+    """Whether the declared size and checksum of an asset are right, None where not known, and how."""
+
+    method: str  # one that rashid_core.report.AssetIntegrity names
+    size: bool | None = None
+    digest: bool | None = None
+    deferred: bool = False  # whether the budget left the checksum unread
 
 
 @dataclass
@@ -63,6 +78,7 @@ class DownloadPlan:
     withheld: set[_Asset] = field(default_factory=set)  # assets with a read past the budget
     unsized: set[_Asset] = field(default_factory=set)  # assets whose full read has no known size
     larger: set[_Asset] = field(default_factory=set)  # assets with more bytes than were reserved
+    checked: dict[_Asset, Checked] = field(default_factory=dict)  # assets with a result
     cut: set[PurePosixPath] = field(default_factory=set)  # objects with a zarr.json past it
 
     def head(self, asset: _Asset, url: str) -> dict[str, str]:
@@ -218,14 +234,17 @@ def check_within_budget(
     plan = plan_of(reader)
     whole = partial(check_bytes, key, asset=asset, expected=expected, node=node, reader=reader)
     if plan is None:
-        return whole()
+        return whole()[0]
     name = (node.path, key)
     found = locate(reader, node, read_target(asset) or asset["href"])
     limit = None if found is None else plan.allows(plan.grants, name, found.source)
     stopped: _store.TooLargeError | None = None
     if found is None or limit is not None:
         try:
-            return whole(limit=limit)
+            defects, read = whole(limit=limit)
+            if read:
+                plan.checked[name] = _read_result(asset, defects)
+            return defects
         except _store.TooLargeError as exc:  # the host stated no length, or a shorter one
             stopped = exc
             plan.larger.add(name)
@@ -233,6 +252,7 @@ def check_within_budget(
     if found is None:  # a reader with bytes from https, and no location for them
         plan.withheld.add(name)
         plan.unsized.add(name)
+        plan.checked[name] = Checked("none", deferred=has_checksum(asset))
         return []
     return _check_in_part(plan, name, asset, expected, url=found.source, stopped=stopped)
 
@@ -307,9 +327,71 @@ def _check_in_part(  # noqa: PLR0913 - what to check, and what the full read fou
         plan.withheld.add(name)
     if not reads_whole(asset) and _length(plan.heads.get(name, {})) is None:
         plan.unsized.add(name)
-    return [
-        *unknown_hash(name[1], asset),
-        *(digest or ()),
-        *verify_stated_size(name[1], asset, size, past=past),
-        *start.defects,
-    ]
+    sized = verify_stated_size(name[1], asset, size, past=past)
+    size_ok = None if unsized or declared is None else not sized
+    method = "none" if size_ok is None else "headers" if size is not None else "partial_read"
+    if digest is not None and size_ok is not False:
+        method = "server_digest"
+    plan.checked[name] = Checked(
+        method, size_ok, None if digest is None else not digest, deferred=deferred
+    )
+    return [*unknown_hash(name[1], asset), *(digest or ()), *sized, *start.defects]
+
+
+def _read_result(asset: dict[str, Any], defects: list[DataDefect]) -> Checked:
+    """What a read of every byte found."""
+    wrong = {defect.rule_id for defect in defects if defect.severity is Severity.ERROR}
+    return Checked(
+        "full_read",
+        None if declared_size(asset) is None else DAT_SIZE not in wrong,
+        DAT_CHECKSUM not in wrong if has_checksum(asset) else None,
+    )
+
+
+def reset_integrity(integrity: IntegrityCoverage | None, budget: int | None) -> None:
+    """Drop the results of an earlier run, which this one can end without replacing."""
+    if integrity is not None:
+        integrity.assets.clear()
+        integrity.download_budget = budget or 0
+
+
+def fill_integrity(
+    integrity: IntegrityCoverage | None,
+    nodes: Sequence[Node],
+    graph: CatalogGraph,
+    plan: DownloadPlan | None,
+) -> None:
+    """Give ``integrity`` one result for each asset that is a file of its own, in catalog order."""
+    if integrity is None or plan is None:
+        return
+    for node in nodes:
+        for _pointer, key, asset in assets_of(node):
+            href = asset.get("href")
+            if is_zarr_store_asset(asset) or (
+                isinstance(href, str) and asset_refers_to_self(node, href, graph)
+            ):
+                continue
+            name = (node.path, key)
+            result = plan.checked.get(name, Checked("none"))
+            integrity.assets.append(
+                AssetIntegrity(
+                    path=str(node.path),
+                    asset=key,
+                    status=_status(result),
+                    method=result.method,
+                    roles=tuple(sorted({role.strip() for role in roles_of(asset)} - {""})),
+                    size_declared=declared_size(asset) is not None,
+                    size_verified=result.size is True,
+                    checksum_declared=decode_multihash(asset.get("file:checksum")) is not None,
+                    checksum_verified=result.digest is True,
+                )
+            )
+
+
+def _status(result: Checked) -> str:
+    """One word for the asset. Only a digest of the bytes can verify it, never a size alone."""
+    if result.size is False:
+        return "size_mismatch"
+    if result.digest is not None:
+        return "verified" if result.digest else "digest_mismatch"
+    return "deferred" if result.deferred else "digest_unavailable"

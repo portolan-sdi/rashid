@@ -14,6 +14,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+import jsonschema
 import pytest
 from click.testing import CliRunner
 
@@ -22,7 +23,8 @@ from rashid_core.catalog import CatalogGraph, Node
 from rashid_core.cli import main
 from rashid_core.data import _EndableReader
 from rashid_core.data.budget import check_within_budget, make_plan
-from rashid_core.data.reader import FilesystemHttpReader, LocalOnlyReader, Locator
+from rashid_core.data.reader import BUCKET_PROBE, FilesystemHttpReader, LocalOnlyReader, Locator
+from rashid_core.report import AssetIntegrity, IntegrityCoverage
 from tests import scenarios
 from tests._https import HttpsServer, Route
 from tests.conftest import CatalogBuilder
@@ -30,6 +32,7 @@ from tests.conftest import CatalogBuilder
 pytestmark = pytest.mark.integration
 
 _MB = 1_000_000
+_REPORT_SCHEMA = Path(_store.__file__).parent / "_schemas" / "report" / "v1.1.0" / "schema.json"
 
 
 class StreamOnly(FilesystemHttpReader):
@@ -283,9 +286,11 @@ def test_a_host_that_ignores_ranges_gives_no_false_error(
     asset = _asset(https_server, f"x{query}", _png(100), type=media_type)
     https_server.routes[f"/x{query}"].honor_range = False
     https_server.routes[f"HEAD /x{query}"] = head
-    findings = validate_data(_graph(tmp_path, {"x": asset}), download_budget=5)
+    integrity = IntegrityCoverage()
+    findings = validate_data(_graph(tmp_path, {"x": asset}), download_budget=5, integrity=integrity)
     assert len(findings) == 1
     assert "1 asset(s) not fully checked: a full read would pass" in _note(findings)
+    assert [(a.status, a.size_verified) for a in integrity.assets] == [("deferred", False)]
 
 
 def test_an_asset_of_no_known_size_has_its_own_note(
@@ -344,8 +349,10 @@ def test_a_range_longer_than_the_head_said_refutes_the_size(
     https_server.routes["GET /x.png?v=1"] = Route(
         206, body=_png(16), headers={"Content-Range": "bytes 0-15/*"}
     )
-    (note,) = validate_data(_graph(tmp_path, {"x": asset}), download_budget=0)
+    graph, integrity = _graph(tmp_path, {"x": asset}), IntegrityCoverage()
+    (note,) = validate_data(graph, download_budget=0, integrity=integrity)
     assert note.rule_id == "PTL-DAT-000"
+    assert [a.size_verified for a in integrity.assets] == [False]
 
 
 def test_a_refused_range_leaves_the_format_unverified(
@@ -636,7 +643,8 @@ def test_a_file_larger_than_its_claim_stops_at_the_claim(
 
     monkeypatch.setattr(_store, "stream", counted)
 
-    findings = validate_data(_graph(tmp_path, {"x": asset}), download_budget=2000)
+    graph, integrity = _graph(tmp_path, {"x": asset}), IntegrityCoverage()
+    findings = validate_data(graph, download_budget=2000, integrity=integrity)
 
     assert sum(pulled) <= 1000
     errors = {f.rule_id for f in findings if f.severity is Severity.ERROR}
@@ -645,6 +653,9 @@ def test_a_file_larger_than_its_claim_stops_at_the_claim(
     (size,) = [f for f in findings if f.rule_id == "PTL-DAT-002"]
     assert (size.severity, size.actual) == (Severity.ERROR, 1000)
     assert size.expected == (len(body) if stated else None)  # the host ignores Range
+    (result,) = integrity.assets
+    method = "headers" if stated else "partial_read"
+    assert (result.status, result.method) == ("size_mismatch", method)
 
 
 def test_a_claim_that_the_head_refutes_sends_no_get(
@@ -775,9 +786,16 @@ def test_a_reader_that_gives_no_location_reads_nothing_over_https(
     relative = _graph(tmp_path / "hosted", {"x": {**asset, "href": "./x.png"}})
     relative.base_url = https_server.url("")
 
-    for case in (graph, relative):
-        findings = validate_data(case, reader_factory=StreamOnly, download_budget=1000)
+    unchecked = _graph(tmp_path / "bare", {"x": {**asset, "file:checksum": None}})
+
+    for case in (graph, relative, unchecked):
+        integrity = IntegrityCoverage()
+        findings = validate_data(
+            case, reader_factory=StreamOnly, download_budget=1000, integrity=integrity
+        )
         assert "#/assets/x" in _note(findings)
+        status = "digest_unavailable" if case is unchecked else "deferred"
+        assert [a.status for a in integrity.assets] == [status]
     assert https_server.seen == []
 
 
@@ -951,3 +969,172 @@ def test_deep_raster_pixels_are_counted(
     assert (sum(s.sent for s in gets if "range" in s.headers) > len(body) // 2) is pixels
     assert pixels or "#/assets/a" in _note(findings)
     assert not pixels or not [f for f in findings if "download budget" in f.message]
+
+
+def _integrity_catalog(server: HttpsServer, root: Path) -> str:
+    """One asset for each status, an asset in the catalog tree, and a Zarr store."""
+    big = _png(20_000)
+    thumb = {"roles": ["thumbnail"], "title": "T", "description": "A picture."}
+    stated = _asset(server, "a-digest.png", big, **thumb)
+    server.routes["/a-digest.png"].headers["x-amz-checksum-sha256"] = _b64(
+        hashlib.sha256(big).digest()
+    )
+    wrong = _asset(server, "b-wrong.png", big, **thumb)
+    wrong["file:checksum"] = "1220" + _OTHER.hex()
+    server.routes["/b-wrong.png"].headers.update(server.routes["/a-digest.png"].headers)
+    bare = _asset(server, "e-bare.png", _png(50), **thumb)
+    del bare["file:checksum"]
+    assets = {
+        "a-digest": stated,
+        "b-wrong": wrong,
+        "c-size": _asset(server, "c-size.png", big, **{"file:size": 19_000}, **thumb),
+        "d-later": _asset(server, "d-later.png", big, **{**thumb, "roles": ["data", "visual"]}),
+        "e-bare": bare,
+        "f-read": _asset(server, "f-read.png", _png(40), **{**thumb, "roles": []}),
+        "g-local": {
+            **_asset(server, "g.png", _png(60), **thumb),
+            "href": "./g.png",
+        },
+        "h-store": _zarr_store(server, "s.zarr", 0),
+        "h-upstream": {**_zarr_store(server, "s.zarr", 0), "roles": ["source"]},
+        "i-gone": {**_asset(server, "gone.png", big, **thumb), "href": server.url("gone")},
+        "j-no-href": {**thumb, "type": "image/png"},
+    }
+    graph = _graph(root, assets)
+    (root / "t" / "g.png").write_bytes(_png(60))
+    return str(graph.root_path)
+
+
+def test_the_report_gives_each_asset_a_status_and_a_method(
+    https_server: HttpsServer, tmp_path: Path
+) -> None:
+    root = _integrity_catalog(https_server, tmp_path)
+    args = ["check", "--download-budget", "1000", "--json", root]
+    report = json.loads(CliRunner().invoke(main, args).output)
+
+    integrity = report["integrity"]
+    assert integrity["download_budget"] == 1000
+    assert {
+        a["asset"]: (a["status"], a["method"], a["size_verified"]) for a in integrity["assets"]
+    } == {
+        "a-digest": ("verified", "server_digest", True),
+        "b-wrong": ("digest_mismatch", "server_digest", True),
+        "c-size": ("size_mismatch", "headers", False),
+        "d-later": ("deferred", "headers", True),
+        "e-bare": ("digest_unavailable", "full_read", True),
+        "f-read": ("verified", "full_read", True),
+        "g-local": ("verified", "full_read", True),
+        "i-gone": ("digest_unavailable", "none", False),
+        "j-no-href": ("digest_unavailable", "none", False),
+    }
+    thumbnails = {
+        "role": "thumbnail",
+        "assets": 7,
+        "size_declared": 6,
+        "size_verified": 4,
+        "checksum_declared": 5,
+        "checksum_verified": 2,
+    }
+    by_role = {row["role"]: row for row in integrity["coverage"]["by_role"]}
+    assert list(by_role) == ["data", "thumbnail", "visual", None]
+    assert by_role["thumbnail"] == thumbnails
+    (subtree,) = integrity["coverage"]["by_subtree"]
+    assert (subtree["subtree"], subtree["assets"]) == ("t", 9)
+    jsonschema.validate(report, json.loads(_REPORT_SCHEMA.read_text(encoding="utf-8")))
+
+
+def test_the_text_report_gives_one_coverage_line_for_each_role(
+    https_server: HttpsServer, tmp_path: Path
+) -> None:
+    root = _integrity_catalog(https_server, tmp_path)
+    lines = (
+        CliRunner().invoke(main, ["check", "--download-budget", "1000", root]).output.splitlines()
+    )
+    start = lines.index("Assets with each file field, by role:")
+    assert lines[start + 1 : start + 5] == [
+        "  data: size 100% (100% verified), checksum 100% (0% verified)",
+        "  thumbnail: size 85% (57% verified), checksum 71% (28% verified)",
+        "  visual: size 100% (100% verified), checksum 100% (0% verified)",
+        "  no role: size 100% (100% verified), checksum 100% (100% verified)",
+    ]
+
+
+def test_without_the_option_the_report_has_no_integrity_block(
+    https_server: HttpsServer, tmp_path: Path
+) -> None:
+    root = _integrity_catalog(https_server, tmp_path)
+    assert "integrity" not in json.loads(CliRunner().invoke(main, ["check", "--json", root]).output)
+    assert "by role:" not in CliRunner().invoke(main, ["check", root]).output
+
+
+def test_a_wrong_size_with_a_right_digest_comes_from_the_headers(
+    https_server: HttpsServer, tmp_path: Path
+) -> None:
+    asset = _asset(https_server, "a.csv", _BODY, **{"type": "text/csv", "file:size": 7})
+    https_server.routes["/a.csv"].headers["x-amz-checksum-sha256"] = _b64(_SHA)
+    integrity = IntegrityCoverage(99, [AssetIntegrity("old", "old", "verified", "none")])
+
+    validate_data(_graph(tmp_path, {"a": asset}), download_budget=3, integrity=integrity)
+
+    (found,) = integrity.assets
+    assert (found.status, found.method) == ("size_mismatch", "headers")
+    assert found.checksum_verified
+    assert integrity.download_budget == 3
+
+
+def test_a_failed_read_is_not_deferred_by_a_pixel_read(
+    https_server: HttpsServer, tmp_path: Path
+) -> None:
+    body = b"II*\x00".ljust(100)
+    asset = _asset(https_server, "a.tif", body, type="image/tiff", roles=["data"])
+    https_server.routes["GET /a.tif"] = Route(403)
+    integrity = IntegrityCoverage()
+
+    graph = _graph(tmp_path, {"a": asset})
+    validate_data(graph, deep_raster=True, download_budget=150, integrity=integrity)
+
+    assert [(a.status, a.method) for a in integrity.assets] == [("digest_unavailable", "none")]
+
+
+def test_an_unreachable_raster_is_not_deferred(https_server: HttpsServer, tmp_path: Path) -> None:
+    asset = _asset(https_server, "a.tif", b"II*\x00".ljust(100), type="image/tiff")
+    https_server.routes.clear()
+    integrity = IntegrityCoverage()
+    graph = _graph(tmp_path, {"a": asset})
+    validate_data(graph, deep_raster=True, download_budget=0, integrity=integrity)
+    assert [a.status for a in integrity.assets] == ["digest_unavailable"]
+
+
+def test_a_pass_that_fails_keeps_the_results_before_the_failure(
+    https_server: HttpsServer, tmp_path: Path
+) -> None:
+    class Broken(FilesystemHttpReader):
+        def locate(self, node: Node, href: str) -> Locator | None:
+            if href == BUCKET_PROBE:
+                raise MemoryError
+            return super().locate(node, href)
+
+    builder = CatalogBuilder(tmp_path)
+    builder.collection("a", assets={"x": _asset(https_server, "x.png", _png(50))})
+    builder.collection("b", assets={}, **{"partition:glob": "s3://bucket/parts/*.parquet"})
+    graph = CatalogGraph.load(builder.write())
+    integrity = IntegrityCoverage()
+    findings = validate_data(graph, reader_factory=Broken, download_budget=99, integrity=integrity)
+    assert [f.message for f in findings] == ["data validation could not run: "]
+    assert [(a.path, a.status) for a in integrity.assets] == [("a/collection.json", "verified")]
+
+
+def test_a_role_with_a_line_break_takes_one_line(https_server: HttpsServer, tmp_path: Path) -> None:
+    asset = _asset(https_server, "a.png", _png(9), roles=["data\n  fake: size 0%"])
+    root = str(_graph(tmp_path, {"a": asset}).root_path)
+    output = CliRunner().invoke(main, ["check", "--download-budget", "9", root]).output
+    (line,) = [line for line in output.splitlines() if "fake" in line and "verified" in line]
+    assert line.startswith("  data\\n  fake: size 0%: size 100% (100% verified)")
+
+
+def test_an_asset_at_the_root_is_in_the_subtree_of_the_root() -> None:
+    found = [
+        AssetIntegrity(path, "a", "deferred", "none") for path in ("catalog.json", "x/y/i.json")
+    ]
+    rows = IntegrityCoverage(1, found).by_subtree()
+    assert [(row["subtree"], row["assets"]) for row in rows] == [(".", 1), ("x", 1)]
