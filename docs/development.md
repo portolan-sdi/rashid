@@ -250,7 +250,7 @@ These facts explain code that looks simpler to write another way. Read the secti
 
 ### Remote reads
 
-`rashid_core._store` reads https objects through obstore. obstore builds each request URL from an object path, so it cannot request a URL with a query string, an encoded `/` (`%2F`), or an empty, `.`, or `..` segment. It also refuses a body response with no `Content-Length`. Those requests go through urllib, with the same user agent, https-only redirects, retries, and errors. Unlike obstore, urllib does not retry a body that breaks off part-way. A HEAD for an object's size still requires `Content-Length`, over either transport.
+`rashid_core._store` reads https objects through obstore. obstore builds each request URL from an object path, so it cannot request a URL with a query string, an encoded `/` (`%2F`), or an empty, `.`, or `..` segment. It also refuses a body response with no `Content-Length`. Those requests go through urllib, with the same user agent, https-only redirects, retries, and errors. Unlike obstore, urllib does not retry a body that breaks off part-way. Some hosts compress an answer that nobody asked them to compress. A document with gzip or deflate is decompressed, up to 32 MiB, and any other coding makes it unreadable. A range of a compressed answer is refused, because it is not a part of the file. A HEAD for an object's size still requires `Content-Length`, over either transport.
 
 `read_timeout` limits each wait for bytes to 30 seconds. A stalled server fails, and a large asset that keeps arriving downloads in full. obstore also requires an overall timeout, which is set far past any download that a check makes.
 
