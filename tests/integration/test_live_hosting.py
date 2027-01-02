@@ -86,7 +86,8 @@ def test_a_host_that_denies_only_a_cross_origin_head_is_reported(
 def test_a_correct_host_gets_one_head_with_an_origin(host: HttpsServer) -> None:
     host.routes["/y"] = host.routes["/x"]
     assert _check(host.url("x"), host.url("y")) == []
-    assert sum(s.method == "HEAD" and "origin" in s.headers for s in host.seen) == 1
+    plain = [s for s in host.seen if s.method == "HEAD" and "range" not in s.headers]
+    assert sum("origin" in s.headers for s in plain) == 1
 
 
 class _OriginFails(_DefaultProber):

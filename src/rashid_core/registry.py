@@ -715,6 +715,16 @@ _PASS_CHECKS: tuple[CheckInfo, ...] = (
         stage="live",
     ),
     CheckInfo(
+        ids.LIV_RANGE_CLIENTS,
+        "the server answers suffix ranges, revalidation, and a HEAD with a Range, and lets browsers"
+        " read its error answers",
+        Severity.WARNING,
+        (),
+        stage="live",
+        enables_pass=False,
+        spec_note="Browsers and range readers send these requests; the spec does not require them.",
+    ),
+    CheckInfo(
         ids.ZAR_CORS,
         "the host of a Zarr store permits a cross-origin read of its metadata",
         Severity.WARNING,

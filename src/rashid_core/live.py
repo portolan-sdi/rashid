@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
@@ -29,6 +29,7 @@ from rashid_core._href import (
     location_key,
     normalize_live_base,
     off_https_reference,
+    redirect_url,
     resolve_live_base,
     store_member_href,
     wire_url,
@@ -52,6 +53,7 @@ from rashid_core.ids import (
     LIV_NOT_SERVED,
     LIV_OFF_HTTPS,
     LIV_RANGE,
+    LIV_RANGE_CLIENTS,
     LIV_SELF_BASE,
     LIV_UNAVAILABLE,
     ZAR_CORS,
@@ -263,6 +265,21 @@ class _Target:
             expected=expected,
             actual=actual,
         )
+
+
+class _ClientRequest(NamedTuple):
+    """One request that range readers send, and ``judge``, which says what is wrong with its answer."""
+
+    what: str
+    judge: Callable[[ProbeResponse], str | None]
+    url: str
+    byte_range: str | None = None
+    method: str = "GET"
+    etag: str | None = None
+
+    def headers(self) -> dict[str, str]:
+        sent = {"Range": self.byte_range, "If-None-Match": self.etag}
+        return {name: value for name, value in sent.items() if value is not None}
 
 
 class _HostProbe(NamedTuple):
@@ -623,6 +640,13 @@ def _check_range(rep: _Target, response: ProbeResponse) -> list[Finding]:
     ]
 
 
+# The end of the file that a suffix probe asks for.
+_SUFFIX_BYTES = 8
+# A browser that revalidates its own cache keeps the headers of the cached answer.
+_ONLY_A_SCRIPT = ", which a script that sets If-None-Match itself cannot read"
+# The last segment of a URL that no publisher serves.
+_ABSENT_NAME = "rashid-probe-no-such-file"
+
 _CONTENT_RANGE = re.compile(r"bytes (\d{1,18})-(\d{1,18})/(\d{1,18}|\*)", re.ASCII | re.IGNORECASE)
 # A mid-file probe reads this many bytes, fewer near the end of a small file.
 _MID_BYTES = 16
@@ -763,6 +787,118 @@ def _check_mid_range(
     ]
 
 
+def _client_block(answer: ProbeResponse) -> str | None:
+    """Why a browser cannot read the answer to one of :func:`_client_requests`."""
+    block = _cors_block(answer.chain())
+    if block is None:
+        return None
+    hop, reason = block
+    if hop.stopped is not None and _allows_origin(hop):
+        return f"fails, because {reason}"
+    if hop is not answer:
+        return "goes through a redirect that a browser may not read"
+    script = _ONLY_A_SCRIPT * (answer.status == HTTPStatus.NOT_MODIFIED)
+    return f"has no usable Access-Control-Allow-Origin on its {answer.status} answer{script}"
+
+
+def _client_requests(url: str, size: int, etag: str | None, *, sized: bool) -> list[_ClientRequest]:
+    """What browsers and range readers send next, and the answer each of them needs."""
+    first = max(size - _SUFFIX_BYTES, 0)
+
+    def suffix(answer: ProbeResponse) -> str | None:
+        coding = _encoded(answer)
+        encoded = None if coding is None else f"returned Content-Encoding: {coding}"
+        hidden = ", ".join(_unexposed(answer))
+        unread = f"hides {hidden} from a browser" if hidden else None
+        return encoded or _wrong_range(answer, first, size - 1, size) or unread
+
+    def past_end(answer: ProbeResponse) -> str | None:
+        fine = answer.status in (HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE, HTTPStatus.OK)
+        return None if fine else f"returned {answer.status}, expected 416"
+
+    def status(expected: int) -> Callable[[ProbeResponse], str | None]:
+        def judge(answer: ProbeResponse) -> str | None:
+            stale = expected == HTTPStatus.NOT_MODIFIED and answer.status != expected
+            failed = stale or answer.status >= HTTPStatus.INTERNAL_SERVER_ERROR
+            failed = failed or answer.off_https() is not None
+            return f"returned {answer.status}, expected {expected}" if failed else None
+
+        return judge
+
+    def length(answer: ProbeResponse) -> str | None:
+        stated = _store.content_length(answer.header("content-length"))
+        if answer.status in (HTTPStatus.OK, HTTPStatus.PARTIAL_CONTENT) and stated == size:
+            return None
+        sent = answer.header("content-length")
+        return f"returned {answer.status} with Content-Length {sent}, expected {size}"
+
+    absent = redirect_url(url, _ABSENT_NAME) or url
+    requests = [
+        _ClientRequest(
+            f"a suffix range (bytes=-{size - first})", suffix, url, f"bytes=-{size - first}"
+        ),
+        _ClientRequest("a range past the end of the file", past_end, url, f"bytes={size}-{size}"),
+        _ClientRequest("a GET of a file that does not exist", status(404), absent),
+    ]
+    if sized:  # otherwise the HEAD checks report the plain HEAD
+        what = "a HEAD with a Range header"
+        requests.append(_ClientRequest(what, length, url, "bytes=0-", method="HEAD"))
+    if etag is not None:
+        requests.append(
+            _ClientRequest("a GET that revalidates its ETag", status(304), url, etag=etag)
+        )
+    return requests
+
+
+def _check_client_requests(
+    rep: _Target, ranged: ProbeResponse, prober: Prober, heads: _HeadCache
+) -> list[Finding]:
+    """PTL-LIV-010: one warning for the host with each request it does not answer usefully.
+
+    The spec does not ask for these answers, so no outcome is an error.
+    """
+    size = _file_size(rep, ranged, heads)
+    if not size:
+        return []
+    held = heads.head(rep.url)
+    length = None if held is None else _store.content_length(held.header("content-length"))
+    sized = held is not None and _store.is_success(held.status) and length == size
+    problems: list[str] = []
+    unchecked: list[Finding] = []
+    for asked in _client_requests(rep.url, size, ranged.header("etag"), sized=sized):
+        answer = _ask(
+            replace(rep, url=asked.url), prober, asked.method, asked.headers(), asked.what
+        )
+        if answer is None:
+            return []
+        if isinstance(answer, Finding):
+            unchecked.append(replace(answer, severity=Severity.WARNING))
+            heads.busy.add(href_host(asked.url))
+            break  # the host stopped answering, so leave it alone
+        if answer.status in _THROTTLED:
+            heads.note_busy(rep.url, answer)
+            break
+        served = _store.is_success(answer.status)
+        if served and asked.url == rep.url and _changed(ranged, answer):
+            break  # the file was replaced, so its size says nothing now
+        if answer.failed is not None:
+            problems.append(f"{asked.what} redirects to {answer.failed}")
+            break
+        reason = " and ".join(filter(None, (asked.judge(answer), _client_block(answer))))
+        problems += [f"{asked.what} {reason}"] if reason else []
+    if problems:
+        found = rep.server_finding(
+            LIV_RANGE_CLIENTS,
+            message="some requests of browsers and range readers fail: " + "; ".join(problems),
+            fix_hint=(
+                "answer suffix ranges with 206 and a matching If-None-Match with 304,"
+                " and send the CORS headers with every status"
+            ),
+        )
+        unchecked.append(replace(found, severity=Severity.WARNING))
+    return unchecked
+
+
 def _allows_origin(response: ProbeResponse) -> bool:
     """Whether the response lets the origin that asked, if any, read it: ``*`` or that origin."""
     if response.origin is None:
@@ -822,15 +958,20 @@ def _check_reads(rep: _Target, hops: tuple[ProbeResponse, ...], request: str = "
     ]
 
 
+def _unexposed(response: ProbeResponse) -> list[str]:
+    """The headers that range readers need and the response hides from a script."""
+    exposed = _header_set(response.header("access-control-expose-headers"))
+    if "*" in exposed:
+        return []
+    return [name for name in _REQUIRED_EXPOSED if name.lower() not in exposed]
+
+
 def _check_cors(rep: _Target, response: ProbeResponse, request: str = "") -> list[Finding]:
     blocked = _check_reads(rep, response.chain(), request)
     if blocked:
         # One finding for the root cause: without the read, the exposed headers do not matter.
         return blocked
-    exposed = _header_set(response.header("access-control-expose-headers"))
-    if not rep.partial_read or "*" in exposed:
-        return []
-    missing = [name for name in _REQUIRED_EXPOSED if name.lower() not in exposed]
+    missing = _unexposed(response) if rep.partial_read else []
     if not missing:
         return []
     return [
@@ -874,6 +1015,7 @@ def _check_head_cors(rep: _Target, prober: Prober, heads: _HeadCache) -> list[Fi
     answer = _ask(rep, prober, "HEAD", {}, "a cross-origin HEAD")
     if answer is None or isinstance(answer, Finding):
         return [] if answer is None else [answer]
+    heads.note_busy(rep.url, answer)
     if _store.is_success(answer.status):
         return _check_reads(rep, answer.chain(), "HEAD")
     # A metadata document has no HEAD check that could report the failure instead.
@@ -902,10 +1044,10 @@ def _check_head_cors(rep: _Target, prober: Prober, heads: _HeadCache) -> list[Fi
     ]
 
 
-def _check_hop_preflights(rep: _Target, ranged: ProbeResponse, prober: Prober) -> list[Finding]:
+def _check_hop_preflights(rep: _Target, ranged: ProbeResponse, heads: _HeadCache) -> list[Finding]:
     """The first redirect target whose preflight fails: a browser preflights each one again."""
     # Optional, because a prober that a caller supplies may not know about redirects.
-    preflight_hop = getattr(prober, "preflight_hop", None)
+    preflight_hop = getattr(heads.prober, "preflight_hop", None)
     if preflight_hop is None:
         return []
     for hop in ranged.chain()[1:]:
@@ -915,12 +1057,14 @@ def _check_hop_preflights(rep: _Target, ranged: ProbeResponse, prober: Prober) -
         try:
             response = preflight_hop(url, hop.origin)
         except Exception as exc:  # the redirect target is down, not the host that redirects
+            heads.busy.add(href_host(url))
             reason = _reason(exc)
             message = (
                 f"{containment_href(rep.url)}: CORS preflight of the redirect target {named}"
                 f" failed: {reason}"
             )
             return [rep.unreachable(message)]
+        heads.note_busy(url, response)
         findings = _check_preflight(rep, response, f" of the redirect target {named}")
         if findings:
             return findings
@@ -1061,6 +1205,8 @@ class _HeadCache:
         self.range_judged: set[str] = set()  # URLs whose ranged GET was judged
         self.cors_judged = False
         self.answered = False  # a GET without a login got an answer about a file
+        self.correct: list[tuple[_Target, ProbeResponse]] = []  # a file of each host that passed
+        self.busy: set[str] = set()  # hosts that get no more requests than the checks need
         self.links = (0, 0)  # the link targets with a status, and all of them
         self.denied: dict[str, dict[tuple[int, str], _Denied]] = {}  # host -> (status, who said it)
 
@@ -1072,6 +1218,19 @@ class _HeadCache:
         if all(known is not target for known in same_url):
             same_url.append(target)
         denied.ranged = denied.ranged or ranged
+
+    def note_busy(self, url: str, answer: ProbeResponse) -> None:
+        """Remember the host of ``url``, and the one that answered, when it asks to slow down."""
+        if answer.status in _THROTTLED:
+            self.busy.update((href_host(url), href_host(answer.url or url)))
+
+    def throttled(self) -> set[str]:
+        """The hosts that answered any request of the pass, or the crawl, with one to slow down."""
+        for held in (self._responses, self.ranged, self.middle):
+            for url, answer in held.items():
+                self.note_busy(url, answer)
+        crawled = {href_host(url) for url, status in self._known.items() if status in _THROTTLED}
+        return self.busy | crawled
 
     def prefetch(self, host: str, urls: list[str]) -> None:
         """HEAD ``urls``, all on ``host``, in parallel, ahead of the checks that read them.
@@ -1271,9 +1430,12 @@ def _check_server(
         findings.append(probed.preflighted)
     elif probed.preflighted is not None:
         heads.cors_judged = True
+        heads.note_busy(rep.url, probed.preflighted)
         findings.extend(
-            _check_preflight(rep, probed.preflighted) or _check_hop_preflights(rep, ranged, prober)
+            _check_preflight(rep, probed.preflighted) or _check_hop_preflights(rep, ranged, heads)
         )
+    if rep.partial_read and not findings and not ranged.access_denied():
+        heads.correct.append((rep, ranged))
     return findings
 
 
@@ -1497,7 +1659,7 @@ def _external_outcomes(urls: list[str], prober: Prober) -> dict[str, str]:
 
 
 def _check_external_links(
-    graph: CatalogGraph, base: str, prober: Prober
+    graph: CatalogGraph, base: str, heads: _HeadCache
 ) -> tuple[list[Finding], list[LinkCoverage]]:
     """An info for each link to another host whose page is gone, and counts for all the others.
 
@@ -1506,11 +1668,12 @@ def _check_external_links(
     links = _external_links(graph, base)
     by_host: dict[str, list[str]] = {}
     for url in islice(links, _MAX_EXTERNAL_LINKS):
-        by_host.setdefault(href_host(url), []).append(url)
+        if href_host(url) not in heads.busy:
+            by_host.setdefault(href_host(url), []).append(url)
     outcomes: dict[str, str] = {}
     with ThreadPoolExecutor(max_workers=_EXTERNAL_WORKERS) as pool:
         for found in _trace.pool_map(
-            pool, lambda urls: _external_outcomes(urls, prober), by_host.values()
+            pool, lambda urls: _external_outcomes(urls, heads.prober), by_host.values()
         ):
             outcomes.update(found)
     findings: list[Finding] = []
@@ -1649,12 +1812,14 @@ def _check_zarr_cors(
             heads.answered = heads.answered or response.settled()
         except Exception as exc:  # an unreachable host is reported once
             failed[host] = exc
+            heads.busy.add(host)
             detail = f"the Zarr metadata {named} did not answer"
             findings.extend(_dead_store(node, detail, strict=host == strict_host))
             findings.append(
                 _zarr_unjudged(node, key, f"the Zarr CORS probe of {named} failed: {_reason(exc)}")
             )
             continue
+        heads.note_busy(url, response)
         answered = (
             f"returned {response.status}"
             if response.failed is None
@@ -1862,7 +2027,7 @@ def validate_live(  # noqa: PLR0913 - one argument for each setting of the live 
     findings = _probe_all(graph, by_host, heads, _Publish(base, named, strict))
     external: list[LinkCoverage] = []
     if base is not None:
-        gone, external = _check_external_links(graph, base, prober)
+        gone, external = _check_external_links(graph, base, heads)
         findings.extend(gone)
     if coverage is not None:
         vars(coverage).update(vars(LiveCoverage()))  # the counts of an earlier run go
@@ -1905,6 +2070,29 @@ def _checks_run(
     return {name: value for name, value in status.items() if value is not None}
 
 
+def _check_hosts(by_host: dict[str, list[_Target]], heads: _HeadCache) -> list[Finding]:
+    """The checks of every asset host, which leave only hosts without a finding in ``correct``."""
+    findings: list[Finding] = []
+    for host in sorted(by_host):
+        passed = len(heads.correct)
+        found = _check_host(host, by_host[host], heads.prober, heads)
+        if found:
+            del heads.correct[passed:]
+        findings.extend(found)
+    return findings
+
+
+def _check_correct_hosts(heads: _HeadCache) -> list[Finding]:
+    """The requests of range readers, for each host that passed the required checks."""
+    findings: list[Finding] = []
+    stopped = heads.throttled()
+    for rep, ranged in heads.correct:
+        hosts = {href_host(rep.url), *(href_host(a.url or rep.url) for a in ranged.chain())}
+        if not hosts & {*heads.failed, *stopped, *heads.busy}:
+            findings.extend(_check_client_requests(rep, ranged, heads.prober, heads))
+    return findings
+
+
 def _probe_all(
     graph: CatalogGraph,
     by_host: dict[str, list[_Target]],
@@ -1931,8 +2119,7 @@ def _probe_all(
         findings.append(_unavailable(hint, "."))
         if base is None:
             return findings
-    for host in sorted(by_host):
-        findings.extend(_check_host(host, by_host[host], heads.prober, heads))
+    findings.extend(_check_hosts(by_host, heads))
     if base is None and any(
         f.severity is Severity.WARNING and f.rule_id != LIV_UNAVAILABLE for f in findings
     ):
@@ -1947,4 +2134,5 @@ def _probe_all(
             findings.extend(_check_metadata_host(base_host, links, heads.prober, heads))
         if named:
             findings.extend(_check_self_base(graph, base))
+    findings.extend(_check_correct_hosts(heads))  # last: a host that throttles is then left alone
     return findings

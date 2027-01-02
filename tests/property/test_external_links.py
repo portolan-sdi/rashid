@@ -12,7 +12,12 @@ from hypothesis import strategies as st
 from rashid_core import LiveCoverage, Severity, validate_live
 from rashid_core.catalog import CatalogGraph
 from rashid_core.ids import LIV_LINK_TARGET
-from rashid_core.live import _MAX_EXTERNAL_LINKS, ProbeResponse
+from rashid_core.live import (
+    _MAX_EXTERNAL_LINKS,
+    ProbeResponse,
+    _check_external_links,
+    _HeadCache,
+)
 from tests.conftest import CatalogBuilder
 
 pytestmark = pytest.mark.unit
@@ -152,3 +157,15 @@ def test_a_link_without_a_scheme_is_an_https_link() -> None:
     _findings, coverage, web = _check([{"rel": "via", "href": href} for href in hrefs])
     assert {url for _method, url in web.sent} == {hrefs[1]}
     assert coverage.external_links[0].absent == 1
+
+
+def test_a_host_that_asked_to_slow_down_gets_no_link_request() -> None:
+    builder = CatalogBuilder(Path("catalog"))
+    builder.collection("t", links=[{"rel": "via", "href": "https://a.example/0/200/200"}])
+    documents = {"t/collection.json": builder.collections[0].build()}
+    graph = CatalogGraph.from_documents(Path("catalog"), documents)
+    web = _Web()
+    heads = _HeadCache(web)
+    heads.busy.add("a.example")
+    _findings, (group,) = _check_external_links(graph, _BASE, heads)
+    assert (web.sent, group.not_checked) == ([], 1)

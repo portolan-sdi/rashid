@@ -189,6 +189,7 @@ class TreeProber:
     )
     redirect_http: bool = False
     store_cors: bool = True
+    client_requests: bool = True
 
     def _file(self, url: str) -> Path | None:
         path = self.root / unquote(url.removeprefix(BASE_URL))
@@ -220,6 +221,28 @@ class TreeProber:
         if path is None:
             return ProbeResponse(status=404, headers={})
         return ProbeResponse(status=200, headers={"content-length": str(path.stat().st_size)})
+
+    def request(self, method: str, url: str, headers: dict[str, str]) -> ProbeResponse:
+        """Each request that :class:`Prober` has no method for, answered as RFC 9110 says."""
+        self._up()
+        path = self._file(url)
+        if path is None or not url.startswith(BASE_URL):
+            return ProbeResponse(status=404, headers={"access-control-allow-origin": "*"})
+        size = path.stat().st_size
+        answered = {"access-control-allow-origin": "*", "content-length": str(size)}
+        answered["access-control-expose-headers"] = "Content-Range, Accept-Ranges, ETag"
+        first, _, last = headers.get("Range", "").removeprefix("bytes=").partition("-")
+        if method == "HEAD" or not last:
+            return ProbeResponse(status=200, headers=answered)
+        if not self.client_requests and not first:
+            return ProbeResponse(status=200, headers=answered)
+        start = int(first) if first else max(size - int(last), 0)
+        end = min(int(last), size - 1) if first else size - 1
+        if start > end:
+            return ProbeResponse(status=416, headers=answered)
+        answered["content-range"] = f"bytes {start}-{end}/{size}"
+        answered["content-length"] = str(end - start + 1)
+        return ProbeResponse(status=206, headers=answered)
 
     def preflight(self, url: str) -> ProbeResponse:
         self._up()
@@ -497,6 +520,7 @@ _HOST_FAULTS: dict[str, tuple[dict[str, Any], tuple[str, ...]]] = {
     ids.LIV_CORS_ORIGIN: ({"origin": False}, ()),
     ids.LIV_CORS_EXPOSE: ({"expose": False}, ("vector",)),
     ids.LIV_CORS_PREFLIGHT: ({"preflight_headers": "If-Match"}, ("vector",)),
+    ids.LIV_RANGE_CLIENTS: ({"client_requests": False}, ("vector",)),
     ids.LIV_OFF_HTTPS: ({"redirect_http": True}, ()),
     ids.ZAR_CORS: ({"store_cors": False}, ("zarr",)),
 }

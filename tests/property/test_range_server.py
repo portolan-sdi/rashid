@@ -17,8 +17,10 @@ from rashid_core.catalog import CatalogGraph
 from rashid_core.ids import (
     LIV_CORS_EXPOSE,
     LIV_CORS_ORIGIN,
+    LIV_CORS_PREFLIGHT,
     LIV_NOT_SERVED,
     LIV_RANGE,
+    LIV_RANGE_CLIENTS,
     LIV_UNAVAILABLE,
 )
 from rashid_core.live import ProbeResponse
@@ -33,6 +35,7 @@ _POLICY = {
     "access-control-allow-headers": "*",
     "access-control-expose-headers": "*",
 }
+_ETAG = '"v1"'
 _Edit = Callable[[str, dict[str, str], ProbeResponse], ProbeResponse]
 
 
@@ -48,19 +51,25 @@ class _Host:
         self.edit = edit
 
     def request(self, method: str, url: str, headers: dict[str, str]) -> ProbeResponse:
+        if url.endswith("no-such-file"):
+            return self.edit("missing", headers, ProbeResponse(404, dict(_POLICY)))
         return self.edit(method, headers, self._answer(method, headers))
 
     def _answer(self, method: str, headers: dict[str, str]) -> ProbeResponse:
-        whole = ProbeResponse(200, {**_POLICY, "content-length": str(self.size)})
+        policy = {**_POLICY, "etag": _ETAG}
+        whole = ProbeResponse(200, {**policy, "content-length": str(self.size)})
+        if headers.get("If-None-Match") == _ETAG:
+            return ProbeResponse(304, policy)
         asked = headers.get("Range", "").removeprefix("bytes=")
         if not asked or method != "GET":
             return whole
-        first, last = (int(part) for part in asked.split("-"))
-        last = min(last, self.size - 1)
+        start, end = asked.split("-")
+        first = int(start) if start else max(self.size - int(end), 0)
+        last = min(int(end), self.size - 1) if start else self.size - 1
         if first > last:
-            return ProbeResponse(416, {**_POLICY, "content-range": f"bytes */{self.size}"})
+            return ProbeResponse(416, {**policy, "content-range": f"bytes */{self.size}"})
         stated = {"content-range": f"Bytes {first}-{last}/{self.size}"}
-        return ProbeResponse(206, {**_POLICY, **stated, "content-length": str(last - first + 1)})
+        return ProbeResponse(206, {**policy, **stated, "content-length": str(last - first + 1)})
 
     def get_range(self, url: str) -> ProbeResponse:
         return self.request("GET", url, {"Range": "bytes=0-0"})
@@ -73,7 +82,12 @@ class _Host:
 
 
 def _check(
-    host: _Host, *, based: bool = True, strict: bool = False, coverage: LiveCoverage | None = None
+    host: _Host,
+    *,
+    based: bool = True,
+    strict: bool = False,
+    coverage: LiveCoverage | None = None,
+    known: dict[str, int] | None = None,
 ) -> list[Finding]:
     asset: dict[str, Any] = {"href": f"{_BASE}x.parquet", "type": PARQUET_MEDIA_TYPE}
     builder = CatalogBuilder(Path("catalog"))
@@ -84,7 +98,9 @@ def _check(
     }
     graph = CatalogGraph.from_documents(Path("catalog"), documents)
     base = _BASE if based else None
-    findings = validate_live(graph, host, base_url=base, strict=strict, coverage=coverage)
+    findings = validate_live(
+        graph, host, base_url=base, strict=strict, coverage=coverage, known_statuses=known
+    )
     return [f for f in findings if f.severity is not Severity.INFO]
 
 
@@ -107,7 +123,8 @@ def test_a_correct_host_has_no_finding(size: int, encoding: str | None) -> None:
 
 
 def _mid(headers: dict[str, str]) -> bool:
-    return headers.get("Range", "bytes=0-0") != "bytes=0-0"
+    first, _, last = headers.get("Range", "bytes=0-0").removeprefix("bytes=").partition("-")
+    return first != "" and 0 <= int(last) - int(first) < 16 and headers["Range"] != "bytes=0-0"
 
 
 _MID_FAULTS: list[Callable[[ProbeResponse], ProbeResponse]] = [
@@ -269,6 +286,251 @@ def test_the_size_comes_from_the_head_when_the_range_does_not_state_it() -> None
     assert "bytes=50-65" in asked
 
 
+def _recorder(sent: list[str]) -> _Edit:
+    """Changes no answer, and keeps the Range of each request in ``sent``."""
+
+    def edit(_method: str, headers: dict[str, str], answer: ProbeResponse) -> ProbeResponse:
+        sent.append(headers.get("Range", ""))
+        return answer
+
+    return edit
+
+
+def _without_cors(answer: ProbeResponse) -> ProbeResponse:
+    kept = {k: v for k, v in answer.headers.items() if k != "access-control-allow-origin"}
+    return replace(answer, headers=kept)
+
+
+def _status(status: int) -> Callable[[ProbeResponse], ProbeResponse]:
+    return lambda answer: replace(answer, status=status)
+
+
+_Request = tuple[str, dict[str, str]]
+_CLIENT_FAULTS: dict[
+    str, tuple[Callable[[_Request], bool], Callable[[ProbeResponse], ProbeResponse]]
+] = {
+    "suffix range (bytes=-8) returned 200": (
+        lambda r: r[1].get("Range", "").startswith("bytes=-"),
+        _status(200),
+    ),
+    "suffix range (bytes=-8) returned Content-Range": (
+        lambda r: r[1].get("Range", "").startswith("bytes=-"),
+        lambda a: replace(a, headers={**a.headers, "content-range": "bytes 0-7/9"}),
+    ),
+    "revalidates its ETag returned 500": (lambda r: "If-None-Match" in r[1], _status(500)),
+    "revalidates its ETag returned 200": (lambda r: "If-None-Match" in r[1], _status(200)),
+    "usable Access-Control-Allow-Origin on its 304": (
+        lambda r: "If-None-Match" in r[1],
+        _without_cors,
+    ),
+    "usable Access-Control-Allow-Origin on its 404": (lambda r: r[0] == "missing", _without_cors),
+    "suffix range (bytes=-8) hides Content-Range": (
+        lambda r: r[1].get("Range", "").startswith("bytes=-"),
+        lambda a: replace(a, headers={k: v for k, v in a.headers.items() if "expose" not in k}),
+    ),
+    "past the end of the file returned 400": (
+        lambda r: r[1].get("Range") == "bytes=100-100",
+        _status(400),
+    ),
+    "does not exist returned 302": (
+        lambda r: r[0] == "missing",
+        lambda a: replace(a, status=302, headers={**a.headers, "location": "http://pub.example/"}),
+    ),
+    "does not exist returned 500": (lambda r: r[0] == "missing", _status(500)),
+    "usable Access-Control-Allow-Origin on its 416": (
+        lambda r: r[1].get("Range") == "bytes=100-100",
+        _without_cors,
+    ),
+    "suffix range (bytes=-8) returned Content-Encoding: gzip": (
+        lambda r: r[1].get("Range", "").startswith("bytes=-"),
+        lambda a: replace(a, headers={**a.headers, "content-encoding": "gzip"}),
+    ),
+    "past the end of the file returned 206": (
+        lambda r: r[1].get("Range") == "bytes=100-100",
+        _status(206),
+    ),
+    "past the end of the file returned 404": (
+        lambda r: r[1].get("Range") == "bytes=100-100",
+        _status(404),
+    ),
+    "past the end of the file returned 500": (
+        lambda r: r[1].get("Range") == "bytes=100-100",
+        _status(500),
+    ),
+    "HEAD with a Range header returned 416": (
+        lambda r: r[0] == "HEAD" and "Range" in r[1],
+        _status(416),
+    ),
+    "with Content-Length 1,": (
+        lambda r: r[0] == "HEAD" and "Range" in r[1],
+        lambda a: replace(a, headers={**a.headers, "content-length": "1"}),
+    ),
+}
+
+
+@pytest.mark.parametrize("always", sorted(_CLIENT_FAULTS))
+@given(faults=st.sets(st.sampled_from(sorted(_CLIENT_FAULTS)), max_size=3), based=st.booleans())
+def test_each_request_that_a_client_cannot_use_is_in_the_one_warning(
+    always: str, faults: set[str], *, based: bool
+) -> None:
+    """Never an error and never a second finding, however many requests fail."""
+    applied: set[str] = set()
+
+    def edit(method: str, headers: dict[str, str], answer: ProbeResponse) -> ProbeResponse:
+        for name in sorted({always, *faults}):
+            matches, fault = _CLIENT_FAULTS[name]
+            if matches((method, headers)):
+                applied.add(name)
+                return fault(answer)
+        return answer
+
+    (finding,) = _check(_Host(100, edit), based=based)
+
+    assert (finding.rule_id, finding.severity) == (LIV_RANGE_CLIENTS, Severity.WARNING)
+    assert all(name in finding.message for name in applied)
+
+
+@pytest.mark.parametrize("status", [429, 503, None])
+def test_a_host_that_stops_answering_gets_no_more_requests(status: int | None) -> None:
+    """The requests for range readers go out last, and none of them can fail a strict run."""
+    sent: list[str] = []
+
+    def edit(_method: str, headers: dict[str, str], answer: ProbeResponse) -> ProbeResponse:
+        sent.append(headers.get("Range", ""))
+        if not sent[-1].startswith("bytes=-"):
+            return answer
+        if status is None:
+            raise OSError("connection reset")
+        return replace(answer, status=status)
+
+    findings = _check(_Host(100, edit), strict=True)
+    assert [f.severity for f in findings] == ([Severity.WARNING] if status is None else [])
+    assert sent[-1] == "bytes=-8"
+
+
+@pytest.mark.parametrize("status", [429, 503, None])
+@pytest.mark.parametrize("crawled", [False, True])
+def test_a_host_that_slows_down_on_a_link_gets_no_request_of_a_range_reader(
+    status: int | None, crawled: bool
+) -> None:
+    sent: list[str] = []
+
+    class _BusyLinks(_Host):
+        def head(self, url: str) -> ProbeResponse:
+            if url.endswith(".parquet"):
+                return super().head(url)
+            if status is None:
+                raise OSError("connection reset")
+            return ProbeResponse(200 if crawled else status, _POLICY)
+
+    known = {f"{_BASE}catalog.json": status} if crawled and status is not None else {}
+    _check(_BusyLinks(100, _recorder(sent)), known=known)
+    assert "bytes=50-65" in sent
+    assert not any(asked.startswith("bytes=-") for asked in sent)
+
+
+def test_a_redirect_to_a_dead_host_ends_the_requests_of_a_range_reader() -> None:
+    sent: list[str] = []
+
+    def edit(_method: str, headers: dict[str, str], answer: ProbeResponse) -> ProbeResponse:
+        asked = headers.get("Range", "")
+        sent.append(asked)
+        dead = "https://cdn.example/x, which failed: timed out"
+        return replace(answer, status=302, failed=dead) if asked.startswith("bytes=-") else answer
+
+    (finding,) = _check(_Host(100, edit))
+    assert finding.rule_id == LIV_RANGE_CLIENTS
+    assert "redirects to https://cdn.example/x, which failed" in finding.message
+    assert sent[-1] == "bytes=-8"
+
+
+@pytest.mark.parametrize("stopped", [None, "the redirect names a URL with credentials"])
+def test_a_stopped_redirect_of_a_range_reader_says_why(stopped: str | None) -> None:
+    def edit(_method: str, headers: dict[str, str], answer: ProbeResponse) -> ProbeResponse:
+        if not headers.get("Range", "").startswith("bytes=-"):
+            return answer
+        return ProbeResponse(302, _POLICY if stopped else {}, stopped=stopped)
+
+    (finding,) = _check(_Host(100, edit))
+    assert (str(stopped) in finding.message) is (stopped is not None)
+    assert ("no usable Access-Control-Allow-Origin" in finding.message) is (stopped is None)
+
+
+def _check_assets(host: _Host, assets: dict[str, Any]) -> None:
+    builder = CatalogBuilder(Path("catalog"))
+    builder.collection("t", assets=assets)
+    documents = {
+        "catalog.json": builder.build(),
+        "t/collection.json": builder.collections[0].build(),
+    }
+    validate_live(CatalogGraph.from_documents(Path("catalog"), documents), host)
+
+
+@pytest.mark.parametrize("busy", ["asset", "store"])
+def test_a_host_that_slows_down_late_gets_no_request_of_a_range_reader(busy: str) -> None:
+    """Two publisher hosts lead to one CDN, and the CDN or a store on it asks to slow down."""
+    sent: list[tuple[str, str]] = []
+
+    class _Cdn(_Host):
+        def request(self, method: str, url: str, headers: dict[str, str]) -> ProbeResponse:
+            sent.append((url, headers.get("Range", "")))
+            answer = super().request(method, url, headers)
+            suffix = headers.get("Range", "").startswith("bytes=-")
+            slow = suffix if busy == "asset" else url.endswith("zarr.json")
+            return replace(
+                answer, url="https://cdn.example/x", status=429 if slow else answer.status
+            )
+
+    parquet = {"type": PARQUET_MEDIA_TYPE, "roles": ["data"]}
+    assets = {name: {**parquet, "href": f"https://{name}.example/x"} for name in "ab"}
+    if busy == "store":
+        store = {"href": "https://c.example/x.zarr", "type": "application/vnd.zarr; version=3"}
+        assets["z"] = {**store, "roles": ["data"]}
+    _check_assets(_Cdn(100), assets)
+
+    suffixes = [url for url, asked in sent if asked.startswith("bytes=-")]
+    assert suffixes == (["https://a.example/x"] if busy == "asset" else [])
+
+
+@pytest.mark.parametrize(("sent", "stale"), [('W/"v1"', True), ('"v1"', True), ('W/"v2"', False)])
+def test_a_weak_etag_names_the_same_version(sent: str, stale: bool) -> None:
+    def edit(_method: str, headers: dict[str, str], answer: ProbeResponse) -> ProbeResponse:
+        if "If-None-Match" not in headers:
+            return answer
+        return ProbeResponse(200, {**_POLICY, "etag": sent})
+
+    assert len(_check(_Host(100, edit))) == stale
+
+
+def test_a_304_without_cors_headers_stops_only_a_script() -> None:
+    def edit(_method: str, headers: dict[str, str], answer: ProbeResponse) -> ProbeResponse:
+        return _without_cors(answer) if "If-None-Match" in headers else answer
+
+    (finding,) = _check(_Host(100, edit))
+    assert "a script that sets If-None-Match itself cannot read" in finding.message
+
+
+def test_a_host_with_a_finding_gets_no_request_of_a_range_reader() -> None:
+    sent: list[str] = []
+
+    class _NoPreflight(_Host):
+        def preflight(self, url: str) -> ProbeResponse:
+            return ProbeResponse(403, {})
+
+    (finding,) = _check(_NoPreflight(100, _recorder(sent)))
+    assert finding.rule_id == LIV_CORS_PREFLIGHT
+    assert not any(asked.startswith("bytes=-") for asked in sent)
+
+
+def test_a_file_that_changed_since_its_etag_is_no_finding() -> None:
+    def edit(_method: str, headers: dict[str, str], answer: ProbeResponse) -> ProbeResponse:
+        if "If-None-Match" not in headers:
+            return answer
+        return ProbeResponse(200, {**_POLICY, "etag": '"v2"'})
+
+    assert _check(_Host(100, edit)) == []
+
+
 def test_a_blocked_middle_is_reported_beside_hidden_headers() -> None:
     def edit(method: str, headers: dict[str, str], answer: ProbeResponse) -> ProbeResponse:
         if method == "GET" and _mid(headers):
@@ -281,7 +543,44 @@ def test_a_blocked_middle_is_reported_beside_hidden_headers() -> None:
     assert rules == sorted([LIV_CORS_ORIGIN, LIV_CORS_EXPOSE])
 
 
-@pytest.mark.parametrize("asked", ["bytes=50-65", None])
+@pytest.mark.parametrize("slow", ["GET", "HEAD", "OPTIONS", "drop"])
+def test_a_required_request_that_slows_down_stops_the_others(slow: str) -> None:
+    """The second host leads to the CDN of the first one, or its store drops the connection."""
+    suffixes: list[str] = []
+
+    class _Cdn(_Host):
+        def _from(self, url: str, method: str, answer: ProbeResponse) -> ProbeResponse:
+            busy = "//b." in url and method == slow
+            return replace(
+                answer, url="https://cdn.example/x", status=429 if busy else answer.status
+            )
+
+        def request(self, method: str, url: str, headers: dict[str, str]) -> ProbeResponse:
+            suffixes.extend([url] if headers.get("Range", "").startswith("bytes=-") else [])
+            answer = super().request(method, url, headers)
+            return self._from(url, method, answer)
+
+        def get_range(self, url: str) -> ProbeResponse:
+            if url.endswith("zarr.json"):
+                raise OSError("connection reset")
+            return super().get_range(url)
+
+        def head(self, url: str) -> ProbeResponse:
+            return _Host.request(self, "HEAD", url, {})
+
+        def preflight(self, url: str) -> ProbeResponse:
+            return self._from(url, "OPTIONS", super().preflight(url))
+
+    parquet = {"type": PARQUET_MEDIA_TYPE, "roles": ["data"]}
+    assets = {name: {**parquet, "href": f"https://{name}.example/x"} for name in "ab"}
+    if slow == "drop":
+        kind = "application/vnd.zarr; version=3"
+        assets = {"a": assets["a"], "z": {"href": "https://a.example/x.zarr", "type": kind}}
+    _check_assets(_Cdn(100), assets)
+    assert suffixes == []
+
+
+@pytest.mark.parametrize("asked", [None, "bytes=50-65", "bytes=-8", "bytes=100-100", "bytes=0-"])
 def test_a_file_that_is_replaced_between_two_requests_is_no_fault(asked: str | None) -> None:
     replaced: list[str] = []
 
@@ -296,6 +595,31 @@ def test_a_file_that_is_replaced_between_two_requests_is_no_fault(asked: str | N
     assert replaced
 
 
+@pytest.mark.parametrize("status", [429, None])
+def test_a_redirect_target_that_slows_down_stops_the_other_hosts(status: int | None) -> None:
+    sent: list[str] = []
+    calls: list[str] = []
+
+    class _Shared(_Host):
+        def get_range(self, url: str) -> ProbeResponse:
+            hop = ProbeResponse(302, _POLICY, url=url)
+            return replace(super().get_range(url), url="https://cdn.example/x", redirects=(hop,))
+
+        def preflight_hop(self, url: str, _origin: str) -> ProbeResponse:
+            calls.append(url)
+            if len(calls) == 1:
+                return ProbeResponse(204, _POLICY)
+            if status is None:
+                raise OSError("connection reset")
+            return ProbeResponse(status, _POLICY)
+
+    parquet = {"type": PARQUET_MEDIA_TYPE, "roles": ["data"]}
+    assets = {name: {**parquet, "href": f"https://{name}.example/x"} for name in "ab"}
+    _check_assets(_Shared(100, _recorder(sent)), assets)
+    assert len(calls) == 2
+    assert "bytes=-8" not in sent
+
+
 def test_a_new_version_does_not_excuse_an_ignored_range() -> None:
     def edit(_method: str, headers: dict[str, str], answer: ProbeResponse) -> ProbeResponse:
         whole = headers.get("Range") == "bytes=50-65"
@@ -305,6 +629,38 @@ def test_a_new_version_does_not_excuse_an_ignored_range() -> None:
         )
 
     assert [f.rule_id for f in _check(_Host(100, edit))] == [LIV_RANGE]
+
+
+def test_an_error_with_its_own_etag_is_judged() -> None:
+    def edit(_method: str, headers: dict[str, str], answer: ProbeResponse) -> ProbeResponse:
+        past = headers.get("Range") == "bytes=100-100"
+        tag = {"etag": '"error-page"' if past else '"v1"'}
+        return replace(answer, headers=tag if past else {**answer.headers, **tag})
+
+    assert [f.rule_id for f in _check(_Host(100, edit))] == [LIV_RANGE_CLIENTS]
+
+
+def test_a_host_that_drops_an_optional_request_gets_no_more_of_them() -> None:
+    sent: list[str] = []
+
+    class _Drops(_Host):
+        def get_range(self, url: str) -> ProbeResponse:
+            if "//b." not in url:
+                return super().get_range(url)
+            hop = ProbeResponse(302, _POLICY, url=url)
+            return replace(super().get_range(url), url="https://a.example/x", redirects=(hop,))
+
+        def request(self, method: str, url: str, headers: dict[str, str]) -> ProbeResponse:
+            if headers.get("Range") == "bytes=-8":
+                sent.append(url)
+                raise OSError("connection reset")
+            return super().request(method, url, headers)
+
+    parquet = {"type": PARQUET_MEDIA_TYPE, "roles": ["data"]}
+    _check_assets(
+        _Drops(100), {name: {**parquet, "href": f"https://{name}.example/x"} for name in "ab"}
+    )
+    assert sent == ["https://a.example/x"]
 
 
 def test_a_policy_that_is_reported_for_the_first_byte_is_not_reported_again() -> None:
