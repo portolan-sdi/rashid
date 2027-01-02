@@ -39,7 +39,7 @@ from rashid_core.ids import (
 from rashid_core.live import ProbeResponse, _DefaultProber
 from rashid_core.model import Severity
 from tests._https import HttpsServer, Route
-from tests.conftest import VALID_MULTIHASH, CatalogBuilder, mutate_json
+from tests.conftest import VALID_MULTIHASH, CatalogBuilder, default_asset, mutate_json
 
 pytestmark = pytest.mark.unit
 
@@ -598,6 +598,16 @@ def test_relative_hrefs_probe_the_publish_host_only(catalog: CatalogBuilder) -> 
     validate_live(graph, prober, base_url="https://data.example.org/cat")
     hosts = {u.split("/")[2] for u in prober.range_calls}
     assert hosts == {"data.example.org"}
+
+
+def test_the_metadata_rules_know_the_live_base_url(catalog: CatalogBuilder) -> None:
+    catalog.collection(
+        "roads",
+        assets={"me": {**default_asset(), "href": "https://pub.example/c/roads/collection.json"}},
+    )
+    options = ValidationOptions(data=False, live_base_url="https://pub.example/c")
+    report = validate(catalog.write(), options=options)
+    assert "self-referencing" in " ".join(f.message for f in report.findings)
 
 
 def test_runner_threads_live_base_url(catalog: CatalogBuilder) -> None:

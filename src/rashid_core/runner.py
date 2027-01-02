@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from rashid_core import _store, _trace
-from rashid_core._href import is_catalog_url, split_catalog_url
+from rashid_core._href import is_catalog_url, normalize_live_base, split_catalog_url
 from rashid_core._jsonschema import SchemaError
 from rashid_core._profile import declared_schema_uris
 from rashid_core.catalog import ROOT_CATALOG, CatalogGraph
@@ -365,6 +365,8 @@ def _validate_graph(
 ) -> Report:
     """Run every rule and every requested pass over a loaded graph."""
     findings: list[Finding] = list(preamble)
+    if options.live_base_url is not None:
+        graph.live_base_url = normalize_live_base(options.live_base_url)
 
     root_node = graph.nodes.get(ROOT_CATALOG)
     if root_node is None or graph.root is None:

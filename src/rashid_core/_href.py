@@ -325,8 +325,12 @@ def normalize_live_base(base_url: str) -> str:
     Security: https only, because a hostile tree's hrefs join onto the base to form probe URLs.
     """
     parsed = split_href(base_url)
-    if parsed is None or not is_https_href(base_url) or not parsed.netloc:
-        raise ValueError(f"live base_url must be an https URL, got: {base_url!r}")
+    plain = _has_url_form(base_url) and not (set("?#") & set(base_url)) and is_https_href(base_url)
+    hosted = parsed is not None and is_iri_reference(f"https://{parsed.netloc}/")
+    if parsed is None or not (plain and hosted and parsed.hostname and location_key(base_url)):
+        raise ValueError(
+            f"live base_url must be an https URL without a query or fragment, got: {base_url!r}"
+        )
     return base_url.rstrip("/") + "/"
 
 
@@ -368,7 +372,10 @@ def resolve_live_base(
     if named is not None:
         return normalize_live_base(named), True
     if claimed is not None and is_catalog_url(claimed) and _has_url_form(claimed):
-        return normalize_live_base(claimed), False
+        try:
+            return normalize_live_base(claimed), False
+        except ValueError:  # a self link with a bad port places the catalog nowhere
+            return None, False
     return None, False
 
 
@@ -455,7 +462,16 @@ def iri_to_uri(iri: str) -> str:
     """
     origin = _ORIGIN.match(iri)
     head = origin[0] if origin is not None else ""
-    return head + _NON_ASCII.sub(lambda run: quote(run[0], safe=""), iri[len(head) :])
+    return head + _escape_non_ascii(iri[len(head) :])
+
+
+def _escape_unsendable(text: str) -> str:
+    """``text`` with each space, control, and non-ASCII character escaped, as a request has it."""
+    return re.sub(r"[^!-~]+", lambda run: quote(run[0], safe=""), text)
+
+
+def _escape_non_ascii(text: str) -> str:
+    return _NON_ASCII.sub(lambda run: quote(run[0], safe=""), text)
 
 
 _PORT = re.compile(r":[0-9]*$")
@@ -494,14 +510,14 @@ def object_location(url: str, *, base: str | None = None) -> tuple[str, str, str
     except ValueError:
         return None
     parsed = split_href(resolved)
-    if parsed is None:
+    if parsed is None or not _has_url_form(resolved.partition("#")[0]):
         return None
     if parsed.scheme == "file":
         path = posixpath.normpath(unquote(parsed.path))
     else:
         stored = store_path(parsed)
-        path = parsed.path if stored is None else stored
-    return parsed.scheme.lower(), url_authority(parsed), path, parsed.query
+        path = _escape_unsendable(parsed.path) if stored is None else stored
+    return parsed.scheme.lower(), url_authority(parsed), path, _escape_unsendable(parsed.query)
 
 
 def wire_url(base: str, rel: str) -> str:

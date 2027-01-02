@@ -13,7 +13,7 @@ from typing import Any
 import click
 
 from rashid_core import ValidationOptions, _json, _profile, _trace
-from rashid_core._href import is_catalog_url, is_uri_reference, split_href
+from rashid_core._href import is_catalog_url, is_uri_reference, normalize_live_base, split_href
 from rashid_core.data.reader import LocalOnlyReader
 from rashid_core.model import Severity
 from rashid_core.report import Report
@@ -157,6 +157,13 @@ def main(
     ctx.obj = {"timings": timings_mode is not None}
 
 
+def _publish_base(_ctx: click.Context, _param: click.Parameter, value: str | None) -> str | None:
+    try:
+        return None if value is None else normalize_live_base(value)
+    except ValueError as exc:
+        raise click.BadParameter(str(exc)) from exc
+
+
 @main.command()
 @click.argument("catalog", type=CatalogLocation(), metavar="CATALOG")
 @click.option("--json", "as_json", is_flag=True, help="Emit the report as JSON.")
@@ -225,6 +232,7 @@ def main(
 @click.option(
     "--live-base-url",
     metavar="URL",
+    callback=_publish_base,
     default=None,
     help="Publish base URL for a directory. Not needed for a catalog URL, nor when the "
     "root catalog carries an absolute self link.",

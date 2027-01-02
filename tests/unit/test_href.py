@@ -451,6 +451,11 @@ def test_a_reference_without_a_path_keeps_the_base_path(location: str, target: s
     assert redirect_url("https://h.example/a//../b?", location) == f"https://h.example/{target}"
 
 
+@pytest.mark.parametrize("claimed", ["https://h.example:99999/c/", "https://h.example:x/c/"])
+def test_a_self_link_with_a_bad_port_gives_no_base(claimed: str) -> None:
+    assert resolve_live_base(None, None, claimed) == (None, False)
+
+
 @pytest.mark.parametrize(
     ("location", "target"),
     [
@@ -462,3 +467,44 @@ def test_a_reference_without_a_path_keeps_the_base_path(location: str, target: s
 )
 def test_a_redirect_is_read_as_a_browser_reads_it(location: str, target: str) -> None:
     assert redirect_url("https://h.example/d/e", location) == target
+
+
+def test_a_crawled_base_with_a_space_is_a_base() -> None:
+    crawled = "https://pub.example/my catalog/"  # the transport encodes the space
+    assert resolve_live_base(None, crawled, None) == (crawled, True)
+
+
+@pytest.mark.parametrize("host", ["bad host", "a<b", "", ":443", "h:port"])
+def test_a_publish_base_needs_a_host_that_a_url_can_name(host: str) -> None:
+    with pytest.raises(ValueError, match="live base_url must be an https URL"):
+        normalize_live_base(f"https://{host}/c/")
+
+
+def test_an_escaped_slash_does_not_change_how_a_path_compares() -> None:
+    """Such a path stays encoded, and a raw character in it is its own escape."""
+    raw, escaped = (f"https://pub.example/{name}%2Fv/x" for name in ("東", "%E6%9D%B1"))
+    assert object_location(raw) == object_location(escaped)
+
+
+@pytest.mark.parametrize(
+    ("raw", "escaped"),
+    [
+        ("https://h/x?v=\u6771", "https://h/x?v=%E6%9D%B1"),
+        ("https://h/my catalog%2Fv/x", "https://h/my%20catalog%2Fv/x"),
+    ],
+)
+def test_a_location_is_compared_as_the_request_sends_it(raw: str, escaped: str) -> None:
+    assert object_location(raw) == object_location(escaped) is not None
+
+
+def test_a_url_that_no_request_can_hold_has_no_location() -> None:
+    assert object_location("https://h/\ud800.json?v=1") is None
+
+
+def test_a_fragment_that_no_url_can_hold_does_not_hide_the_file() -> None:
+    assert object_location("https://h/x#\ud800") == object_location("https://h/x")
+
+
+def test_a_publish_base_needs_a_path_that_a_url_can_hold() -> None:
+    with pytest.raises(ValueError, match="live base_url must be"):
+        normalize_live_base("https://h/\ud800/")

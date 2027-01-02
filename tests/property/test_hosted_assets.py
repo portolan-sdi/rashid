@@ -10,6 +10,7 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from rashid_core import Severity
+from rashid_core._stac import asset_refers_to_self
 from rashid_core.catalog import CatalogGraph
 from rashid_core.rules.assets import AssetFileFieldsRule
 from tests.conftest import CatalogBuilder, default_asset
@@ -30,12 +31,13 @@ def _spelled(draw: st.DrawFn, host: str) -> str:
     return name if ":" in name else name + draw(st.sampled_from(["", ":443"]))
 
 
-#: The hosts that the root ``self`` link and the crawl give, each optional.
-_KNOWN_HOSTS = st.tuples(st.none() | _HOSTS, st.none() | _HOSTS)
+#: The hosts that the root ``self`` link, the crawl, and ``--live-base-url`` give, each optional.
+_Known = tuple[str | None, str | None, str | None]
+_KNOWN_HOSTS = st.tuples(st.none() | _HOSTS, st.none() | _HOSTS, st.none() | _HOSTS)
 
 
-def _severities(asset: dict[str, Any], known: tuple[str | None, str | None]) -> list[Severity]:
-    self_host, base_host = known
+def _severities(asset: dict[str, Any], known: _Known) -> list[Severity]:
+    self_host, base_host, live_host = known
     builder = CatalogBuilder(Path("catalog"))
     builder.collection("t", assets={"x": asset})
     root = builder.build()
@@ -44,6 +46,7 @@ def _severities(asset: dict[str, Any], known: tuple[str | None, str | None]) -> 
     documents = {"catalog.json": root, "t/collection.json": builder.collections[0].build()}
     graph = CatalogGraph.from_documents(Path("catalog"), documents)
     graph.base_url = f"https://{base_host}/c/" if base_host is not None else None
+    graph.live_base_url = f"https://{live_host}/c/" if live_host is not None else None
     (node,) = graph.iter("collection")
     return [finding.severity for finding in AssetFileFieldsRule().check(node, graph)]
 
@@ -60,7 +63,7 @@ def test_severity_depends_only_on_whether_the_host_matches(
     data: st.DataObject,
     incomplete: tuple[dict[str, Any], int],
     path: str,
-    known: tuple[str | None, str | None],
+    known: _Known,
 ) -> None:
     asset, absent = incomplete
     named = [host for host in known if host is not None]
@@ -77,7 +80,7 @@ def test_severity_depends_only_on_whether_the_host_matches(
 def test_any_https_copy_on_a_known_host_makes_it_hosted(
     incomplete: tuple[dict[str, Any], int],
     hosts: list[str],
-    known: tuple[str | None, str | None],
+    known: _Known,
 ) -> None:
     asset, absent = incomplete
     asset["href"] = "s3://bucket/x.parquet"
@@ -90,8 +93,33 @@ def test_any_https_copy_on_a_known_host_makes_it_hosted(
 
 @given(_incomplete_assets(), _PATHS, _KNOWN_HOSTS)
 def test_a_relative_href_is_always_hosted(
-    incomplete: tuple[dict[str, Any], int], path: str, known: tuple[str | None, str | None]
+    incomplete: tuple[dict[str, Any], int], path: str, known: _Known
 ) -> None:
     asset, absent = incomplete
     asset["href"] = f"./{path}x.parquet"
     assert _severities(asset, known) == [Severity.WARNING] * absent
+
+
+@given(
+    bases=st.permutations(["crawl", "live", "self"]),
+    count=st.integers(0, 3),
+    role=st.sampled_from(["data", "source"]),
+)
+def test_every_known_base_shows_a_self_reference(bases: list[str], count: int, role: str) -> None:
+    """One known base is enough, whichever way rashid learned it; with none the host is unknown."""
+    known = set(bases[:count])
+    builder = CatalogBuilder(Path("catalog"))
+    href = "https://pub.example/c/t/collection.json"
+    builder.collection("t", assets={"x": {"href": href, "roles": [role]}})
+    root = builder.build()
+    if "self" in known:
+        root["links"].append({"rel": "self", "href": "https://pub.example/c/catalog.json"})
+    graph = CatalogGraph.from_documents(
+        Path("catalog"),
+        {"catalog.json": root, "t/collection.json": builder.collections[0].build()},
+    )
+    graph.base_url = "https://pub.example/c/" if "crawl" in known else None
+    graph.live_base_url = "https://pub.example/c/" if "live" in known else None
+    (node,) = graph.iter("collection")
+
+    assert asset_refers_to_self(node, href, graph) is bool(known)

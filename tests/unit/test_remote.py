@@ -836,6 +836,28 @@ def test_cli_rejects_http_with_a_clear_message() -> None:
     assert "only https" in result.output
 
 
+@pytest.mark.parametrize(
+    "base",
+    [
+        "http://pub.example/",
+        "pub.example",
+        "https://",
+        "https://[",
+        "https://:443/",
+        "https://pub.example:99999/",
+        "https://pub.example/c/#v",
+        "https://pub.example/c?v=1",
+    ],
+)
+@pytest.mark.parametrize("live", ["--live", "--no-live"])
+def test_cli_refuses_a_live_base_url_that_is_not_https(
+    tmp_path: Path, base: str, live: str
+) -> None:
+    result = CliRunner().invoke(main, ["check", str(tmp_path), live, "--live-base-url", base])
+    assert result.exit_code == 2
+    assert "must be an https URL" in result.output
+
+
 def test_cli_refuses_live_base_url_with_a_url() -> None:
     result = CliRunner().invoke(main, ["check", _ROOT_URL, "--live-base-url", _BASE])
     assert result.exit_code == 2
