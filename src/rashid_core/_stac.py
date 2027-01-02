@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import os.path
 import re
+from calendar import monthrange
 from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import PurePosixPath
 from typing import Any, Literal, TypeGuard
 from urllib.parse import quote
@@ -227,18 +228,38 @@ def read_target(asset: dict[str, Any]) -> str | None:
     return https_alternate(asset)
 
 
+# RFC 3339, section 5.6. Its note lets a space stand for the T.
+_DATE_TIME = re.compile(
+    r"(?P<minute>[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ](?:[01][0-9]|2[0-3]):[0-9]{2}):(?P<second>[0-9]{2})"
+    r"(?:\.(?P<fraction>[0-9]+))?(?P<offset>[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
+)
+
+
 def parse_rfc3339(value: object) -> datetime | None:
-    """Parse an RFC 3339 date-time; None when invalid or offset-less."""
-    if not isinstance(value, str):
+    """Parse an RFC 3339 date-time; None when invalid or offset-less.
+
+    A leap second gives the last microsecond before it ends, because a datetime has no second 60.
+    """
+    match = _DATE_TIME.fullmatch(value) if isinstance(value, str) else None
+    if match is None:
         return None
-    normalized = value.replace("Z", "+00:00").replace("z", "+00:00")
+    second, fraction = match["second"], (match["fraction"] or "")[:6].ljust(6, "0")
+    leaps = second == "60"
+    if leaps:
+        second, fraction = "59", "999999"
+    offset = match["offset"] if match["offset"] not in "Zz" else "+00:00"
     try:
-        parsed = datetime.fromisoformat(normalized)
-    except ValueError:
+        parsed = datetime.fromisoformat(f"{match['minute'].upper()}:{second}.{fraction}{offset}")
+        return None if leaps and not _ends_a_month(parsed) else parsed
+    except (ValueError, OverflowError):
         return None
-    if parsed.tzinfo is None:
-        return None
-    return parsed
+
+
+def _ends_a_month(moment: datetime) -> bool:
+    """Whether a time is in the last minute of a month in UTC, where leap seconds occur."""
+    utc = moment.astimezone(UTC)
+    last_day = monthrange(utc.year, utc.month)[1]
+    return (utc.day, utc.hour, utc.minute) == (last_day, 23, 59)
 
 
 def asset_refers_to_self(node: Node, href: str, graph: CatalogGraph | None = None) -> bool:
