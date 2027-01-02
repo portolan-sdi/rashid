@@ -1,4 +1,4 @@
-"""An answer that can differ from the file, because the host compressed it."""
+"""An answer that can differ from the file: compressed, cut short, or with a status other than 200."""
 
 from __future__ import annotations
 
@@ -69,3 +69,26 @@ def test_an_uncompressed_answer_still_proves_the_fields_wrong(
         "PTL-DAT-001",
         "PTL-DAT-002",
     }
+
+
+@pytest.mark.parametrize("status", [203, 206])
+@pytest.mark.parametrize("right", [True, False])
+def test_another_success_can_prove_the_fields_right_but_not_wrong(
+    https_server: HttpsServer, tmp_path: Path, status: int, right: bool
+) -> None:
+    https_server.routes["/x.csv?q=1"] = Route(status, body=_FILE if right else _FILE[:9])
+    graph = _graph(tmp_path, https_server.url("x.csv?q=1"), _FILE, len(_FILE))
+    assert [(f.rule_id, f.severity) for f in validate_data(graph)] == (
+        [] if right else [("PTL-DAT-001", Severity.INFO)]
+    )
+
+
+def test_a_body_that_ends_early_does_not_prove_the_fields_wrong(
+    https_server: HttpsServer, tmp_path: Path
+) -> None:
+    headers = {"Content-Length": str(len(_FILE)), "Connection": "close"}
+    https_server.routes["/x.csv?q=1"] = Route(body=_FILE[:9], headers=headers, length=False)
+    graph = _graph(tmp_path, https_server.url("x.csv?q=1"), _FILE, len(_FILE))
+    (found,) = validate_data(graph)
+    assert (found.rule_id, found.severity) == ("PTL-DAT-001", Severity.INFO)
+    assert f"ended after 9 of {len(_FILE)} bytes" in found.message

@@ -486,6 +486,14 @@ def test_head_keeps_the_content_type(https_server: HttpsServer, path: str) -> No
     }
 
 
+def test_a_head_keeps_its_method_after_a_redirect(https_server: HttpsServer) -> None:
+    """Python 3.11 follows it with a GET, which asks for the whole file."""
+    https_server.routes["/old?q=1"] = Route(302, headers={"Location": https_server.url("new")})
+    https_server.routes["/new"] = Route(body=b"abcd")
+    assert _store.head(https_server.url("old?q=1"))["content-length"] == "4"
+    assert [s.method for s in https_server.seen] == ["HEAD", "HEAD"]
+
+
 def test_urllib_refuses_a_redirect_to_a_url_with_a_password(https_server: HttpsServer) -> None:
     target = https_server.url("new.json").replace("https://", "https://user:secret@")
     https_server.routes["/old.json?v=1"] = Route(status=302, headers={"Location": target})

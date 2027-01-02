@@ -99,11 +99,12 @@ class Unsure(bytes):
     why = ""
 
 
-def _unsure(coding: str | None) -> Iterator[Unsure]:
-    """One :class:`Unsure` for a compressed answer."""
-    if is_compressed(coding or ""):
+def _unsure(coding: str | None, status: int = HTTPStatus.OK) -> Iterator[Unsure]:
+    """One :class:`Unsure` for a compressed answer, or for a status other than 200."""
+    compressed = is_compressed(coding or "")
+    if compressed or status != HTTPStatus.OK:
         chunk = Unsure()
-        chunk.why = "compressed it"
+        chunk.why = "compressed it" if compressed else f"answered with status {status}"
         yield chunk
 
 
@@ -258,7 +259,10 @@ def _build_opener(*, follow: bool, public: bool = False) -> OpenerDirector:
                 raise StoreError(
                     f"redirect to a non-https URL refused: {shown_url(newurl)}", refused=True
                 )
-            return super().redirect_request(req, fp, code, msg, headers, newurl)
+            moved = super().redirect_request(req, fp, code, msg, headers, newurl)
+            if moved is not None and req.get_method() == "HEAD":
+                moved.method = "HEAD"  # Python 3.11 follows the redirect of a HEAD with a GET
+            return moved
 
     class _NoRedirects(HTTPRedirectHandler):
         def http_error_302(self, *_args: Any) -> None:
@@ -687,7 +691,12 @@ def stream(url: str, chunk_size: int) -> Iterator[bytes]:
     else:
         _fallback("GET", url, "obstore cannot request this path")
     with _urlopen(url, "GET") as response:
-        yield from _unsure(response.headers.get("Content-Encoding"))
+        yield from _unsure(response.headers.get("Content-Encoding"), response.status)
+        stated = content_length(response.headers.get("Content-Length"))
+        got = 0
         # A filling read can consume EOF with a short chunk, then read TLS past EOF on Windows.
         while chunk := response.read1(chunk_size):
+            got += len(chunk)
             yield chunk
+        if stated is not None and got < stated:
+            raise StoreError(f"GET {shown_url(url)} ended after {got} of {stated} bytes")
