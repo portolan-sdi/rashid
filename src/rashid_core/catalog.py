@@ -8,7 +8,7 @@ from __future__ import annotations
 import os
 import posixpath
 import re
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path, PurePath, PurePosixPath
 from typing import Any, Literal
@@ -452,6 +452,27 @@ class CatalogGraph:
                 if not kinds or self.nodes[path].kind in kinds
             ]
         yield from selected
+
+    def repeats_in_tree(
+        self, kind: Kind, value_of: Callable[[Node], str | None]
+    ) -> Iterator[tuple[Node, Node]]:
+        """Each node whose value an earlier node of its language tree has, with the first such node.
+
+        A lost translation root separates the nodes below it. A value of None never repeats.
+        """
+        first: dict[tuple[str, PurePosixPath | None, frozenset[PurePosixPath]], Node] = {}
+        for node in self.iter(kind):
+            value = value_of(node)
+            if value is None:
+                continue
+            root = self.language_root_of(node)
+            tree = (
+                root.path if root is not None else None,
+                frozenset(self.lost_translations(node.path)),
+            )
+            earlier = first.setdefault((value, *tree), node)
+            if earlier is not node:
+                yield node, earlier
 
     def file_exists(self, rel_path: PurePosixPath) -> bool:
         """True when the walk saw a file at this relative path."""

@@ -89,7 +89,7 @@ def partition_fields(data: dict[str, Any]) -> None:
     (large files MAY be partitioned): the partition extension and its fields."""
     data["partition:scheme"] = "directory"
     data["partition:keys"] = [{"name": "province", "type": "string"}]
-    data["partition:glob"] = "s3://demo-bucket/roads/province=*/*.parquet"
+    data["partition:glob"] = f"s3://demo-bucket/{data['id']}/province=*/*.parquet"
     _extend(data, PARTITION_URI)
 
 

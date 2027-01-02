@@ -1,14 +1,17 @@
-"""Tests for PTL-PRT-001 — a partitioned collection carries the extension fields."""
+"""Tests for the PTL-PRT rules: the extension fields, a listable glob, and one glob per collection."""
 
 from __future__ import annotations
 
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from rashid_core import validate
+from rashid_core.model import Severity
 from tests.conftest import CatalogBuilder, findings_for, mutate_json
+from tests.property.permitted import language_tree
 
 pytestmark = pytest.mark.unit
 
@@ -236,3 +239,67 @@ def test_a_partition_extension_other_than_v1_off_a_collection_gets_cnf_004(
     mutate_json(path, lambda d: d.setdefault("stac_extensions", []).append(uri))
     findings = findings_for(validate(root), "PTL-CNF-004")
     assert [f.actual for f in findings] == [uri]
+
+
+# --- PTL-PRT-003: one glob per collection -----------------------------------
+
+
+def _with_globs(catalog: CatalogBuilder, **globs: str) -> Path:
+    """One partitioned collection for each name, with its glob."""
+    for name in globs:
+        catalog.collection(name).item(f"{name}-1")
+    root = catalog.write()
+    for name, glob in globs.items():
+        path = root / name / "collection.json"
+        mutate_json(path, _make_partitioned)
+        mutate_json(path, partial(dict.update, **{"partition:glob": glob}))
+    return root
+
+
+def test_a_glob_that_another_collection_declares_is_one_warning(catalog: CatalogBuilder) -> None:
+    glob = "s3://bucket/fields/*.parquet"
+    root = _with_globs(catalog, austria=glob, belgium=f" {glob} ", croatia="s3://bucket/hr/*")
+    (finding,) = findings_for(validate(root), "PTL-PRT-003")
+    assert finding.severity is Severity.WARNING
+    assert finding.path == "belgium/collection.json"
+    assert finding.json_pointer == "/partition:glob"
+    assert "'austria/collection.json'" in finding.message
+    assert finding.actual == glob
+
+
+def test_distinct_globs_are_clean(catalog: CatalogBuilder) -> None:
+    root = _with_globs(
+        catalog,
+        austria="s3://bucket/fields/at/*.parquet",
+        belgium="s3://bucket/fields/be/*.parquet",
+    )
+    assert findings_for(validate(root), "PTL-PRT-003") == []
+
+
+def test_one_relative_glob_in_two_directories_is_clean(catalog: CatalogBuilder) -> None:
+    """Each matches the files below its own collection; PTL-PRT-002 reports that it is relative."""
+    report = validate(
+        _with_globs(catalog, austria="./parts/*.parquet", belgium="./parts/*.parquet")
+    )
+    assert findings_for(report, "PTL-PRT-003") == []
+    assert len(findings_for(report, "PTL-PRT-002")) == 2
+
+
+def test_an_empty_glob_is_left_to_the_missing_glob_rule(catalog: CatalogBuilder) -> None:
+    report = validate(_with_globs(catalog, austria=" ", belgium=" "))
+    assert findings_for(report, "PTL-PRT-003") == []
+    assert len(findings_for(report, "PTL-PRT-001")) == 2
+
+
+def test_translations_of_one_collection_share_its_glob(catalog: CatalogBuilder) -> None:
+    root = _with_globs(catalog, austria="s3://bucket/fields/*.parquet")
+    language_tree(root)
+    assert findings_for(validate(root), "PTL-PRT-003") == []
+
+
+def test_a_repeated_glob_hides_its_secret(catalog: CatalogBuilder) -> None:
+    glob = "s3://key:hunter2@bucket/fields/*.parquet"
+    (finding,) = findings_for(
+        validate(_with_globs(catalog, austria=glob, belgium=glob)), "PTL-PRT-003"
+    )
+    assert "hunter2" not in f"{finding.message} {finding.actual} {finding.fix_hint}"

@@ -79,7 +79,11 @@ from rashid_core.rules.links import (
     RequiredLinksRule,
     StructuralLinkTypeRule,
 )
-from rashid_core.rules.partitions import PartitionFieldsRule, PartitionGlobSchemeRule
+from rashid_core.rules.partitions import (
+    PartitionFieldsRule,
+    PartitionGlobSchemeRule,
+    UniquePartitionGlobRule,
+)
 from rashid_core.rules.projection import RemovedEpsgRule
 from rashid_core.rules.provenance import (
     MirrorCanonicalLinkRule,
@@ -206,6 +210,7 @@ DEFAULT_RULES: tuple[Rule, ...] = (
     OverviewDatetimeRule(),
     PartitionFieldsRule(),
     PartitionGlobSchemeRule(),
+    UniquePartitionGlobRule(),
     ClassificationExtensionRule(),
     ClassListRule(),
     NodataClassRule(),
