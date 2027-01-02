@@ -689,8 +689,7 @@ def test_a_host_that_leads_to_http_1_0_gets_no_request_of_a_range_reader(old: st
         return answer
 
     (finding,) = _check(_Host(100, edit))
-    severity = Severity.WARNING if old == "middle" else Severity.ERROR
-    assert (finding.rule_id, finding.severity) == (LIV_HTTP_VERSION, severity)
+    assert (finding.rule_id, finding.severity) == (LIV_HTTP_VERSION, Severity.WARNING)
     assert "bytes=-8" not in sent
 
 
@@ -961,3 +960,29 @@ def test_an_http_1_0_redirect_is_no_proof_when_its_host_serves_the_file_with_htt
     graph = CatalogGraph.from_documents(Path("catalog"), documents)
     findings = validate_live(graph, _Redirects(100), base_url=_BASE)
     assert [f.severity for f in findings if f.rule_id == LIV_HTTP_VERSION] == found
+
+
+@pytest.mark.parametrize("names", ["ab", "ba"])
+def test_an_http_1_0_redirect_alone_is_no_error_in_either_order(names: str) -> None:
+    """Only the GET of the first file states a version, so the order decides what the pass sees."""
+
+    class _Mixed(_Host):
+        def get_range(self, url: str) -> ProbeResponse:
+            answer = replace(super().get_range(url), version=11)
+            if "/r/" not in url:
+                return answer
+            hop = ProbeResponse(302, _POLICY, url=url, version=10)
+            return replace(answer, url="https://cdn.example/b", redirects=(hop,))
+
+    parquet = {"type": PARQUET_MEDIA_TYPE, "roles": ["data"]}
+    hrefs = zip(names, ("./m.parquet", "./r/b.parquet"), strict=True)
+    builder = CatalogBuilder(Path("catalog"))
+    builder.collection("t", assets={name: {**parquet, "href": href} for name, href in hrefs})
+    documents = {
+        "catalog.json": builder.build(),
+        "t/collection.json": builder.collections[0].build(),
+    }
+    graph = CatalogGraph.from_documents(Path("catalog"), documents)
+    findings = validate_live(graph, _Mixed(100), base_url=_BASE)
+    found = [f.severity for f in findings if f.rule_id == LIV_HTTP_VERSION]
+    assert found == ([] if names == "ab" else [Severity.WARNING])

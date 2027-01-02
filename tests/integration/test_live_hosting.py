@@ -778,4 +778,4 @@ def test_a_host_that_only_redirects_over_http_1_0_keeps_its_finding(
         catalog.collection("t", assets={"x": {"href": old.url("x"), "type": PARQUET_MEDIA_TYPE}})
         findings = validate_live(CatalogGraph.load(catalog.write()), base_url=old.base)
     (found,) = [f for f in findings if f.rule_id == LIV_HTTP_VERSION]
-    assert found.severity is Severity.ERROR
+    assert found.severity is (Severity.ERROR if same else Severity.WARNING)

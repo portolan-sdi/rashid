@@ -1498,7 +1498,7 @@ def _preflight(rep: _Target, prober: Prober) -> ProbeResponse | Finding:
 def _note_http_version(rep: _Target, ranged: ProbeResponse, heads: _HeadCache) -> None:
     """PTL-LIV-012: keep one finding for each host that answers with HTTP/1.0, whatever it says.
 
-    A host that only a redirect leads to is not the publisher's, so it gets a warning.
+    It is a warning for a host that only a redirect leads to, or that only a redirect speaks for.
     """
     for answer in ranged.chain():
         host = href_host(answer.url or rep.url)
@@ -1527,7 +1527,8 @@ def _note_http_version(rep: _Target, ranged: ProbeResponse, heads: _HeadCache) -
             expected="HTTP/1.1 or later",
             actual="HTTP/1.0",
         )
-        heads.old_hosts[host] = found if direct else replace(found, severity=Severity.WARNING)
+        sure = direct and not heads.unproven.get(host)
+        heads.old_hosts[host] = found if sure else replace(found, severity=Severity.WARNING)
 
 
 def _check_server(
