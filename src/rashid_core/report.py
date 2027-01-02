@@ -35,6 +35,20 @@ class RuleSummary:
 
 
 @dataclass
+class LinkCoverage:
+    """What the live pass learned about the links with one ``rel`` to one host of somebody else."""
+
+    rel: str
+    host: str
+    served: int = 0
+    absent: int = 0
+    denied: int = 0
+    unreachable: int = 0
+    other: int = 0
+    not_checked: int = 0
+
+
+@dataclass
 class LiveCoverage:
     """What the live pass learned about each declared asset; every asset counts in one of six.
 
@@ -49,6 +63,7 @@ class LiveCoverage:
     not_probed: int = 0
     size_checked: int = 0
     range_checked: int = 0
+    external_links: list[LinkCoverage] = field(default_factory=list)
 
     @property
     def declared(self) -> int:
@@ -58,7 +73,9 @@ class LiveCoverage:
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to a JSON-serializable dict."""
-        return {"assets": {"declared": self.declared, **asdict(self)}}
+        counts = asdict(self)
+        links = counts.pop("external_links")
+        return {"assets": {"declared": self.declared, **counts}, "external_links": links}
 
 
 # The JSON Schema of Report.to_dict(), shipped at _schemas/report/<version>/.

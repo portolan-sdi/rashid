@@ -9,11 +9,11 @@ import logging
 import re
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import timedelta
-from functools import cache
+from functools import cache, partial
 from http import HTTPStatus
 from itertools import chain
 from typing import TYPE_CHECKING, Any
@@ -35,7 +35,11 @@ from rashid_core._href import (
 from rashid_core._http import user_agent
 
 if TYPE_CHECKING:
-    from urllib.request import OpenerDirector, Request
+    from socket import socket
+    from ssl import SSLContext
+    from urllib.request import HTTPSHandler, OpenerDirector, Request
+
+    _Answer = tuple[int, Any]
 
     from obstore.store import HTTPStore
 
@@ -140,10 +144,77 @@ def _urllib_can_read(exc: Exception) -> bool:
 # --- the urllib transport ----------------------------------------------------
 
 
-def _build_opener(*, follow: bool) -> OpenerDirector:
+class PrivateAddressError(ValueError):
+    """A host that has an address outside the public internet, so no request goes to it."""
+
+
+def _addresses(host: str, port: int) -> list[str]:
+    """Every IP address of ``host``."""
+    import socket
+
+    return [str(info[4][0]) for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)]
+
+
+def _public_addresses(host: str, port: int) -> list[str]:
+    """Every address of ``host``; raises :class:`PrivateAddressError` when one is not global."""
+    from ipaddress import ip_address
+
+    found = _addresses(host, port)
+    for address in found:
+        parsed = ip_address(address)
+        parsed = getattr(parsed, "ipv4_mapped", None) or parsed
+        if not parsed.is_global or parsed.is_multicast:
+            raise PrivateAddressError(f"{host} has the non-public address {address}")
+    return found
+
+
+def _connect(addresses: list[str], address: tuple[str, int], *args: Any) -> socket:
+    """A connection to the first of ``addresses`` that accepts one, without another DNS query."""
+    from socket import create_connection
+
+    failure = OSError(f"no address for {address[0]}")
+    for ip in addresses:
+        try:
+            return create_connection((ip, address[1]), *args)
+        except OSError as exc:
+            failure = exc
+    raise failure
+
+
+def _public_handler(context: SSLContext) -> HTTPSHandler:
+    """An https handler that connects, or sends a proxy, only to addresses that it checked."""
+    from http.client import HTTPSConnection
+    from urllib.request import HTTPSHandler
+
+    class _PublicConnection(HTTPSConnection):
+        _tunnel_host: str
+
+        def connect(self) -> None:
+            tunnel: str | None = getattr(self, "_tunnel_host", None)
+            self._checked = _public_addresses(tunnel or self.host, self.port)
+            if tunnel is None:
+                self._create_connection = partial(_connect, self._checked)
+            super().connect()
+
+        def _tunnel(self) -> None:  # http.client has no public way to change the CONNECT target
+            """Ask the proxy for an address that was checked, and keep the name for TLS."""
+            name, self._tunnel_host = self._tunnel_host, self._checked[0]
+            try:
+                super()._tunnel()  # type: ignore[misc]
+            finally:
+                self._tunnel_host = name
+
+    class _PublicHandler(HTTPSHandler):
+        def https_open(self, req: Request) -> Any:
+            return self.do_open(_PublicConnection, req, context=context)
+
+    return _PublicHandler(context=context)
+
+
+def _build_opener(*, follow: bool, public: bool = False) -> OpenerDirector:
     """A urllib opener with the store's TLS options that never steps off https.
 
-    With ``follow``, an off-https redirect raises :class:`StoreError`; without, every 3xx is an error.
+    ``follow``: an off-https redirect raises :class:`StoreError`, where else every 3xx is an error.
     """
     import ssl
     from urllib.request import HTTPRedirectHandler, HTTPSHandler, build_opener
@@ -167,9 +238,8 @@ def _build_opener(*, follow: bool) -> OpenerDirector:
     if CLIENT_OPTIONS.get("allow_invalid_certificates"):
         context.check_hostname = False
         context.verify_mode = ssl.CERT_NONE
-    return build_opener(
-        _HttpsRedirects() if follow else _NoRedirects(), HTTPSHandler(context=context)
-    )
+    https = _public_handler(context) if public else HTTPSHandler(context=context)
+    return build_opener(_HttpsRedirects() if follow else _NoRedirects(), https)
 
 
 @cache
@@ -178,9 +248,9 @@ def _opener() -> OpenerDirector:
 
 
 @cache
-def _probe_opener() -> OpenerDirector:
+def _probe_opener(*, public: bool = False) -> OpenerDirector:
     """The probes' urllib opener: the same TLS options, and every redirect is an answer."""
-    return _build_opener(follow=False)
+    return _build_opener(follow=False, public=public)
 
 
 def _request(
@@ -223,10 +293,11 @@ class Hop:
     failed: str | None = None
 
 
-def _send_probe(request: Request) -> tuple[int, Any]:
+def _send_probe(request: Request, *, public: bool = False) -> tuple[int, Any]:
     """The status and headers of one answer; an HTTP error is an answer like any other."""
+    opener = _probe_opener(public=True) if public else _probe_opener()
     try:
-        with _probe_opener().open(request, timeout=_IDLE.total_seconds()) as response:
+        with opener.open(request, timeout=_IDLE.total_seconds()) as response:
             return response.status, response.headers
     except HTTPError as exc:
         with exc:
@@ -245,21 +316,25 @@ def _next_url(url: str, location: str, followed: int) -> tuple[str | None, str |
     return target, None
 
 
-def _send_hop(request: Request, hops: list[Hop], dead: dict[str, str]) -> tuple[int, Any] | None:
+def _send_hop(
+    request: Request, hops: list[Hop], dead: dict[str, str], send: Callable[[Request], _Answer]
+) -> tuple[int, Any] | None:
     """One answer of a chain; None, with the reason on the last of ``hops``, when its target is down.
 
     ``dead`` maps each other host that did not answer to its error, so nobody waits for it twice.
     """
     host = href_host(request.full_url)
     if not hops:
-        sent = _send_probe(request)
+        sent = send(request)
         dead.pop(host, None)  # it answers again
         return sent
     answered = {href_host(hop.url) for hop in hops}
     reason = None if host in answered else dead.get(host)
     if reason is None:
         try:
-            return _send_probe(request)
+            return send(request)
+        except PrivateAddressError:
+            raise
         except Exception as exc:  # urllib raises many types; the message is what matters
             reason = str(exc)
             # A URLError means that no answer came; a reset or any other error can concern one file.
@@ -271,24 +346,26 @@ def _send_hop(request: Request, hops: list[Hop], dead: dict[str, str]) -> tuple[
     return None
 
 
-def probe(
+def probe(  # noqa: PLR0913 - one argument for each property of the request
     url: str,
     method: str,
     headers: dict[str, str],
     *,
     exact: bool = False,
     dead: dict[str, str] | None = None,
+    public: bool = False,
 ) -> list[Hop]:
-    """Every answer to one probe: each https redirect it followed, then the last one.
+    """Every answer to one probe: each https redirect, then the last one. Nothing is retried.
 
-    An ``Origin`` becomes ``null`` once the chain changes origin, as Fetch says. Nothing is retried.
+    An ``Origin`` becomes ``null`` once the chain changes origin. ``public`` refuses a private host.
     """
     hops: list[Hop] = []
     dead = {} if dead is None else dead
+    send = partial(_send_probe, public=True) if public else _send_probe
     while True:
         request = _request(url, method, headers, exact=exact or bool(hops))
         url = request.full_url  # a relative Location resolves against the URL sent
-        answer = _send_hop(request, hops, dead)
+        answer = _send_hop(request, hops, dead, send)
         if answer is None:
             return hops
         status, answered = answer
@@ -303,6 +380,9 @@ def probe(
             return hops
         if "Origin" in headers and not same_origin(url, target):
             headers = {**headers, "Origin": "null"}
+        if public and target.partition("#")[0] in {hop.url.partition("#")[0] for hop in hops}:
+            hops[-1] = replace(hops[-1], stopped="the redirects lead back to an earlier URL")
+            return hops
         url = target
 
 

@@ -687,7 +687,8 @@ _PASS_CHECKS: tuple[CheckInfo, ...] = (
     ),
     CheckInfo(
         ids.LIV_LINK_TARGET,
-        "every link target under the publish base answers HEAD with 2xx",
+        "every link target under the publish base answers HEAD with 2xx, and no source or license page"
+        " on another host is gone",
         Severity.ERROR,
         ("PORTO-CORE-035", "PORTO-CORE-036", "PORTO-CORE-086", "PORTO-CORE-073"),
         stage="live",

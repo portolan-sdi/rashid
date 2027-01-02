@@ -734,8 +734,8 @@ def test_root_link_from_every_object_is_probed_once(catalog: CatalogBuilder) -> 
     assert prober.head_calls.count(f"{_BASE}/catalog.json") == 1
 
 
-def test_link_on_another_host_is_not_probed(catalog: CatalogBuilder) -> None:
-    # PORTO-CORE-073: the publish host is probed, upstream servers are not.
+def test_link_on_another_host_is_not_judged_by_the_publish_rules(catalog: CatalogBuilder) -> None:
+    # PORTO-CORE-073: the publish host must serve its links, an upstream server need not.
     catalog.collection(
         "roads",
         links=[

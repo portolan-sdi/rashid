@@ -19,7 +19,9 @@ from rashid_core import _store, _trace
 from rashid_core._href import (
     canonical_url,
     containment_href,
+    has_credentials,
     href_host,
+    iri_to_uri,
     is_absolute_href,
     is_https_href,
     live_host_href,
@@ -54,7 +56,7 @@ from rashid_core.ids import (
     ZAR_CORS,
 )
 from rashid_core.model import Finding, Severity, json_pointer
-from rashid_core.report import LiveCoverage
+from rashid_core.report import LinkCoverage, LiveCoverage
 
 log = logging.getLogger(__name__)
 
@@ -77,6 +79,13 @@ _SHOWN = 10
 #: Zarr store metadata documents probed per run, since each is a request to somebody's host.
 #: Stores past the cap are reported as unchecked.
 _MAX_ZARR_PROBES = 64
+
+# Links that lead to somebody else's page, and how many of their URLs and hosts one run asks.
+_EXTERNAL_RELS = ("via", "canonical", "license", "describedby")
+_MAX_EXTERNAL_LINKS = 64
+_EXTERNAL_WORKERS = 8
+# A host that answers so wants fewer requests.
+_THROTTLED = (HTTPStatus.TOO_MANY_REQUESTS, HTTPStatus.SERVICE_UNAVAILABLE)
 
 # An arbitrary origin: a read-permitting CORS policy answers any origin, and a
 # restrictive one will not match this, correctly failing the check.
@@ -176,7 +185,7 @@ class ProbeResponse:
 class Prober(Protocol):
     """Issues the three probe requests against one URL.
 
-    :meth:`head` must be thread-safe: it runs on up to ``_WORKERS`` threads; the others do not.
+    :meth:`head` and the optional ``request`` and ``request_external`` must be thread-safe.
     """
 
     def get_range(self, url: str) -> ProbeResponse:
@@ -292,14 +301,12 @@ def _lower_headers(items: Any) -> dict[str, str]:
 
 
 def _probe_response(
-    url: str,
-    method: str,
-    headers: dict[str, str],
-    *,
-    exact: bool = False,
-    dead: dict[str, str] | None = None,
+    url: str, method: str, headers: dict[str, str], **options: Any
 ) -> ProbeResponse:
-    """The last answer of a probe, holding the redirects before it. A 4xx or 5xx is an answer too."""
+    """The last answer of a probe, holding the redirects before it. A 4xx or 5xx is an answer too.
+
+    ``options`` go to :func:`_store.probe`.
+    """
     hops = [
         ProbeResponse(
             status=hop.status,
@@ -309,7 +316,7 @@ def _probe_response(
             stopped=hop.stopped,
             failed=hop.failed,
         )
-        for hop in _store.probe(url, method, headers, exact=exact, dead=dead)
+        for hop in _store.probe(url, method, headers, **options)
     ]
     return replace(hops[-1], redirects=tuple(hops[:-1]))
 
@@ -364,6 +371,11 @@ class _DefaultProber:
     def request(self, method: str, url: str, headers: dict[str, str]) -> ProbeResponse:
         """One cross-origin request with ``headers``, sent once and never retried."""
         return self._send(url, method, {"Origin": _PROBE_ORIGIN, **headers})
+
+    def request_external(self, method: str, url: str, headers: dict[str, str]) -> ProbeResponse:
+        """:meth:`request` to somebody else's host: ``url`` as written, and no private network."""
+        sent = {"Origin": _PROBE_ORIGIN, **headers}
+        return _probe_response(url, method, sent, exact=True, dead=self._dead, public=True)
 
     def _options(self, url: str, origin: str, *, exact: bool) -> ProbeResponse:
         headers = {
@@ -1275,6 +1287,96 @@ def _check_links(
     return findings
 
 
+def _external_links(graph: CatalogGraph, base: str) -> dict[str, list[_LinkTarget]]:
+    """Links of ``_EXTERNAL_RELS`` to other https hosts by URL, one for each rel, in URL order."""
+    found: dict[str, dict[object, _LinkTarget]] = {}
+    for node in graph.iter(*_LINK_KINDS):
+        if node.parse_error is not None:
+            continue
+        for index, link in indexed_links_of(node):
+            rel, href = link.get("rel"), link.get("href")
+            if rel not in _EXTERNAL_RELS or not isinstance(href, str):
+                continue
+            located = f"https:{href}" if href.startswith("//") else href
+            url = live_host_href("", located, None)  # None for a URL that no request can carry
+            if url is None or has_credentials(url) or href_host(url) == href_host(base):
+                continue
+            url = canonical_url(iri_to_uri(url))
+            target = _LinkTarget(node=node, index=index, rel=rel, href=href, url=url)
+            found.setdefault(url, {}).setdefault(rel, target)
+    return {url: list(found[url].values()) for url in sorted(found)}
+
+
+def _external_outcomes(urls: list[str], prober: Prober) -> dict[str, str]:
+    """The outcome of each of ``urls``, all on one host, which is left alone once it fails.
+
+    A 404 to a HEAD counts only when a GET gives it too: some servers do not answer a HEAD.
+    """
+    request = getattr(prober, "request_external", None)
+    outcomes: dict[str, str] = {}
+    if request is None:
+        return outcomes
+    for url in urls:
+        _trace.count("live.external_heads")
+        try:
+            answer: ProbeResponse = request("HEAD", url, {})
+            if answer.not_served():
+                answer = request("GET", url, {"Range": "bytes=0-0"})
+        except _store.PrivateAddressError:
+            log.debug("external link not followed: %s is on a private network", href_host(url))
+            continue
+        except Exception as exc:  # somebody else's host, so this is no finding
+            log.debug("external link failed: %s", exc)
+            outcomes[url] = "unreachable"
+            break
+        outcomes[url] = answer.outcome()
+        if answer.status in _THROTTLED:
+            break
+    return outcomes
+
+
+def _check_external_links(
+    graph: CatalogGraph, base: str, prober: Prober
+) -> tuple[list[Finding], list[LinkCoverage]]:
+    """An info for each link to another host whose page is gone, and counts for all the others.
+
+    No such host has to meet the hosting requirements (PORTO-CORE-073).
+    """
+    links = _external_links(graph, base)
+    by_host: dict[str, list[str]] = {}
+    for url in islice(links, _MAX_EXTERNAL_LINKS):
+        by_host.setdefault(href_host(url), []).append(url)
+    outcomes: dict[str, str] = {}
+    with ThreadPoolExecutor(max_workers=_EXTERNAL_WORKERS) as pool:
+        for found in _trace.pool_map(
+            pool, lambda urls: _external_outcomes(urls, prober), by_host.values()
+        ):
+            outcomes.update(found)
+    findings: list[Finding] = []
+    groups: dict[tuple[str, str], LinkCoverage] = {}
+    for url, target in ((u, t) for u, targets in links.items() for t in targets):
+        key = (str(target.rel), href_host(url))
+        group = groups.setdefault(key, LinkCoverage(*key))
+        outcome = outcomes.get(url, "not_checked")
+        setattr(group, outcome, getattr(group, outcome) + 1)
+        if outcome == "absent":
+            findings.append(
+                Finding(
+                    rule_id=LIV_LINK_TARGET,
+                    severity=Severity.INFO,
+                    message=(
+                        f"link rel:{target.rel!r} href '{containment_href(target.href)}':"
+                        " the other host has no such page"
+                    ),
+                    path=str(target.node.path),
+                    object_id=target.node.id,
+                    json_pointer=json_pointer("links", target.index, "href"),
+                    fix_hint="link to the page's current address, or remove the link",
+                )
+            )
+    return findings, [groups[key] for key in sorted(groups)]
+
+
 def _check_metadata_host(
     host: str, targets: list[_LinkTarget], prober: Prober, heads: _HeadCache
 ) -> list[Finding]:
@@ -1589,8 +1691,13 @@ def validate_live(  # noqa: PLR0913 - one argument for each setting of the live 
     by_host = _targets_by_host(graph, base, strict=strict)
     heads = _HeadCache(prober, known_statuses)
     findings = _probe_all(graph, by_host, heads, _Publish(base, named, strict))
+    external: list[LinkCoverage] = []
+    if base is not None:
+        gone, external = _check_external_links(graph, base, prober)
+        findings.extend(gone)
     if coverage is not None:
         vars(coverage).update(vars(LiveCoverage()))  # the counts of an earlier run go
+        coverage.external_links.extend(external)
         _count_assets(graph, by_host, heads, coverage)
     return findings
 

@@ -101,7 +101,7 @@
     "live": {
       "description": "What the live pass covered, present when that pass ran.",
       "type": "object",
-      "required": ["assets"],
+      "required": ["assets", "external_links"],
       "properties": {
         "assets": {
           "description": "Counts of assets. `served`, `absent`, `denied`, `unreachable`, `other`, and `not_probed` add up to `declared`.",
@@ -147,6 +147,37 @@
             }
           },
           "additionalProperties": false
+        },
+        "external_links": {
+          "description": "Counts of distinct `via`, `canonical`, `license`, and `describedby` targets on hosts other than the publisher's, by relation and host. Empty when the publish base is not known.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "rel",
+              "host",
+              "served",
+              "absent",
+              "denied",
+              "unreachable",
+              "other",
+              "not_checked"
+            ],
+            "properties": {
+              "rel": {"enum": ["via", "canonical", "license", "describedby"]},
+              "host": {"type": "string"},
+              "served": {"$ref": "#/$defs/count"},
+              "absent": {"$ref": "#/$defs/count"},
+              "denied": {"$ref": "#/$defs/count"},
+              "unreachable": {"$ref": "#/$defs/count"},
+              "other": {"$ref": "#/$defs/count"},
+              "not_checked": {
+                "description": "Targets past the limit of one run, after their host failed, or on a private network, and every target when the prober cannot ask other hosts.",
+                "$ref": "#/$defs/count"
+              }
+            },
+            "additionalProperties": false
+          }
         }
       },
       "additionalProperties": false

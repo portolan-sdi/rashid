@@ -12,7 +12,7 @@ from jsonschema import Draft202012Validator
 
 from rashid_core import ValidationOptions, _profile, validate
 from rashid_core.cli import main
-from rashid_core.report import REPORT_SCHEMA_URI, REPORT_VERSION
+from rashid_core.report import REPORT_SCHEMA_URI, REPORT_VERSION, LinkCoverage, LiveCoverage, Report
 from tests.conftest import PORTOLAN_URI, CatalogBuilder, default_asset, mutate_json
 
 pytestmark = pytest.mark.unit
@@ -68,6 +68,13 @@ def test_a_live_report_states_its_coverage(catalog: CatalogBuilder) -> None:
     text = CliRunner().invoke(main, ["check", "--no-data", "--live", root]).output
     assert "Live: 1 asset(s) declared: 1 not probed." in text
     assert "live" not in _cli_report(["check", "--json", "--no-data", root])
+
+
+def test_counts_of_external_links_match_the_schema() -> None:
+    coverage = LiveCoverage(served=1, external_links=[LinkCoverage("via", "a.example", absent=1)])
+    report = Report(live=coverage).to_dict()
+    Draft202012Validator(_schema()).validate(report)
+    assert report["live"]["external_links"][0]["absent"] == 1
 
 
 def test_the_schema_rejects_a_report_without_the_validator_block(catalog: CatalogBuilder) -> None:
