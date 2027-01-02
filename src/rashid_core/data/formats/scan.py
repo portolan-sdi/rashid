@@ -21,6 +21,7 @@ from rashid_core.catalog import Node
 from rashid_core.data._results import UNREAD, DataDefect
 from rashid_core.data.checks import unchecked
 from rashid_core.data.formats._files import AssetFiles, error_text
+from rashid_core.data.formats._wkb import from_wkb
 from rashid_core.data.formats.geoparquet import (
     _Boxes,
     _column_index,
@@ -528,7 +529,7 @@ def _wkb_batch(array: Any, index: Any) -> _Batch:
 def _decoded(wkb: Any) -> tuple[Any, _Floats, Any]:
     """Which values shapely cannot decode, the coordinates of the others, and their owners."""
     try:
-        geometries = shapely.from_wkb(wkb, on_invalid="ignore")
+        geometries = from_wkb(wkb, on_invalid="ignore")
         points, owners = shapely.get_coordinates(geometries, return_index=True)
     except (NotImplementedError, GEOSException):  # one curve stops the whole array
         if len(wkb) == 1:

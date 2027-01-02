@@ -21,6 +21,7 @@ from rashid_core.data._results import DataDefect
 from rashid_core.data.checks import has_data_asset, unchecked
 from rashid_core.data.formats._files import NOT_READ, AssetFiles, error_text
 from rashid_core.data.formats._footer import UnsafeFooterError, key_values
+from rashid_core.data.formats._wkb import from_wkb
 from rashid_core.data.formats.spatial import (
     BBOX_2D,
     BBOX_3D,
@@ -880,7 +881,7 @@ def _wkb_geometries(column: Any, *, on_invalid: Literal["raise", "ignore"]) -> A
         column = column.storage
     if not _is_binary(column.type):
         return None
-    return shapely.from_wkb(column.to_numpy(zero_copy_only=False), on_invalid=on_invalid)
+    return from_wkb(column.to_numpy(zero_copy_only=False), on_invalid=on_invalid)
 
 
 def _covering_leaf_indices(parquet: Any, geo: dict[str, Any]) -> dict[str, int] | None:

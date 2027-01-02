@@ -8,7 +8,6 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import shapely
-from shapely import from_wkb
 from shapely.errors import ShapelyError
 from shapely.geometry import shape
 from shapely.geometry.base import BaseGeometry
@@ -17,6 +16,7 @@ from rashid_core.catalog import CatalogGraph, Node
 from rashid_core.data._results import DataDefect
 from rashid_core.data.formats._files import AssetFiles
 from rashid_core.data.formats._footer import UnsafeFooterError
+from rashid_core.data.formats._wkb import from_wkb
 from rashid_core.data.formats.geoparquet import bbox_column_values, bbox_struct, geo_metadata
 from rashid_core.data.formats.spatial import declared_bbox
 from rashid_core.ids import DAT_MIRROR
@@ -239,9 +239,10 @@ def _shape(geometry: Any) -> BaseGeometry | None:
 def _from_wkb(blob: bytes) -> BaseGeometry | None:
     """A WKB blob as a shapely geometry, or None if shapely cannot read it."""
     try:
-        return from_wkb(blob)
+        geometry: BaseGeometry | None = from_wkb([blob], on_invalid="raise")[0]
     except (ShapelyError, TypeError, ValueError):
         return None
+    return geometry
 
 
 def _datetime_agrees(item: Node, value: Any) -> bool:
