@@ -347,11 +347,11 @@ class _DefaultProber:
                 if answer.failed is not None or not answer.unreachable():
                     return answer
         try:
-            size = _store.head_size(url)
+            served = _store.head(url)
         except _store.StoreError as exc:
             failure = None if exc.status is not None or exc.refused else exc
         else:
-            return ProbeResponse(status=200, headers={"content-length": str(size)})
+            return ProbeResponse(status=200, headers=served)
         if failure is not None:
             # obstore does not say whether this host failed or the target of its redirect.
             try:
@@ -623,6 +623,146 @@ def _check_range(rep: _Target, response: ProbeResponse) -> list[Finding]:
     ]
 
 
+_CONTENT_RANGE = re.compile(r"bytes (\d{1,18})-(\d{1,18})/(\d{1,18}|\*)", re.ASCII | re.IGNORECASE)
+# A mid-file probe reads this many bytes, fewer near the end of a small file.
+_MID_BYTES = 16
+
+
+def _content_range(response: ProbeResponse) -> tuple[int, int, int | None] | None:
+    """First byte, last byte, and file size of a Content-Range; the size is None for ``*``."""
+    match = _CONTENT_RANGE.fullmatch((response.header("content-range") or "").strip())
+    if match is None:
+        return None
+    return int(match[1]), int(match[2]), None if match[3] == "*" else int(match[3])
+
+
+def _file_size(rep: _Target, ranged: ProbeResponse, heads: _HeadCache) -> int:
+    """The size of ``rep`` in bytes as the host states it; 0 when it states none."""
+    stated = _content_range(ranged)
+    if stated is not None and stated[2] is not None:
+        return stated[2]
+    held = heads.early(rep.url)
+    if held is None or not _store.is_success(held.status):
+        return 0
+    return _store.content_length(held.header("content-length")) or 0
+
+
+def _wrong_range(response: ProbeResponse, first: int, last: int, size: int | None) -> str | None:
+    """Why ``response`` is not the 206 for bytes ``first`` to ``last``; None when it is."""
+    if response.status != HTTPStatus.PARTIAL_CONTENT:
+        return f"returned {response.status}, expected 206"
+    if _content_range(response) not in ((first, last, size), (first, last, None)):
+        sent = response.header("content-range")
+        total = "*" if size is None else size
+        return f"returned Content-Range {sent!r}, expected 'bytes {first}-{last}/{total}'"
+    length = response.header("content-length")
+    if length is not None and _store.content_length(length) != last - first + 1:
+        return f"returned Content-Length {length}, expected {last - first + 1}"
+    return None
+
+
+def _wrong_range_of_new(response: ProbeResponse, first: int, last: int) -> str | None:
+    """:func:`_wrong_range` for a file replaced since its size was read, so the range can end early."""
+    if response.status != HTTPStatus.PARTIAL_CONTENT:
+        return None
+    _start, end, size = _content_range(response) or (first, last, None)
+    return _wrong_range(response, first, min(last, end if size is None else size - 1), size)
+
+
+def _encoded(response: ProbeResponse) -> str | None:
+    """A Content-Encoding that changes the bytes; ``aws-chunked`` only leaks from an upload."""
+    codings = _header_set(response.header("content-encoding")) - {"identity", "aws-chunked"}
+    return ", ".join(sorted(codings)) or None
+
+
+def _mid_answer(
+    rep: _Target, ranged: ProbeResponse, answer: ProbeResponse, heads: _HeadCache
+) -> list[Finding]:
+    """Why the answer from the middle holds no bytes of the file, or why a browser cannot read them."""
+    what = "a GET of the middle"
+    if answer.no_answer() or answer.access_denied():
+        heads.middle[rep.url] = answer
+    if answer.access_denied():
+        heads.deny(rep, answer, ranged=True)
+    unanswered = _unanswered(rep, answer, f"{what} of")
+    found = [] if unanswered is None else [unanswered]
+    reported = {f.rule_id for f in (*found, *_check_cors(rep, ranged))}
+    if LIV_CORS_ORIGIN in reported:
+        return found  # the same policy is reported for the first byte, or the redirect is
+    if answer.access_denied() or (found and answer.failed is None):
+        return [*found, *_check_reads(rep, answer.redirects, what)]
+    if found:
+        return [*found, *_check_reads(rep, answer.chain(), what)]
+    return [f for f in _check_cors(rep, answer, what) if f.rule_id not in reported]
+
+
+def _is_new(sent: str | None, held: str | None) -> bool:
+    """Whether ``sent`` is the ETag of another version: a weak and a strong one can match."""
+    return sent is not None and sent.removeprefix("W/") != (held or "").removeprefix("W/")
+
+
+# The answers to a range that depend on the size of the file.
+_SIZED = (HTTPStatus.PARTIAL_CONTENT, HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+
+
+def _changed(ranged: ProbeResponse, answer: ProbeResponse) -> bool:
+    """Whether the file was replaced between two requests, so that their sizes can differ."""
+    etag = ranged.header("etag")
+    return etag is not None and _is_new(answer.header("etag"), etag)
+
+
+def _check_mid_range(
+    rep: _Target, ranged: ProbeResponse, prober: Prober, heads: _HeadCache
+) -> list[Finding]:
+    """A range inside the file gives those bytes, and no range comes back re-encoded.
+
+    Some servers answer the first byte alone correctly.
+    """
+    problems: list[str] = []
+    found: list[Finding] = []
+    answers = [ranged]
+    size = _file_size(rep, ranged, heads)
+    held = heads.early(rep.url)
+    length = None if held is None else _store.content_length(held.header("content-length"))
+    replaced = held is None or not _store.is_success(held.status) or _changed(ranged, held)
+    if not replaced and length not in (None, size):
+        problems.append(f"a ranged GET states a file of {size} bytes, and HEAD one of {length}")
+    elif ranged.header("content-range") and (wrong := _wrong_range(ranged, 0, 0, size)):
+        problems.append(f"bytes=0-0 {wrong}")
+    elif size:
+        first = size // 2
+        last = min(first + _MID_BYTES, size) - 1
+        what = f"a range from the middle (bytes={first}-{last})"
+        answer = _ask(rep, prober, "GET", {"Range": f"bytes={first}-{last}"}, what)
+        if isinstance(answer, Finding):
+            heads.unanswered.add(rep.url)
+            found.append(answer)
+        elif answer is not None:
+            found.extend(_mid_answer(rep, ranged, answer, heads))
+            if not (answer.no_answer() or answer.access_denied()):
+                replaced = answer.status in _SIZED and _changed(ranged, answer)
+                wrong = (
+                    _wrong_range_of_new(answer, first, last)
+                    if replaced
+                    else _wrong_range(answer, first, last, size)
+                )
+                problems += [f"{what} {wrong}"] if wrong else []
+                answers.append(answer)
+    coding = next(filter(None, map(_encoded, answers)), None)
+    if coding is not None:
+        problems.append(f"a ranged GET returned Content-Encoding: {coding}")
+    if not problems:
+        return found
+    return [
+        *found,
+        rep.server_finding(
+            LIV_RANGE,
+            message="range requests give other bytes than asked for: " + "; ".join(problems),
+            fix_hint="serve the stored bytes of each requested range, without compression",
+        ),
+    ]
+
+
 def _allows_origin(response: ProbeResponse) -> bool:
     """Whether the response lets the origin that asked, if any, read it: ``*`` or that origin."""
     if response.origin is None:
@@ -682,8 +822,8 @@ def _check_reads(rep: _Target, hops: tuple[ProbeResponse, ...], request: str = "
     ]
 
 
-def _check_cors(rep: _Target, response: ProbeResponse) -> list[Finding]:
-    blocked = _check_reads(rep, response.chain())
+def _check_cors(rep: _Target, response: ProbeResponse, request: str = "") -> list[Finding]:
+    blocked = _check_reads(rep, response.chain(), request)
     if blocked:
         # One finding for the root cause: without the read, the exposed headers do not matter.
         return blocked
@@ -696,7 +836,9 @@ def _check_cors(rep: _Target, response: ProbeResponse) -> list[Finding]:
     return [
         rep.server_finding(
             LIV_CORS_EXPOSE,
-            message="Access-Control-Expose-Headers omits " + ", ".join(missing),
+            message=f"{request}: " * bool(request)
+            + "Access-Control-Expose-Headers omits "
+            + ", ".join(missing),
             fix_hint="expose " + ", ".join(_REQUIRED_EXPOSED) + " to browsers",
         )
     ]
@@ -913,6 +1055,7 @@ class _HeadCache:
         self.failed: dict[str, Exception] = {}  # host -> the first transport error
         self._errors: dict[str, Exception] = {}  # url -> its prefetch's transport error
         self.ranged: dict[str, ProbeResponse] = {}  # url -> the answer to its ranged GET
+        self.middle: dict[str, ProbeResponse] = {}  # url -> a failed answer from its middle
         self.unanswered: set[str] = set()  # URLs of which one request got no answer
         self.compared: set[int] = set()  # ids of the targets whose HEAD length was judged
         self.range_judged: set[str] = set()  # URLs whose ranged GET was judged
@@ -1117,6 +1260,8 @@ def _check_server(
     else:
         heads.range_judged.update([rep.url] if rep.partial_read else [])
         findings = _check_range(rep, ranged) if rep.partial_read else []
+        if rep.partial_read and not findings:
+            findings = _check_mid_range(rep, ranged, prober, heads)
         heads.cors_judged = True
         cors = _check_cors(rep, ranged)
         if all(finding.rule_id != LIV_CORS_ORIGIN for finding in cors):
@@ -1661,7 +1806,7 @@ _NO_BASE_STRICT = Finding(
 
 def _answers(url: str, heads: _HeadCache) -> list[ProbeResponse]:
     """What the host answered about the file itself: to its HEAD and to its ranged GETs."""
-    held = (heads.response(url), heads.ranged.get(url))
+    held = (heads.response(url), heads.ranged.get(url), heads.middle.get(url))
     return [answer for answer in held if answer is not None]
 
 

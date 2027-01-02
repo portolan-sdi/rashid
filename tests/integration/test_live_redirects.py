@@ -129,10 +129,7 @@ def test_a_redirect_to_another_origin_is_read_as_a_browser_reads_it(
     assert [f.rule_id for f in findings] == ([] if case.rule is None else [case.rule])
     assert all(urls[case.failing] in f.message for f in findings)
     sent = [(s.method, s.headers["origin"]) for s in second.seen if "origin" in s.headers]
-    assert [(method, origin) for method, origin in sent if method != "HEAD"] == [
-        ("GET", "null"),
-        ("OPTIONS", "null"),
-    ]
+    assert {("GET", "null"), ("OPTIONS", "null")} <= set(sent)
     assert {origin for _method, origin in sent} == {"null"}
 
 

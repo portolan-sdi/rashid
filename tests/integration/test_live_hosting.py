@@ -183,6 +183,8 @@ def test_a_redirect_that_blocks_a_head_is_reported_whatever_follows(host: HttpsS
 def test_a_dropped_cross_origin_head_stops_no_other_check(host: HttpsServer) -> None:
     class _Drops(_DefaultProber):
         def request(self, method: str, url: str, headers: dict[str, str]) -> ProbeResponse:
+            if method == "GET":
+                return super().request(method, url, headers)
             raise OSError(f"{method} {url} timed out")
 
     signed = "/x?sig=secret"
@@ -598,3 +600,14 @@ def test_a_denied_file_is_named_with_the_roles_of_each_asset(
     (denied,) = [f for f in findings if "denied access" in f.message]
     assert "to 1 file(s)" in denied.message
     assert "asset 'data', role data; asset 'thumbnail', role thumbnail" in denied.message
+
+
+@pytest.mark.parametrize("path", ["x", "x?v=1"], ids=["obstore", "urllib"])
+@pytest.mark.parametrize(("etag", "found"), [('"v1"', [LIV_RANGE]), ('"v2"', [])])
+def test_a_file_that_is_replaced_before_its_head_is_no_fault(
+    host: HttpsServer, path: str, etag: str, found: list[str]
+) -> None:
+    host.routes[f"/{path}"] = Route(body=_BODY, headers={**_POLICY, "ETag": '"v1"'})
+    host.routes[f"HEAD /{path}"] = Route(body=_BODY[:90], headers={**_POLICY, "ETag": etag})
+    host.routes[f"OPTIONS /{path}"] = Route(status=204, headers=dict(_POLICY))
+    assert [f.rule_id for f in _check(host.url(path))] == found

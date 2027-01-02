@@ -1166,7 +1166,7 @@ def _record(monkeypatch: pytest.MonkeyPatch, probe: str) -> Request:
     """Run one probe kind against a recording opener and return its Request."""
     requests: list[Request] = []
     monkeypatch.setattr(_store._probe_opener(), "open", _recorder(requests))
-    monkeypatch.setattr(_store, "head_size", _store_fails)
+    monkeypatch.setattr(_store, "head", _store_fails)
     getattr(_DefaultProber(), probe)(_URL)
     (request,) = requests
     return request
@@ -1236,7 +1236,7 @@ def test_default_head_falls_back_to_urllib(
         raise failure
 
     requests: list[Request] = []
-    monkeypatch.setattr(_store, "head_size", fail)
+    monkeypatch.setattr(_store, "head", fail)
     monkeypatch.setattr(_store._probe_opener(), "open", _recorder(requests))
 
     response = _DefaultProber().head(_URL)
@@ -1259,7 +1259,7 @@ def test_default_head_asks_a_dead_host_once_more(monkeypatch: pytest.MonkeyPatch
         requests.append(request)
         raise OSError("connection refused")
 
-    monkeypatch.setattr(_store, "head_size", fail)
+    monkeypatch.setattr(_store, "head", fail)
     monkeypatch.setattr(_store._probe_opener(), "open", refuse)
 
     with pytest.raises(_store.StoreError, match="error sending request") as raised:
