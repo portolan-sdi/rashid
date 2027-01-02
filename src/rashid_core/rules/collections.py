@@ -195,39 +195,32 @@ class CollectionIdRule(Rule):
     description = (
         "collection IDs should be lowercase [a-z0-9_-], start with a letter, and be unique"
     )
-    kinds = ("collection",)
 
-    def check(self, node: Node, graph: CatalogGraph) -> Iterable[Finding]:
-        if node.id is None:
-            return  # the structural pass reports a missing id
-        if not all(_ID_SEGMENT.match(segment) for segment in node.id.split("/")):
-            yield self.finding(
-                node,
-                f"collection id '{node.id}' does not follow the naming convention"
-                " (lowercase letters, numbers, hyphens, underscores; starts with a letter)",
-                json_pointer=json_pointer("id"),
-                fix_hint="rename the id to lowercase, replacing spaces and other characters"
-                " with hyphens, e.g. 'road-centerlines-2024'",
-                actual=node.id,
-            )
-        # Report a duplicate on every collection after the first, so the first
-        # occurrence (in path order) stays clean and each clash is flagged once.
-        here = (graph.language_root_of(node), graph.lost_translations(node.path))
-        for other in graph.iter("collection"):
-            if other is node or other.id != node.id or other.path >= node.path:
-                continue
-            # The same id is correct in another language tree, and a lost root can make one.
-            if (graph.language_root_of(other), graph.lost_translations(other.path)) == here:
+    def check_graph(self, graph: CatalogGraph) -> Iterable[Finding]:
+        for node in graph.iter("collection"):
+            if node.id is None:
+                continue  # the structural pass reports a missing id
+            if not all(_ID_SEGMENT.match(segment) for segment in node.id.split("/")):
                 yield self.finding(
                     node,
-                    f"collection id '{node.id}' is not unique within the catalog"
-                    f" (also used by '{other.path}')",
+                    f"collection id '{node.id}' does not follow the naming convention"
+                    " (lowercase letters, numbers, hyphens, underscores; starts with a letter)",
                     json_pointer=json_pointer("id"),
-                    fix_hint="give this collection a distinct id, e.g. prefix it with its"
-                    " parent catalog's name",
+                    fix_hint="rename the id to lowercase, replacing spaces and other characters"
+                    " with hyphens, e.g. 'road-centerlines-2024'",
                     actual=node.id,
                 )
-                return
+        # The first collection with an id, in path order, stays clean.
+        for node, first in graph.repeats_in_tree("collection", lambda node: node.id):
+            yield self.finding(
+                node,
+                f"collection id '{node.id}' is not unique within the catalog"
+                f" (also used by '{first.path}')",
+                json_pointer=json_pointer("id"),
+                fix_hint="give this collection a distinct id, e.g. prefix it with its"
+                " parent catalog's name",
+                actual=node.id,
+            )
 
 
 def _name_some(names: list[str], limit: int = 3) -> str:

@@ -36,7 +36,7 @@ def _incubating_in(stage: str) -> frozenset[str]:
 
 
 def test_data_gate_lists_every_data_rule() -> None:
-    expected = _rules_of("PTL-DAT-") | _incubating_in("data")
+    expected = _rules_of("PTL-DAT-") | _incubating_in("data") | {"PTL-MIR-004"}
     assert expected == check_ids("data", enables_pass_only=True)
 
 

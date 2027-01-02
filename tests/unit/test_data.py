@@ -50,6 +50,7 @@ from rashid_core.ids import (
     DAT_UNAVAILABLE,
     DAT_VALID_PERCENT,
     DAT_VECTOR_COLUMNS,
+    MIR_LAYOUT,
     ZAR_ASSET,
     ZAR_AXIS_ORDER,
     ZAR_CHUNK_SIZE,
@@ -418,7 +419,7 @@ def test_disabling_one_rule_silences_only_it(catalog: CatalogBuilder) -> None:
 def test_disabling_all_rules_skips_pass(catalog: CatalogBuilder) -> None:
     """Every rule the pass can emit, named one by one, must skip it.
 
-    The pass also runs the Zarr store checks, so the set spans both id families.
+    The pass also runs the Zarr store checks and the mirror layout check, so three id families.
     """
     graph_root = _graph(catalog).root_path
     validator = _NoOpValidator()
@@ -471,6 +472,7 @@ def test_disabling_all_rules_skips_pass(catalog: CatalogBuilder) -> None:
             DAT_SCENE_MASK,
             DAT_COLUMN_DESCRIPTIONS,
             DAT_NATIVE_CRS,
+            MIR_LAYOUT,
         }
     )
     validate(

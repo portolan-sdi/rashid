@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
 
 from rashid_core._stac import providers_of, roles_of
@@ -99,3 +100,37 @@ class HostContactRule(Rule):
                 json_pointer=json_pointer("providers"),
                 fix_hint="add a url to a maintainer contact page, or an email field",
             )
+
+
+#: The address of a ``Name <url>`` text. A lone bracket, as in ``USDA > NRCS``, is part of a name.
+_BRACKETED = re.compile(r"<[^<>]+>")
+
+
+class ProviderTextRule(Rule):
+    """A provider's name, url, and email hold no text in angle brackets.
+
+    It marks a ``Name <url>`` list read as one name. A description is CommonMark, so exempt.
+    """
+
+    id = "PTL-PRV-004"
+    spec_ids = ("PORTO-CORE-046",)
+    default_severity = Severity.WARNING
+    description = "a provider's name, url, and email should hold no text in angle brackets"
+    kinds = ("collection",)
+
+    def check(self, node: Node, graph: CatalogGraph) -> Iterable[Finding]:
+        providers = node.data.get("providers")
+        for index, provider in enumerate(providers if isinstance(providers, list) else ()):
+            if not isinstance(provider, dict):
+                continue
+            for field in ("name", "url", "email"):
+                value = provider.get(field)
+                if isinstance(value, str) and _BRACKETED.search(value):
+                    yield self.finding(
+                        node,
+                        f"the {field} of provider {index + 1} holds text in angle brackets, as"
+                        " when 'Name <url>' is stored without being split",
+                        json_pointer=json_pointer("providers", index, field),
+                        fix_hint="give each organization its own provider, with its name in"
+                        " 'name' and its address in 'url' or 'email'",
+                    )

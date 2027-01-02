@@ -1098,7 +1098,7 @@ def test_two_collections_below_one_lost_translation_share_no_id(tmp_path: Path) 
             },
         )
         graph.unread = frozenset({PurePosixPath(name)})
-        found = [f for n in graph.iter("collection") for f in CollectionIdRule().check(n, graph)]
+        found = list(CollectionIdRule().check_graph(graph))
         assert len(found) == count
 
 

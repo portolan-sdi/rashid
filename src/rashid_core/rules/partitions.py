@@ -8,7 +8,13 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 
-from rashid_core._href import BUCKET_SCHEMES, bucket_glob, shown_url, split_href
+from rashid_core._href import (
+    BUCKET_SCHEMES,
+    bucket_glob,
+    is_absolute_href,
+    shown_url,
+    split_href,
+)
 from rashid_core._stac import PARTITION_EXTENSION_PREFIX, declared_extensions, is_partitioned
 from rashid_core.catalog import CatalogGraph, Node
 from rashid_core.model import Finding, Severity, json_pointer
@@ -131,6 +137,37 @@ class PartitionGlobSchemeRule(Rule):
                 fix_hint=_GLOB_HINT,
                 actual=shown,
             )
+
+
+class UniquePartitionGlobRule(Rule):
+    """Two collections of one language tree do not declare the same ``partition:glob``.
+
+    The glob is the access path to all files of its collection, so a repeat claims another's data.
+    """
+
+    id = "PTL-PRT-003"
+    spec_ids = ("PORTO-FMT-017",)
+    default_severity = Severity.WARNING
+    description = "collections should not declare the same partition:glob"
+
+    def check_graph(self, graph: CatalogGraph) -> Iterable[Finding]:
+        # Translations of one collection share its data.
+        for node, first in graph.repeats_in_tree("collection", _declared_glob):
+            yield self.finding(
+                node,
+                f"partition:glob repeats the glob of '{first.path}', so both collections"
+                " claim the same files",
+                json_pointer=json_pointer("partition:glob"),
+                fix_hint="set the glob that matches only this collection's files, or move"
+                " this collection's assets to that collection",
+                actual=shown_url(node.data["partition:glob"].strip()),
+            )
+
+
+def _declared_glob(node: Node) -> str | None:
+    """The collection's absolute glob; a relative one matches files of its own directory only."""
+    glob = node.data.get("partition:glob")
+    return glob.strip() if isinstance(glob, str) and is_absolute_href(glob.strip()) else None
 
 
 # Schemes no client can list from elsewhere: HTTP has no listing, and a file

@@ -40,6 +40,7 @@ from rashid_core.data.formats.geoparquet import (
     geo_from_parquet,
 )
 from rashid_core.data.formats.mirror import check_mirror
+from rashid_core.data.formats.mirror_layout import check_mirror_layout
 from rashid_core.data.formats.partitions import check_partitions
 from rashid_core.data.formats.raster import (
     check_base_pixels,
@@ -178,6 +179,7 @@ def _check_asset(
             # An item mirror must reproduce its items (PORTO-FMT-042), then takes the GeoParquet
             # checks below (PORTO-FMT-043); the tabular SHOULDs skip it (no 'data' role).
             defects.extend(check_mirror(node, key, files, run.graph))
+            defects.extend(check_mirror_layout(node, key, files, run.graph))
         if expected == "tiff":
             defects.extend(check_raster(key, asset, located, files))
             defects.extend(check_display(node, key, asset, files))

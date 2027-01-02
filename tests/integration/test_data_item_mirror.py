@@ -18,6 +18,8 @@ pytest.importorskip("pyarrow")
 pytest.importorskip("rasterio")
 pytest.importorskip("rio_cogeo")
 
+import pyarrow as pa
+
 from rashid_core import validate
 from rashid_core.catalog import CatalogGraph
 from rashid_core.data import validate_data
@@ -368,3 +370,69 @@ def test_itemless_collection_is_left_to_the_metadata_pass(tmp_path: Path) -> Non
     structural = [f for f in validate(root).findings if f.rule_id == "PTL-COL-005"]
     assert len(structural) == 1
     assert "publishes no items" in structural[0].message
+
+
+# --- the stac-geoparquet column layout (PTL-MIR-004) ------------------------
+
+
+def _layout_findings(root: Path) -> list[Any]:
+    return [f for f in validate_data(CatalogGraph.load(root)) if f.rule_id == "PTL-MIR-004"]
+
+
+def test_a_mirror_with_flat_asset_columns_is_flagged(catalog_root: Path) -> None:
+    """Its rows agree with the items, so PTL-DAT-016 has nothing to say."""
+    hrefs = pa.array(["./a.tif", "./b.tif"])
+    _rewrite_mirror(
+        catalog_root, list(_ITEM_IDS), layout={"assets": None, "B02_href": hrefs, "links": None}
+    )
+    assert _mirror_findings(catalog_root) == []
+    (finding,) = _layout_findings(catalog_root)
+    assert finding.severity is Severity.WARNING
+    assert finding.path == "scenes/collection.json"
+    assert finding.json_pointer == f"/assets/{_MIRROR_KEY}"
+    assert "no 'links' column; it has no 'assets' column" in finding.message
+
+
+def test_a_mirror_with_nested_fields_as_json_text_is_flagged(catalog_root: Path) -> None:
+    text = pa.array(["{}", "{}"])
+    _rewrite_mirror(catalog_root, list(_ITEM_IDS), layout={"assets": text, "links": text})
+    (finding,) = _layout_findings(catalog_root)
+    assert "'links' has type string" in finding.message
+    assert "'assets' has type string" in finding.message
+
+
+def test_a_mirror_without_a_bbox_struct_is_flagged(catalog_root: Path) -> None:
+    _rewrite_mirror(catalog_root, list(_ITEM_IDS), covering=False)
+    (finding,) = _layout_findings(catalog_root)
+    assert finding.message.endswith("column layout: it has no 'bbox' column")
+
+
+def test_the_layout_is_checked_without_items(catalog_root: Path) -> None:
+    """PTL-DAT-016 needs the items to compare rows; the layout does not."""
+    _rewrite_mirror(catalog_root, list(_ITEM_IDS), layout={"links": None})
+    graph = CatalogGraph.load(catalog_root)
+    for path in [path for path, node in graph.nodes.items() if node.kind == "item"]:
+        del graph.nodes[path]
+    rules = {f.rule_id for f in validate_data(graph)}
+    assert "PTL-MIR-004" in rules
+    assert DAT_MIRROR not in rules
+
+
+@pytest.mark.parametrize(("roles", "count"), [(["collection-mirror"], 1), (["data"], 0)])
+def test_only_a_mirror_needs_the_layout(catalog_root: Path, roles: list[str], count: int) -> None:
+    """Ordinary GeoParquet has no item columns, and a mirror is found by role or filename."""
+    scenes = catalog_root / "scenes"
+    assets.write_geoparquet(scenes / "roads.parquet")
+    mutate_json(
+        scenes / "collection.json",
+        lambda d: d["assets"].update(
+            roads={"href": "./roads.parquet", "type": _PARQUET_TYPE, "roles": roles}
+        ),
+    )
+    assert len(_layout_findings(catalog_root)) == count
+
+
+def test_an_unreadable_mirror_has_no_layout_finding(catalog_root: Path) -> None:
+    """PTL-DAT-003 reports that the file is not Parquet."""
+    (catalog_root / "scenes" / "items.parquet").write_bytes(b"not parquet")
+    assert _layout_findings(catalog_root) == []

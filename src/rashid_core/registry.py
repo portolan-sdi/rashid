@@ -79,7 +79,11 @@ from rashid_core.rules.links import (
     RequiredLinksRule,
     StructuralLinkTypeRule,
 )
-from rashid_core.rules.partitions import PartitionFieldsRule, PartitionGlobSchemeRule
+from rashid_core.rules.partitions import (
+    PartitionFieldsRule,
+    PartitionGlobSchemeRule,
+    UniquePartitionGlobRule,
+)
 from rashid_core.rules.projection import RemovedEpsgRule
 from rashid_core.rules.provenance import (
     MirrorCanonicalLinkRule,
@@ -87,7 +91,12 @@ from rashid_core.rules.provenance import (
     MirrorViaLinkRule,
     OfficialNoUpstreamLinksRule,
 )
-from rashid_core.rules.providers import HostContactRule, ProducerPresentRule, SingleHostRule
+from rashid_core.rules.providers import (
+    HostContactRule,
+    ProducerPresentRule,
+    ProviderTextRule,
+    SingleHostRule,
+)
 from rashid_core.rules.statistics import PlaceholderStatisticsRule
 from rashid_core.rules.temporal import DatetimePresentRule, DatetimeValidRule
 from rashid_core.rules.titles import (
@@ -170,6 +179,7 @@ DEFAULT_RULES: tuple[Rule, ...] = (
     ProducerPresentRule(),
     SingleHostRule(),
     HostContactRule(),
+    ProviderTextRule(),
     LicenseDeclaredRule(),
     OtherLicenseLinkRule(),
     NoProprietaryLicenseRule(),
@@ -206,6 +216,7 @@ DEFAULT_RULES: tuple[Rule, ...] = (
     OverviewDatetimeRule(),
     PartitionFieldsRule(),
     PartitionGlobSchemeRule(),
+    UniquePartitionGlobRule(),
     ClassificationExtensionRule(),
     ClassListRule(),
     NodataClassRule(),
@@ -532,6 +543,13 @@ _PASS_CHECKS: tuple[CheckInfo, ...] = (
         "a Parquet file with rows compresses at least one column",
         Severity.WARNING,
         ("PORTO-FMT-005",),
+        stage="data",
+    ),
+    CheckInfo(
+        ids.MIR_LAYOUT,
+        "an item mirror stores the item fields in the stac-geoparquet columns",
+        Severity.WARNING,
+        ("PORTO-FMT-040",),
         stage="data",
     ),
     CheckInfo(

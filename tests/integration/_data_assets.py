@@ -268,10 +268,11 @@ def write_item_mirror(  # noqa: PLR0913 - keyword-only fixture settings vary ind
     points: list[tuple[float, float]] | None = None,
     datetimes: list[str] | None = None,
     bboxes: list[tuple[float, float, float, float]] | None = None,
+    layout: dict[str, pa.Array | None] | None = None,
 ) -> None:
     """A stac-geoparquet item mirror, one row per item, conformant by default (PORTO-FMT-043).
 
-    ``ordered``/``covering`` False break PTL-DAT-006 and PTL-DAT-007; ``ids=None``, row fields hit PTL-DAT-016.
+    ``ordered``/``covering`` False break PTL-DAT-006 and PTL-DAT-007; ``layout`` replaces columns, or drops them.
     """
     count = len(ids) if ids else 1
     source = ordered_points(max(count, 2)) if ordered else interleaved_points()
@@ -279,12 +280,19 @@ def write_item_mirror(  # noqa: PLR0913 - keyword-only fixture settings vary ind
     columns: dict[str, object] = {}
     if ids is not None:
         columns["id"] = pa.array(ids, type=pa.string())
+    columns["stac_extensions"] = pa.array([[]] * count, type=pa.list_(pa.string()))
+    columns["links"] = pa.array([[{"rel": "self", "href": "./item.json"}]] * count)
+    columns["assets"] = pa.array([{"data": {"href": "./scene.tif"}}] * count)
     if datetimes is not None:
         # stac-geoparquet stores the instant, not the string: cast so the
         # column carries a real timestamp with its zone.
         columns["datetime"] = pa.array(datetimes, type=pa.string()).cast(
             pa.timestamp("us", tz="UTC")
         )
+    for name, column in (layout or {}).items():
+        columns.pop(name, None)
+        if column is not None:
+            columns[name] = column
     write_geoparquet(
         path,
         points=pts,

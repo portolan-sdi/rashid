@@ -23,7 +23,12 @@ from tests.conftest import (
     mutate_json,
     thumbnail_asset,
 )
-from tests.property.permitted import LANGUAGE_DIR, language_tree, pmtiles_asset_and_link
+from tests.property.permitted import (
+    LANGUAGE_DIR,
+    language_tree,
+    partition_fields,
+    pmtiles_asset_and_link,
+)
 from tests.property.registry import Target, breaks
 from tests.unit.test_remote import DirFetcher
 
@@ -343,6 +348,11 @@ breaks("PTL-PRV-002")(
     )
 )
 breaks("PTL-PRV-003")(_providers({"name": "A", "roles": ["producer", "host"]}))
+breaks("PTL-PRV-004")(
+    _providers(
+        {"name": "A <https://a.example>", "roles": ["producer", "host"], "url": "https://a.example"}
+    )
+)
 
 breaks("PTL-LIC-001")(_edit_collection(lambda data: data.__setitem__("license", "")))
 breaks("PTL-LIC-002")(_edit_collection(lambda data: data.__setitem__("license", "other")))
@@ -578,6 +588,14 @@ def _relative_partition_glob(root: Path) -> ValidationOptions:
         data["partition:glob"] = "./province=*/*.parquet"
 
     _edit(_collection(root), mutate)
+    return ValidationOptions(data=False)
+
+
+@breaks("PTL-PRT-003")
+def _shared_partition_glob(root: Path) -> ValidationOptions:
+    for path in (_collection(root), _add_collection(root)):
+        _edit(path, partition_fields)
+        _edit(path, lambda data: data.__setitem__("partition:glob", "s3://b/roads/*.parquet"))
     return ValidationOptions(data=False)
 
 
