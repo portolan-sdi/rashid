@@ -8,7 +8,9 @@ from typing import Any
 import pytest
 
 from rashid_core import ValidationOptions, validate
+from rashid_core._href import self_link_base
 from rashid_core._stac import sidecar_link_gaps
+from rashid_core.catalog import Node
 from rashid_core.model import Severity
 from rashid_core.rules import links
 from tests.conftest import (
@@ -932,3 +934,23 @@ def test_a_link_with_a_very_long_name_is_reported(catalog: CatalogBuilder) -> No
     root = catalog.write()
     _add_link(root / "catalog.json", {"rel": "about", "href": f"./{'x' * 300}.html"})
     assert len(findings_for(validate(root), "PTL-LNK-006")) == 1
+
+
+def test_many_absolute_links_read_the_self_link_once(
+    catalog: CatalogBuilder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without a self link, each read goes through every link of the root."""
+    root = catalog.write()
+    for index in range(50):
+        href = f"https://data.example.org/{index}/collection.json"
+        link = {"rel": "child", "href": href, "type": "application/json", "title": "Roads"}
+        _add_link(root / "catalog.json", link)
+    reads: list[object] = []
+
+    def counted(node: Node | None) -> str | None:
+        reads.append(node)
+        return self_link_base(node)
+
+    monkeypatch.setattr("rashid_core.catalog.self_link_base", counted)
+    validate(root, options=ValidationOptions(data=False))
+    assert len(reads) < 10

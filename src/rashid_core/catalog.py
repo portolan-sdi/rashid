@@ -219,6 +219,9 @@ class CatalogGraph:
     _location_base: tuple[str | None, bool] | None = field(
         default=None, init=False, repr=False, compare=False
     )
+    _self_bases: dict[PurePosixPath | None, str | None] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
     _queries: dict[PurePosixPath, set[str]] | None = field(
         default=None, init=False, repr=False, compare=False
     )
@@ -488,7 +491,11 @@ class CatalogGraph:
         if not is_absolute_href(href):
             return True, self.local_path(node, href)
         root = self.language_root_of(node)
-        relative = structural_prefix(href, self_link_base(root))
+        # A root can have thousands of links, and each call reads them all.
+        key = root.path if root is not None else None
+        if key not in self._self_bases:
+            self._self_bases[key] = self_link_base(root)
+        relative = structural_prefix(href, self._self_bases[key])
         if relative is None or root is None:
             return False, None
         if relative.startswith("/"):
