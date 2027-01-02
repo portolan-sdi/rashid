@@ -374,6 +374,15 @@ def _stale_column(root: Path) -> ValidationOptions:
     return _LEAN
 
 
+@breaks(ids.DAT_COLUMN_CLASH)
+def _text_in_a_second_table(root: Path) -> ValidationOptions:
+    document = _vector(root)
+    table = _asset("./names.parquet", PARQUET_MEDIA_TYPE)
+    mutate_json(document, lambda d: d["assets"].__setitem__("names", table))
+    pq.write_table(pa.table({"value": ["one"]}), document.parent / "names.parquet")
+    return _LEAN
+
+
 @breaks(ids.DAT_OVERVIEW_FORMAT)
 def _single_band_overview(root: Path) -> ValidationOptions:
     directory = collection_of(root, "raster")
@@ -406,6 +415,11 @@ def _registry_code_native_crs(root: Path) -> ValidationOptions:
     return _rewrite(_vector(root), lambda path: write_native_crs_geoparquet(path, "srid:3857"))
 
 
+@breaks(ids.DAT_GEO_KEYS)
+def _second_geo_key(root: Path) -> ValidationOptions:
+    return _rewrite(_vector(root), lambda path: assets.repeat_geo(path, b"{}"))
+
+
 @breaks(ids.DAT_RASTER_BASE)
 def _base_lost_under_its_overviews(root: Path) -> ValidationOptions:
     def write(path: Path) -> None:
@@ -413,7 +427,21 @@ def _base_lost_under_its_overviews(root: Path) -> ValidationOptions:
         with rasterio.open(path, "r+", IGNORE_COG_LAYOUT_BREAK="YES") as out:
             out.write(np.zeros((1, out.height, out.width), dtype="uint8"))
 
-    return replace(_rewrite(_raster_item(root), write), deep_raster=True)
+    return replace(_rewrite(_raster_item(root), write), full_scan=True)
+
+
+@breaks(ids.DAT_GEOMETRY_TYPES)
+def _undeclared_geometry_type(root: Path) -> ValidationOptions:
+    other = {"geometry_types": ["Polygon"]}
+    options = _rewrite(_vector(root), lambda path: assets.write_geoparquet(path, geo_column=other))
+    return replace(options, full_scan=True)
+
+
+@breaks(ids.DAT_GEOMETRY_BOUNDS)
+def _extent_without_the_data(root: Path) -> ValidationOptions:
+    box = [[10.0, 60.0, 12.0, 62.0]]
+    mutate_json(_vector(root), lambda d: d["extent"]["spatial"].update(bbox=box))
+    return replace(_LEAN, full_scan=True)
 
 
 # Byte rewrites that each break one storage rule, in the shapes the storage tests use.

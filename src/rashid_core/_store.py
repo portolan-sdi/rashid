@@ -457,12 +457,21 @@ def bucket_region(bucket: str) -> str | None:
     return {k.lower(): v for k, v in answer.headers}.get("x-amz-bucket-region") or None
 
 
-def list_objects(
-    scheme: str, bucket: str, prefix: str, *, limit: int, config: dict[str, Any]
+_LIST_PAGE = 1000  # the most objects that one request gives
+
+
+def list_objects(  # noqa: PLR0913 - the parts of the address, and the limits of the listing
+    scheme: str,
+    bucket: str,
+    prefix: str,
+    *,
+    limit: int,
+    config: dict[str, Any],
+    check_ended: Callable[[], object],
 ) -> tuple[list[tuple[str, int]], bool]:
     """List up to ``limit`` objects under ``prefix`` in a ``s3``/``gs``/``az`` bucket, unsigned.
 
-    Returns ``(key, size)`` pairs in order, and whether more exist past ``limit``.
+    Returns ``(key, size)`` pairs in order, and whether more exist. ``check_ended`` can raise.
     """
     with _IMPORT_LOCK:
         import obstore
@@ -482,8 +491,10 @@ def list_objects(
                 retry_config=_RETRY,
                 **config,
             )
-            stream = obstore.list(store, prefix or None, chunk_size=1000)
+            stream = obstore.list(store, prefix or None, chunk_size=_LIST_PAGE)
             for meta in chain.from_iterable(stream):
+                if len(found) % _LIST_PAGE == 0:
+                    check_ended()
                 if len(found) == limit:
                     return found, True
                 found.append((meta["path"], int(meta["size"])))

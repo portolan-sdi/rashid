@@ -1,4 +1,4 @@
-"""``--deep-raster``: an empty or constant base is an error only under overviews that hold data."""
+"""A full scan: an empty or constant base is an error only under overviews that hold data."""
 
 from __future__ import annotations
 
@@ -58,7 +58,7 @@ def _overwrite(path: Path, value: float, *, bands: tuple[int, ...] = (1,)) -> No
             out.write(np.full((out.height, out.width), value, dtype=out.dtypes[0]), band)
 
 
-def _deep(path: Path, *, remote: bool = False) -> list[tuple[Severity, str]]:
+def _scan(path: Path, *, remote: bool = False) -> list[tuple[Severity, str]]:
     located = Locator(is_remote=False, source=str(path))
     with AssetFiles(located) as files:
         files.raster()  # opened from disk, then treated as remote
@@ -122,7 +122,7 @@ def test_a_raster_whose_overviews_come_from_its_base_has_no_finding(  # noqa: PL
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "a.tif"
         _write(path, pixels, nodata=nodata, RESAMPLING=resampling, **options)
-        assert _deep(path) == []
+        assert _scan(path) == []
 
 
 @given(
@@ -141,7 +141,7 @@ def test_a_lost_base_is_an_error(  # noqa: PLR0913, PLR0917 - one draw per prope
         path = Path(tmp) / "a.tif"
         _write(path, _ramp(size, count=count, dtype=dtype), nodata=fill if has_nodata else None)
         _overwrite(path, fill, bands=tuple(lost))
-        ((severity, message),) = _deep(path)
+        ((severity, message),) = _scan(path)
     assert severity is Severity.ERROR
     assert f"band(s) {lost}" in message
     assert ("no valid pixel" in message) is has_nodata
@@ -154,7 +154,7 @@ def test_a_base_with_one_pixel_left_is_not_empty(tmp_path: Path) -> None:
     _overwrite(path, 0)
     with rasterio.open(path, "r+", IGNORE_COG_LAYOUT_BREAK="YES") as out:
         out.write(np.ones((1, 1), dtype="uint8"), 1, window=Window(299, 299, 1, 1))
-    assert _deep(path) == []
+    assert _scan(path) == []
 
 
 @pytest.mark.parametrize(("masked", "errors"), [(True, 1), (False, 0)])
@@ -179,7 +179,7 @@ def test_a_lossy_raster_is_compared_by_its_mask_only(
             out.write_mask(np.zeros((300, 300), dtype="uint8"))
         else:
             out.write(np.zeros((1, 300, 300), dtype="uint8"))
-    assert len(_deep(path)) == errors
+    assert len(_scan(path)) == errors
 
 
 def test_adjacent_large_integers_are_different_values(tmp_path: Path) -> None:
@@ -188,7 +188,7 @@ def test_adjacent_large_integers_are_different_values(tmp_path: Path) -> None:
     pixels[:, 150:] = 150_001
     _write(path, pixels)
     _overwrite(path, 0)
-    ((severity, _message),) = _deep(path)
+    ((severity, _message),) = _scan(path)
     assert severity is Severity.ERROR
 
 
@@ -199,7 +199,7 @@ def test_a_lost_base_under_large_64_bit_integers_is_an_error(tmp_path: Path, dty
     pixels[:, 150:] = 2**60 + 2**20
     _write(path, pixels)
     _overwrite(path, 0)
-    assert len(_deep(path)) == 1
+    assert len(_scan(path)) == 1
 
 
 @pytest.mark.parametrize("fill", [2**64 - 1, 2**64 - 2**17])
@@ -208,7 +208,7 @@ def test_a_base_lost_to_the_largest_integers_is_an_error(tmp_path: Path, fill: i
     path = tmp_path / "a.tif"
     _write(path, _ramp(700, dtype="uint64"))
     _overwrite(path, fill)
-    assert len(_deep(path)) == 1
+    assert len(_scan(path)) == 1
 
 
 @pytest.mark.parametrize(
@@ -224,7 +224,7 @@ def test_the_overflow_of_the_largest_integer_is_one_value_of_any_size(
     pixels = np.broadcast_to(np.repeat(rows, 8)[:, None], (1, 720, 720))
     _write(path, pixels, RESAMPLING="NEAREST")
     _overwrite(path, 2**64 - 1)
-    assert len(_deep(path)) == errors
+    assert len(_scan(path)) == errors
 
 
 @pytest.mark.parametrize(
@@ -248,7 +248,7 @@ def test_only_rounding_of_the_base_explains_an_overview(
     pixels[:, 150:] = shown[1]
     _write(path, pixels, RESAMPLING="NEAREST")
     _overwrite(path, fill)
-    assert len(_deep(path)) == 1
+    assert len(_scan(path)) == 1
 
 
 def test_the_root_mean_square_of_the_lowest_integer_is_explained() -> None:
@@ -269,7 +269,7 @@ def test_a_block_too_large_for_memory_is_not_read(
         size = math.prod(src.block_shapes[0])
     for limit, count in ((size, 0), (size - 1, 1)):
         monkeypatch.setattr(raster, "_MAX_BLOCK_BYTES", limit)
-        found = _deep(path)
+        found = _scan(path)
         assert [severity for severity, _ in found] == [Severity.INFO] * count
 
 
@@ -284,7 +284,7 @@ def test_an_overview_block_too_large_for_memory_is_not_read(
     sizes = iter([1, 2])
     monkeypatch.setattr(raster, "_block_bytes", lambda _src: next(sizes, 2))
     monkeypatch.setattr(raster, "_MAX_BLOCK_BYTES", 1)
-    ((severity, message),) = _deep(path)
+    ((severity, message),) = _scan(path)
     assert severity is Severity.INFO
     assert "too large" in message
 
@@ -327,10 +327,10 @@ def test_the_comparison_copies_a_small_part_of_a_large_block(tmp_path: Path) -> 
         path, "w", height=4096, width=4096, count=1, dtype="uint8", compress="deflate", **shape
     ) as out:
         out.write(np.ones((1, 4096, 4096), dtype="uint8"))
-    _deep(path)  # the imports are done before the measurement
+    _scan(path)  # the imports are done before the measurement
     tracemalloc.start()
     try:
-        assert _deep(path) == []
+        assert _scan(path) == []
         assert tracemalloc.get_traced_memory()[1] < 4096 * 4096
     finally:
         tracemalloc.stop()
@@ -343,7 +343,7 @@ def test_a_block_of_a_fifth_of_256_mib_is_the_largest_one(
     path = tmp_path / "a.tif"
     _write(path, np.ones((1, 64, 64), dtype="uint8"))
     monkeypatch.setattr(raster, "_block_bytes", lambda _src: size)
-    assert len(_deep(path)) == count
+    assert len(_scan(path)) == count
 
 
 def test_a_block_holds_every_band_that_is_interleaved_by_pixel(
@@ -354,7 +354,7 @@ def test_a_block_holds_every_band_that_is_interleaved_by_pixel(
         _write(path, np.ones((3, 300, 300), dtype="uint8"), INTERLEAVE=layout)
         with rasterio.open(path) as src:
             monkeypatch.setattr(raster, "_MAX_BLOCK_BYTES", math.prod(src.block_shapes[0]))
-        assert len(_deep(path)) == count
+        assert len(_scan(path)) == count
 
 
 def test_complex_integers_are_read(tmp_path: Path) -> None:
@@ -362,7 +362,7 @@ def test_complex_integers_are_read(tmp_path: Path) -> None:
     options: dict[str, Any] = {"height": 64, "width": 64, "count": 1, "dtype": "complex_int16"}
     with rasterio.open(path, "w", **options) as out:
         out.write(np.ones((1, 64, 64), dtype="complex64"))
-    assert _deep(path) == []
+    assert _scan(path) == []
 
 
 @pytest.mark.parametrize("near", [None, np.uint8(1)])
@@ -398,13 +398,13 @@ def test_a_lost_base_under_large_adjacent_floats_is_an_error(tmp_path: Path, fil
     pixels[:, 150:] = 1_000_001
     _write(path, pixels)
     _overwrite(path, fill)
-    assert len(_deep(path)) == 1
+    assert len(_scan(path)) == 1
 
 
 def test_a_mask_beside_the_file_gives_no_verdict(tmp_path: Path) -> None:
     path = tmp_path / "a.tif"
     _write(path, _ramp(300), COMPRESS="JPEG")
-    assert _deep(path) == []
+    assert _scan(path) == []
     with (
         rasterio.Env(GDAL_TIFF_INTERNAL_MASK=False),
         rasterio.open(path, "r+", IGNORE_COG_LAYOUT_BREAK="YES") as out,
@@ -412,9 +412,9 @@ def test_a_mask_beside_the_file_gives_no_verdict(tmp_path: Path) -> None:
         out.write_mask(np.zeros((300, 300), dtype="uint8"))
     mask = path.with_name("a.tif.msk")
     assert mask.exists()
-    assert _deep(path) == []
+    assert _scan(path) == []
     mask.write_bytes(mask.read_bytes()[:-20])
-    assert _deep(path) == []  # the pixels of the file itself still decode
+    assert _scan(path) == []  # the pixels of the file itself still decode
 
 
 def test_lossy_overviews_over_a_lossless_base_are_not_compared(tmp_path: Path) -> None:
@@ -426,7 +426,7 @@ def test_lossy_overviews_over_a_lossless_base_are_not_compared(tmp_path: Path) -
     with rasterio.Env(COMPRESS_OVERVIEW="JPEG"), rasterio.open(path, "r+") as out:
         out.build_overviews([2, 4])
     _overwrite(path, 0)
-    assert _deep(path) == []
+    assert _scan(path) == []
 
 
 def test_an_overview_that_does_not_open_is_an_info(
@@ -440,7 +440,7 @@ def test_an_overview_that_does_not_open_is_an_info(
         raise RasterioIOError("HTTP 503")
 
     monkeypatch.setattr(AssetFiles, "overview", fail)
-    assert [severity for severity, _ in _deep(path)] == [Severity.INFO]
+    assert [severity for severity, _ in _scan(path)] == [Severity.INFO]
 
 
 @pytest.mark.parametrize(("base", "errors"), [([0.0], 1), ([149_999.0, 150_000.0, 150_001.0], 0)])
@@ -452,7 +452,7 @@ def test_large_floats_that_differ_by_one_are_different_values(
     _write(path, pixels.reshape(1, 300, 300))
     with rasterio.open(path, "r+", IGNORE_COG_LAYOUT_BREAK="YES") as out:
         out.write(np.resize(np.array(base, "float32"), (300, 300)), 1)
-    assert len(_deep(path)) == errors
+    assert len(_scan(path)) == errors
 
 
 def test_a_virtual_raster_is_never_scanned(tmp_path: Path) -> None:
@@ -482,7 +482,7 @@ def test_an_unreadable_overview_keeps_the_error_of_another_band(tmp_path: Path, 
     content = bytearray(path.read_bytes())
     content[offset : offset + size] = b"\xff" * size
     path.write_bytes(content)
-    assert {severity for severity, _ in _deep(path)} == {Severity.ERROR, Severity.INFO}
+    assert {severity for severity, _ in _scan(path)} == {Severity.ERROR, Severity.INFO}
 
 
 @pytest.mark.parametrize("blocks", [2, 25])
@@ -503,16 +503,16 @@ def test_the_rule_enables_the_data_pass_only_with_the_option(tmp_path: Path) -> 
     root = write_catalog(tmp_path / "catalog", [Spec("raster", "a")])
     others = check_ids("data", enables_pass_only=True) - {DAT_RASTER_BASE}
     config = RulesConfig(disabled=others)
-    for deep in (False, True):
-        report = validate(root, options=ValidationOptions(config=config, deep_raster=deep))
-        assert ("data" in report.passes) is deep
+    for scan in (False, True):
+        report = validate(root, options=ValidationOptions(config=config, full_scan=scan))
+        assert ("data" in report.passes) is scan
 
 
 def test_a_base_of_nan_without_nodata_is_empty(tmp_path: Path) -> None:
     path = tmp_path / "a.tif"
     _write(path, _ramp(300, dtype="float32"))
     _overwrite(path, float("nan"))
-    ((severity, message),) = _deep(path)
+    ((severity, message),) = _scan(path)
     assert severity is Severity.ERROR
     assert "no valid pixel" in message
 
@@ -534,7 +534,7 @@ def test_a_block_that_does_not_decode(tmp_path: Path, remote: bool, severity: Se
     path = tmp_path / "a.tif"
     _write(path, _ramp(256), COMPRESS="DEFLATE")
     _corrupt_last_block(path)
-    ((found, message),) = _deep(path, remote=remote)
+    ((found, message),) = _scan(path, remote=remote)
     assert found is severity
     assert "column 128, row 128" in message
 
@@ -548,14 +548,12 @@ def test_the_check_runs_only_when_asked(tmp_path: Path) -> None:
     shutil.copytree(root, copy)
     run = functools.partial(CliRunner().invoke, main)
     assert DAT_RASTER_BASE not in run(["check", str(root), "--json"]).output
-    assert DAT_RASTER_BASE in run(["check", str(copy), "--json", "--deep-raster"]).output
-    found = {
-        f.rule_id for f in validate(root, options=ValidationOptions(deep_raster=True)).findings
-    }
+    assert DAT_RASTER_BASE in run(["check", str(copy), "--json", "--full-scan"]).output
+    found = {f.rule_id for f in validate(root, options=ValidationOptions(full_scan=True)).findings}
     assert DAT_RASTER_BASE in found
 
 
-def test_deep_raster_without_the_data_pass_is_a_usage_error(tmp_path: Path) -> None:
-    result = CliRunner().invoke(main, ["check", str(tmp_path), "--deep-raster", "--no-data"])
+def test_a_full_scan_without_the_data_pass_is_a_usage_error(tmp_path: Path) -> None:
+    result = CliRunner().invoke(main, ["check", str(tmp_path), "--full-scan", "--no-data"])
     assert result.exit_code == 2
-    assert "--deep-raster" in result.output
+    assert "--full-scan" in result.output

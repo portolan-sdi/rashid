@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
 import re
 from collections.abc import Iterator
@@ -19,7 +20,8 @@ from rashid_core.catalog import Node
 from rashid_core.data._results import DataDefect
 from rashid_core.data.checks import has_data_asset, unchecked
 from rashid_core.data.formats._files import NOT_READ, AssetFiles, error_text
-from rashid_core.data.formats._footer import UnsafeFooterError
+from rashid_core.data.formats._footer import UnsafeFooterError, key_values
+from rashid_core.data.formats._wkb import from_wkb
 from rashid_core.data.formats.spatial import (
     BBOX_2D,
     BBOX_3D,
@@ -37,6 +39,7 @@ from rashid_core.ids import (
     DAT_COMPRESSION,
     DAT_CONSISTENCY,
     DAT_GEO_BBOX,
+    DAT_GEO_KEYS,
     DAT_GEOPARQUET_VERSION,
     DAT_NATIVE_CRS,
     DAT_ORDERING,
@@ -116,6 +119,57 @@ def _check_compression(key: str, files: AssetFiles, *, subject: str) -> list[Dat
     ]
 
 
+def _check_geo_keys(key: str, files: AssetFiles, *, subject: str) -> list[DataDefect]:
+    """GeoParquet: "a ``geo`` key in the Parquet metadata", so not two, and not only in Arrow's."""
+    parquet = files.parquet()
+    if b"geo" not in (parquet.metadata.metadata or {}) and _arrow_geo(parquet) is not None:
+        message = (
+            f"{subject} has its 'geo' key only inside the Arrow schema, and not in the Parquet"
+            " footer, where a GeoParquet reader looks for it"
+        )
+        geo = geo_metadata(parquet)
+        primary = geo.get("primary_column") if isinstance(geo, dict) else None
+        stale = primary is not None and primary not in parquet.schema_arrow.names
+        hint = (
+            "remove the geo key from the Arrow schema; the file does not have its primary column"
+            if stale
+            else "write the geo key to the key-value metadata of the Parquet footer"
+        )
+        return [DataDefect(DAT_GEO_KEYS, Severity.WARNING, message, key, fix_hint=hint)]
+    footer = files.footer()
+    # The length and the text of the key. Only a second one needs the slow read of the footer.
+    values = key_values(footer, b"geo") if footer.count(b"\x03geo") > 1 else []
+    if len(values) <= 1:
+        return _check_arrow_geo(key, parquet, subject=subject)
+    same = "the same value" if len(set(values)) == 1 else "different values"
+    return [
+        DataDefect(
+            DAT_GEO_KEYS,
+            Severity.WARNING,
+            f"{subject} has {len(values)} 'geo' keys in its Parquet footer, with {same};"
+            " a reader uses one of them, and another reader can use another one",
+            key,
+            fix_hint="write the file again with one geo key",
+        )
+    ]
+
+
+def _check_arrow_geo(key: str, parquet: Any, *, subject: str) -> list[DataDefect]:
+    """A reader of the Arrow schema, such as GeoPandas, can use its copy before the footer's."""
+    footer, copy = (parquet.metadata.metadata or {}).get(b"geo", b""), _arrow_geo(parquet)
+    if copy is None or copy == footer:
+        return []
+    with contextlib.suppress(ValueError, TypeError):
+        if _json.loads(copy) == _json.loads(footer):
+            return []
+    message = (
+        f"{subject} has one 'geo' key in its Parquet footer and a different one inside the Arrow"
+        " schema; a reader uses one of them, and another reader can use another one"
+    )
+    hint = "write the file again with one geo key"
+    return [DataDefect(DAT_GEO_KEYS, Severity.WARNING, message, key, fix_hint=hint)]
+
+
 def _check_structure(
     key: str, files: AssetFiles, defects: list[DataDefect], *, subject: str, rows: bool
 ) -> None:
@@ -128,6 +182,7 @@ def _check_structure(
 
     geo = geo_metadata(parquet)
     defects.extend(_check_compression(key, files, subject=subject))
+    defects.extend(_check_geo_keys(key, files, subject=subject))
     if isinstance(geo, _MalformedGeo):
         defects.append(unreadable_spatial_metadata(key, geo.message, subject=subject))
         return
@@ -446,12 +501,19 @@ class _MalformedGeo:
     message: str
 
 
+def _arrow_geo(parquet: Any) -> bytes | None:
+    """The ``geo`` key in the copy of the Arrow schema that an Arrow writer stores."""
+    raw: bytes | None = (parquet.schema_arrow.metadata or {}).get(b"geo")
+    return raw
+
+
 def geo_metadata(parquet: Any) -> dict[str, Any] | _MalformedGeo | None:
-    """Distinguish an absent key, malformed JSON, and a parsed metadata object.
+    """The ``geo`` key: absent, malformed, or parsed.
 
     A ``primary_column`` that is not text names no column, so the object is returned without it.
     """
-    raw = (parquet.schema_arrow.metadata or {}).get(b"geo")
+    # The Arrow schema can hold the key that the file had before an edit, so the footer comes first.
+    raw = (parquet.metadata.metadata or {}).get(b"geo", _arrow_geo(parquet))
     if raw is None:
         return None
     try:
@@ -819,7 +881,7 @@ def _wkb_geometries(column: Any, *, on_invalid: Literal["raise", "ignore"]) -> A
         column = column.storage
     if not _is_binary(column.type):
         return None
-    return shapely.from_wkb(column.to_numpy(zero_copy_only=False), on_invalid=on_invalid)
+    return from_wkb(column.to_numpy(zero_copy_only=False), on_invalid=on_invalid)
 
 
 def _covering_leaf_indices(parquet: Any, geo: dict[str, Any]) -> dict[str, int] | None:

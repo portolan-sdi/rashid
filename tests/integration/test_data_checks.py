@@ -1021,9 +1021,10 @@ def _mirror_item(**data: object) -> Node:
 
 
 class _FakeParquet:
-    """Just the schema surface ``bbox_struct`` reads."""
+    """Just the schema and the footer surface ``bbox_struct`` and ``geo_metadata`` read."""
 
     def __init__(self, *names: str) -> None:
+        self.metadata = type("_Footer", (), {"metadata": None})()
         self.schema_arrow = type("_Schema", (), {"names": list(names), "metadata": None})()
 
 

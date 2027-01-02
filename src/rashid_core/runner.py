@@ -38,11 +38,11 @@ from rashid_core.data import Validator as DataValidator
 from rashid_core.data import no_grid_downloads, validate_data
 from rashid_core.data.reader import FilesystemHttpReader, LocalOnlyReader
 from rashid_core.extensions import validate_extensions
-from rashid_core.ids import DAT_RASTER_BASE, GEN_MISSING_ROOT, GEN_PARTIAL_TREE, GEN_UNPARSEABLE
+from rashid_core.ids import GEN_MISSING_ROOT, GEN_PARTIAL_TREE, GEN_UNPARSEABLE
 from rashid_core.live import Prober as LiveProber
 from rashid_core.live import validate_live
 from rashid_core.model import Finding, Severity
-from rashid_core.registry import DEFAULT_RULES, check_ids, is_incubating
+from rashid_core.registry import DEFAULT_RULES, SCAN_CHECKS, check_ids, is_incubating
 from rashid_core.remote import (
     DEFAULT_MAX_DOCUMENTS,
     Crawl,
@@ -96,8 +96,8 @@ class ValidationOptions:
     #: Send no request; raises ``ValueError`` with a URL, ``live``, or ``schema_allow_network``.
     #: A reader or a validator of your own has to keep to it itself.
     offline: bool = False
-    #: Decode every full-resolution COG block for ``PTL-DAT-024``; reads each raster in full.
-    deep_raster: bool = False
+    #: Also run :data:`rashid_core.registry.SCAN_CHECKS`, which read each file in full.
+    full_scan: bool = False
     #: Probe hosting for range and CORS; ``None`` means on for a catalog URL, off on disk.
     live: bool | None = None
     #: A replacement prober; its ``head`` must be thread-safe.
@@ -204,8 +204,8 @@ def _optional_passes(
             if f.rule_id not in config.disabled
         )
     data_checks = check_ids("data", enables_pass_only=True)
-    if not options.deep_raster:
-        data_checks -= {DAT_RASTER_BASE}
+    if not options.full_scan:
+        data_checks -= SCAN_CHECKS
     if options.data and not config.disabled >= data_checks:
         ran.append("data")
         with no_grid_downloads() if options.offline else nullcontext():
@@ -215,7 +215,7 @@ def _optional_passes(
                     graph,
                     options.data_validator,
                     reader_factory=options.data_reader_factory,
-                    deep_raster=options.deep_raster,
+                    full_scan=options.full_scan,
                 ),
             )
         findings.extend(f for f in found if f.rule_id not in config.disabled)

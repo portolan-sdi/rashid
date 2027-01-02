@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import posixpath
 import re
-from dataclasses import dataclass
+from collections import Counter
+from collections.abc import Callable
+from contextlib import nullcontext
+from dataclasses import dataclass, field, replace
+from functools import partial
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any, TypeVar
@@ -14,14 +18,15 @@ from rashid_core import _store
 from rashid_core._href import bucket_glob, is_absolute_href, is_https_href, shown_text, split_href
 from rashid_core._stac import assets_of, is_source_asset
 from rashid_core.catalog import CatalogGraph, Node
-from rashid_core.data._results import DataDefect
+from rashid_core.data._results import UNREAD, DataDefect
 from rashid_core.data.checks import unchecked
 from rashid_core.data.formats import _files
 from rashid_core.data.formats._files import AssetFiles
 from rashid_core.data.formats._footer import UnsafeFooterError
 from rashid_core.data.formats.columns import partition_columns
 from rashid_core.data.formats.geoparquet import check_geoparquet, partitioned_vector_columns
-from rashid_core.data.reader import BUCKET_PROBE, AssetReader, Locator, check_ended
+from rashid_core.data.formats.scan import AT_ONCE, check_geometries
+from rashid_core.data.reader import BUCKET_PROBE, AssetReader, Locator, check_ended, spread
 from rashid_core.data.storage import expected_format
 from rashid_core.ids import DAT_ORDERING, DAT_PARTITION_SCHEMA, DAT_STORAGE_SCHEME, DAT_UNAVAILABLE
 from rashid_core.model import Severity, json_pointer
@@ -49,16 +54,16 @@ def partition_files(node: Node) -> list[tuple[str, Path]]:
 
 
 def check_partitions(
-    node: Node, reader: AssetReader, graph: CatalogGraph | None = None
+    node: Node, reader: AssetReader, graph: CatalogGraph | None = None, *, full_scan: bool = False
 ) -> tuple[list[DataDefect], list[tuple[list[DataDefect], int]]]:
     """Read each partition's schema and GeoParquet checks through one handle.
 
-    Returns collection findings and (findings, file count) groups; a bucket glob is sampled.
+    Returns collection findings and (findings, file count) groups. A bucket is sampled by default.
     """
     glob = node.data.get("partition:glob")
     target = bucket_glob(glob) if isinstance(glob, str) else None
     if target is not None:
-        return _check_bucket_glob(node, reader, graph, target)
+        return _check_bucket_glob(node, reader, graph, target, full_scan=full_scan)
     files = partition_files(node)
     if not files:
         return [], []
@@ -67,7 +72,9 @@ def check_partitions(
         (match, Locator(is_remote=False, source=str(path)), already_read.get(str(path)))
         for match, path in files
     ]
-    collection, found = _read_partitions(node, sources, rows=None, reader=reader)
+    collection, found = _read_partitions(
+        node, sources, rows=None, reader=reader, full_scan=full_scan
+    )
     return collection, [(found, len(files))]
 
 
@@ -77,43 +84,97 @@ def _read_partitions(
     *,
     rows: set[str] | None,
     reader: AssetReader,
+    full_scan: bool,
 ) -> tuple[list[DataDefect], list[DataDefect]]:
     """Collection-level findings and per-file findings for ``sources``.
 
-    ``rows`` limits ordering-check reads (None: all).
+    ``rows`` limits the files whose rows are read (None: all).
     """
-    # The last item of a source is its value in `_asset_paths`, or None when no asset has the file.
-    schemas: list[tuple[str, dict[str, str]]] = []
+    ask = partial(check_ended, reader)
+    scan = partial(check_geometries, node, check_ended=ask) if full_scan else None
+    known = _Collection(node)
+    read = partial(_read_file, known, rows=rows, scan=scan, check_ended=ask)
     found: list[DataDefect] = []
-    documented: list[DataDefect] | None = None  # None until one file says whether it is vector
-    declared_columns: list[DataDefect] | None = None
-    for match, located, checked in sources:
-        check_ended(reader)
-        try:
-            with AssetFiles(located) as opened:
-                parquet = opened.parquet()
-                schemas.append(
-                    (match, {field.name: str(field.type) for field in parquet.schema_arrow})
-                )
-                if declared_columns is None:
-                    declared_columns = partition_columns(node, parquet, match)
-                if documented is None:
-                    documented = partitioned_vector_columns(node, parquet)
-                if checked is None:
-                    found.extend(
-                        check_geoparquet(
-                            match,
-                            opened,
-                            subject=f"partition file '{match}'",
-                            rows=rows is None or match in rows,
-                        )
-                    )
-        except Exception as exc:  # one odd file must not hide the others' findings
-            if checked and isinstance(exc, UnsafeFooterError):
-                continue  # the asset's own checks report it
-            found.append(unchecked(f"partition file '{match}'", match, shown_text(str(exc), match)))
-    collection = (documented or []) + (declared_columns or [])
-    return collection + _partition_schema_defects(schemas), found
+    reference: tuple[str, dict[str, str]] | None = None
+    differences: list[tuple[str, str]] = []
+    results = spread(reader, read, sources) if full_scan else map(read, sources)
+    for (match, _located, _checked), file in zip(sources, results, strict=True):
+        found += file.found
+        # The first file that says whether it is vector, and the first that was read, decide.
+        known.documented = file.documented if known.documented is None else known.documented
+        known.declared = file.declared if known.declared is None else known.declared
+        if file.schema is None:
+            continue
+        reference = reference or (match, file.schema)
+        difference = _schema_difference(reference[1], file.schema)
+        if difference is not None:
+            differences.append((match, difference))
+    collection = (known.documented or []) + (known.declared or [])
+    if reference is not None:
+        collection += _partition_schema_defects(reference[0], differences, grouped=full_scan)
+    return collection, found
+
+
+@dataclass
+class _Collection:
+    """What the files said about the collection so far; None until one answers."""
+
+    node: Node
+    documented: list[DataDefect] | None = None
+    declared: list[DataDefect] | None = None
+
+
+@dataclass
+class _FileRead:
+    """What one partition file says about the collection and about itself."""
+
+    schema: dict[str, str] | None = None
+    documented: list[DataDefect] | None = None
+    declared: list[DataDefect] | None = None
+    found: list[DataDefect] = field(default_factory=list)
+
+
+def _read_file(
+    known: _Collection,
+    source: tuple[str, Locator, bool | None],
+    *,
+    rows: set[str] | None,
+    scan: Callable[..., list[DataDefect]] | None,
+    check_ended: Callable[[], object],
+) -> _FileRead:
+    """Read one file, and what is not yet ``known``. ``scan`` compares each of its geometries."""
+    match, located, checked = source  # the last is its value in `_asset_paths`, None if in no asset
+    file = _FileRead()
+    subject = f"partition file '{match}'"
+    check_ended()
+    try:
+        with AssetFiles(located) as opened:
+            parquet = opened.parquet()
+            file.schema = {column.name: str(column.type) for column in parquet.schema_arrow}
+            if known.declared is None:
+                file.declared = partition_columns(known.node, parquet, match)
+            if known.documented is None:
+                file.documented = partitioned_vector_columns(known.node, parquet)
+            if checked is None:
+                read_rows = rows is None or match in rows
+                # The check of the row order can read a whole column too.
+                with AT_ONCE if scan is not None and read_rows else nullcontext():
+                    check_ended()  # the wait can be long
+                    file.found += check_geoparquet(match, opened, subject=subject, rows=read_rows)
+                if scan is not None:
+                    file.found += scan(match, opened, subject=subject)
+    except Exception as exc:  # one odd file must not hide the others' findings
+        if not (checked and isinstance(exc, UnsafeFooterError)):  # the asset's own checks report it
+            defect = unchecked(subject, match, shown_text(str(exc), match))
+            file.found.append(defect)
+    if scan is not None:  # one finding for the unread files, whichever check could not read them
+        file.found = [
+            replace(defect, claim=UNREAD)
+            if defect.rule_id == DAT_UNAVAILABLE and defect.claim is None
+            else defect
+            for defect in file.found
+        ]
+    return file
 
 
 # --- bucket globs --------------------------------------------------------------
@@ -121,6 +182,8 @@ def _read_partitions(
 # The most objects one listing returns, and how many matched files are read:
 # the footers of a spread-out sample, and the rows of a smaller one.
 _LIST_CAP = 10_000
+# A full scan lists 1,000 objects in one request, so this is 1,000 requests.
+_SCAN_LIST_CAP = 1_000_000
 _FOOTER_SAMPLE = 64
 _ROW_SAMPLE = 4
 
@@ -136,11 +199,16 @@ class _Bucket:
 
 
 def _check_bucket_glob(
-    node: Node, reader: AssetReader, graph: CatalogGraph | None, target: tuple[str, str, str]
+    node: Node,
+    reader: AssetReader,
+    graph: CatalogGraph | None,
+    target: tuple[str, str, str],
+    *,
+    full_scan: bool,
 ) -> tuple[list[DataDefect], list[tuple[list[DataDefect], int]]]:
     """List an ``s3://``, ``gs://``, or ``az://`` glob anonymously and check a sample of its files.
 
-    Footers of up to ``_FOOTER_SAMPLE`` files (first and last included), rows of ``_ROW_SAMPLE``.
+    Footers of up to ``_FOOTER_SAMPLE`` files, rows of ``_ROW_SAMPLE``; all with ``full_scan``.
     """
     scheme, bucket, pattern = target
     access = _bucket_access(node, graph, scheme, bucket, reader)
@@ -148,9 +216,15 @@ def _check_bucket_glob(
         return [], []  # the reader is scoped to local files
     if isinstance(access, DataDefect):
         return [access], []
+    limit = _SCAN_LIST_CAP if full_scan else _LIST_CAP
     try:
         matched, listed, truncated = _files.remote_partition_files(
-            scheme, bucket, pattern, limit=_LIST_CAP, config=access.config
+            scheme,
+            bucket,
+            pattern,
+            limit=limit,
+            config=access.config,
+            check_ended=partial(check_ended, reader),
         )
     except _store.StoreError as exc:
         return [_listing_failed(scheme, bucket, access, exc)], []
@@ -164,7 +238,12 @@ def _check_bucket_glob(
                 + (", and the listing stopped there" if truncated else ""),
             )
         ], []
-    return _check_sample(node, reader, access, matched, listed if truncated else None)
+    stopped_at = listed if truncated else None
+    sources: list[tuple[str, Locator, bool | None]] = [
+        (key, Locator(is_remote=True, source=access.base + quote(key, safe="/"), size=size), None)
+        for key, size in matched
+    ]
+    return _check_listed(node, reader, sources, stopped_at, full_scan=full_scan)
 
 
 def _listing_failed(
@@ -177,21 +256,29 @@ def _listing_failed(
     return _glob_note(Severity.WARNING, f"listing the glob {why}: {exc}")
 
 
-def _check_sample(
+def _check_listed(
     node: Node,
     reader: AssetReader,
-    access: _Bucket,
-    matched: list[tuple[str, int]],
+    matched: list[tuple[str, Locator, bool | None]],
     stopped_at: int | None,
+    *,
+    full_scan: bool,
 ) -> tuple[list[DataDefect], list[tuple[list[DataDefect], int]]]:
-    """Read the sampled footers and rows; one info says how much was read.
+    """Read the sampled footers and rows, or all with ``full_scan``; a note says what was not read.
 
     ``stopped_at`` is the listing's size when it stopped at its cap.
     """
-    footers = _evenly_spaced(matched, _FOOTER_SAMPLE)
-    rows = {key for key, _size in _evenly_spaced(footers, _ROW_SAMPLE)}
+    footers = matched if full_scan else _evenly_spaced(matched, _FOOTER_SAMPLE)
+    sample = footers if full_scan else _evenly_spaced(footers, _ROW_SAMPLE)
+    rows = {key for key, _located, _checked in sample}
     notes = []
-    if stopped_at is not None or len(footers) < len(matched):
+    if full_scan and stopped_at is not None:
+        reason = (
+            f"scanned {len(matched)} partition files, but the listing stopped at {stopped_at}"
+            " objects, so an unknown number of files after them was not scanned"
+        )
+        notes.append(_glob_note(Severity.WARNING, reason))
+    elif stopped_at is not None or len(footers) < len(matched):
         stopped = "" if stopped_at is None else f", and the listing stopped at {stopped_at}"
         notes.append(
             _glob_note(
@@ -200,11 +287,9 @@ def _check_sample(
                 f" files and the rows of {len(rows)}{stopped}",
             )
         )
-    sources: list[tuple[str, Locator, bool | None]] = [
-        (key, Locator(is_remote=True, source=access.base + quote(key, safe="/"), size=size), None)
-        for key, size in footers
-    ]
-    collection, found = _read_partitions(node, sources, rows=rows, reader=reader)
+    collection, found = _read_partitions(
+        node, footers, rows=rows, reader=reader, full_scan=full_scan
+    )
     ordering = [d for d in found if d.rule_id == DAT_ORDERING]
     footer = [d for d in found if d.rule_id != DAT_ORDERING]
     return notes + collection, [(footer, len(footers)), (ordering, len(rows))]
@@ -371,27 +456,29 @@ def _glob_note(severity: Severity, message: str) -> DataDefect:
     )
 
 
-def _partition_schema_defects(schemas: list[tuple[str, dict[str, str]]]) -> list[DataDefect]:
-    """Every listed partition MUST share the first readable file's schema."""
-    if len(schemas) <= 1:
-        return []  # nothing to compare
-    reference_name, reference = schemas[0]
-    defects: list[DataDefect] = []
-    for name, schema in schemas[1:]:
-        difference = _schema_difference(reference, schema)
-        if difference is None:
-            continue
-        defects.append(
-            DataDefect(
-                DAT_PARTITION_SCHEMA,
-                Severity.ERROR,
-                f"partition file '{name}' does not share '{reference_name}'s "
-                f"Parquet schema: {difference}",
-                "",
-                json_pointer=json_pointer("partition:glob"),
-            )
+def _partition_schema_defects(
+    reference: str, differences: list[tuple[str, str]], *, grouped: bool
+) -> list[DataDefect]:
+    """Every listed partition MUST share the first readable file's schema.
+
+    ``grouped`` gives one finding for each difference, because a bucket can have many files.
+    """
+    counts = Counter(difference for _, difference in differences)
+    first = {difference: name for name, difference in reversed(differences)}
+    shown = [(first[text], text) for text in counts] if grouped else differences
+    return [
+        DataDefect(
+            DAT_PARTITION_SCHEMA,
+            Severity.ERROR,
+            f"partition file '{name}' does not share '{reference}'s Parquet schema: {text}"
+            + (
+                f"; {counts[text]} files differ in this way" if grouped and counts[text] > 1 else ""
+            ),
+            "",
+            json_pointer=json_pointer("partition:glob"),
         )
-    return defects
+        for name, text in shown
+    ]
 
 
 def _asset_paths(node: Node, reader: AssetReader) -> dict[str, bool]:

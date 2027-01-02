@@ -6,11 +6,11 @@ Non-fetchable hrefs resolve to ``None``; :class:`LocalOnlyReader` also declines 
 from __future__ import annotations
 
 import io
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, TypeVar
 
 from rashid_core import _store
 from rashid_core._href import (
@@ -23,6 +23,9 @@ from rashid_core._href import (
 )
 from rashid_core._stac import asset_refers_to_self, assets_of, read_target
 from rashid_core.catalog import CatalogGraph, Node
+
+_T = TypeVar("_T")
+_R = TypeVar("_R")
 
 _CHUNK = 1 << 16  # 64 KiB
 
@@ -68,6 +71,12 @@ def check_ended(reader: AssetReader) -> None:
     check = getattr(reader, "check_ended", None)
     if callable(check):
         check()
+
+
+def spread(reader: AssetReader, call: Callable[[_T], _R], items: list[_T]) -> Iterator[_R]:
+    """``map(call, items)``, on the threads of the data pass that lent ``reader`` if it has any."""
+    method = getattr(reader, "spread", None)
+    return method(call, items) if callable(method) else map(call, items)
 
 
 class FilesystemHttpReader:

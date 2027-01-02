@@ -1,6 +1,6 @@
-"""The column chunks in a Parquet footer, read from its bytes.
+"""The column chunks and the key-value metadata in a Parquet footer, read from its bytes.
 
-pyarrow ends the process when it reads an unknown codec or an inconsistent column chunk.
+pyarrow ends the process on an unknown codec or a bad column chunk, and hides a repeated key.
 """
 
 from __future__ import annotations
@@ -20,7 +20,8 @@ _CONTINUES = 0x80
 _FIELD_LIMIT = 1 << 15
 
 # Field numbers of parquet.thrift.
-_ROW_GROUPS = 4  # FileMetaData
+_ROW_GROUPS, _KEY_VALUES = 4, 5  # FileMetaData
+_KEY, _KEY_VALUE = 1, 2  # KeyValue
 _COLUMNS, _NUM_ROWS = 1, 3  # RowGroup
 _META_DATA, _CRYPTO = 3, 8  # ColumnChunk
 _TYPE, _CODEC, _STATISTICS, _SIZE_STATISTICS = 1, 4, 12, 16  # ColumnMetaData
@@ -81,7 +82,7 @@ def is_uncompressed(footer: bytes, metadata: Any) -> bool:
         schema = metadata.schema
         leaves = [_Leaf(schema.column(i)) for i in range(len(schema))]
         stream = io.BytesIO(footer)
-        for group in _row_groups(stream):
+        for group in _listed(stream, _ROW_GROUPS):
             groups += 1
             for leaf, chunk in zip(leaves, group[_COLUMNS], strict=True):
                 if problem := leaf.problem(chunk):
@@ -97,9 +98,19 @@ def is_uncompressed(footer: bytes, metadata: Any) -> bool:
     return codecs == {_UNCOMPRESSED}
 
 
-def _row_groups(stream: io.BytesIO) -> Iterator[Any]:
+def key_values(footer: bytes, key: bytes) -> list[bytes | None]:
+    """Each value that the file metadata gives for ``key``, of a footer that is well formed."""
+    return [
+        entry.get(_KEY_VALUE)
+        for entry in _listed(io.BytesIO(footer), _KEY_VALUES)
+        if entry.get(_KEY) == key
+    ]
+
+
+def _listed(stream: io.BytesIO, wanted: int) -> Iterator[Any]:
+    """The items of the list in field ``wanted`` of the file metadata, read to its end."""
     for field, kind in _fields(stream):
-        if field == _ROW_GROUPS and kind == _LIST:
+        if field == wanted and kind == _LIST:
             for item in _items(stream):
                 yield _value(stream, item)
         else:

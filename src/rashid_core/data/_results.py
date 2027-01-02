@@ -7,6 +7,9 @@ from typing import Any
 
 from rashid_core.model import Severity, json_pointer
 
+# The claim of a file that a full scan could not read to its end.
+UNREAD = "unread"
+
 
 @dataclass(frozen=True)
 class DataDefect:
@@ -24,6 +27,10 @@ class DataDefect:
     expected: Any | None = None
     actual: Any | None = None
     fix_hint: str | None = None
+    # How many rows are wrong, and what they were compared with. One finding adds up the rows of
+    # the partition files with the same claim.
+    rows: int | None = None
+    claim: str | None = None
 
 
 class DataResults:
@@ -41,7 +48,7 @@ class DataResults:
         signature: tuple[object, ...]
         for index, (defect, total) in enumerate(self._sources):
             if total is not None:
-                signature = ("partition", defect.rule_id, defect.severity)
+                signature = ("partition", defect.rule_id, defect.severity, defect.claim)
                 totals[signature] = total
             elif defect.json_pointer is not None:
                 signature = ("field", defect.rule_id, defect.json_pointer, defect.message)
@@ -57,9 +64,13 @@ class DataResults:
             files = {member.asset_key for member in members}
             own = (member.message for member in members if member.asset_key == first.asset_key)
             message = "; ".join(dict.fromkeys(own))
+            counts = [member.rows for member in members if member.rows is not None]
+            is_unread = first.claim == UNREAD
             if len(files) > 1:
+                what = "could not be checked in full" if is_unread else "fail this check"
+                rows = f", in {sum(counts)} rows" if counts else ""
                 message = (
-                    f"{len(files)} of {totals[signature]} partition files fail this check; "
+                    f"{len(files)} of {totals[signature]} partition files {what}{rows}; "
                     f"e.g. {message}"
                 )
             results.append(

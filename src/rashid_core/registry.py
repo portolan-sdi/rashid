@@ -514,7 +514,7 @@ _PASS_CHECKS: tuple[CheckInfo, ...] = (
     CheckInfo(
         ids.DAT_RASTER_BASE,
         "the full-resolution pixels of a COG decode and hold the data that its overviews show"
-        " (--deep-raster)",
+        " (full scan only)",
         Severity.ERROR,
         ("PORTO-FMT-023", "PORTO-FMT-025"),
         stage="data",
@@ -545,6 +545,34 @@ _PASS_CHECKS: tuple[CheckInfo, ...] = (
         "a Parquet file with rows compresses at least one column",
         Severity.WARNING,
         ("PORTO-FMT-005",),
+        stage="data",
+    ),
+    CheckInfo(
+        ids.DAT_COLUMN_CLASH,
+        "a column name has one kind of type in all the tables of a collection",
+        Severity.INFO,
+        ("PORTO-FMT-048",),
+        stage="data",
+    ),
+    CheckInfo(
+        ids.DAT_GEO_KEYS,
+        "the Parquet footer has the geo key of a GeoParquet file, one time",
+        Severity.WARNING,
+        ("PORTO-FMT-004",),
+        stage="data",
+    ),
+    CheckInfo(
+        ids.DAT_GEOMETRY_TYPES,
+        "the geo metadata declares the type of every geometry in the file (full scan only)",
+        Severity.WARNING,
+        ("PORTO-FMT-004",),
+        stage="data",
+    ),
+    CheckInfo(
+        ids.DAT_GEOMETRY_BOUNDS,
+        "the bbox of a file, of its row groups, and of its STAC object holds every coordinate (full scan only)",
+        Severity.WARNING,
+        ("PORTO-FMT-004",),
         stage="data",
     ),
     CheckInfo(
@@ -830,6 +858,9 @@ def _build(
 
 
 CHECKS: Mapping[str, CheckInfo] = MappingProxyType(_build())
+
+#: The data checks that read each file in full. They run only with ``ValidationOptions(full_scan=True)``.
+SCAN_CHECKS = frozenset({ids.DAT_RASTER_BASE, ids.DAT_GEOMETRY_TYPES, ids.DAT_GEOMETRY_BOUNDS})
 
 
 def check_ids(stage: PassName, *, enables_pass_only: bool = False) -> frozenset[str]:

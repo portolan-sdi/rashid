@@ -69,7 +69,7 @@ _PROCESS_REASONS: dict[str, str] = {
     "PORTO-FMT-019": "No portolan-cli version writes the glob into the description yet.",
     "PORTO-FMT-022": "'A clear meaning to users' is a judgment. partition:strategy can say h3 or s2, but"
     " rashid does not check that such partitions are not items.",
-    "PORTO-FMT-032": "It needs a comparison with every pixel. Only --deep-raster reads every pixel, and it"
+    "PORTO-FMT-032": "It needs a comparison with every pixel. Only a full scan reads every pixel, and it"
     " does not compare the statistics.",
     "PORTO-FMT-038": "No field says that two files join, and the README is free text.",
     "PORTO-FMT-039": "The spec does not support point clouds yet.",

@@ -21,7 +21,7 @@ from hypothesis import strategies as st
 
 from rashid_core.data._results import DataResults
 from rashid_core.data.formats._files import AssetFiles
-from rashid_core.data.formats._footer import UnsafeFooterError, is_uncompressed
+from rashid_core.data.formats._footer import UnsafeFooterError, is_uncompressed, key_values
 from rashid_core.data.formats.geoparquet import check_geoparquet
 from rashid_core.data.reader import Locator
 from rashid_core.ids import DAT_COMPRESSION
@@ -156,3 +156,30 @@ def test_a_damaged_footer_gives_an_answer(at: int, patch: bytes) -> None:
         is_uncompressed(_FOOTER[:at] + patch + _FOOTER[at + len(patch) :], _METADATA)
     with pytest.raises(UnsafeFooterError):
         is_uncompressed(_FOOTER[:at], _METADATA)
+
+
+@given(
+    values=st.lists(st.one_of(st.none(), st.binary(max_size=200)), max_size=20),
+    others=st.dictionaries(st.sampled_from(["geos", "ge", "", "xgeo"]), st.text()),
+)
+def test_every_value_of_a_repeated_key_is_found(
+    values: list[bytes | None], others: dict[str, str]
+) -> None:
+    """Each entry is a struct of a key and an optional value, in the Thrift compact protocol."""
+    entries = [(b"geo", value) for value in values]
+    entries[1:1] = [(key.encode(), text.encode()) for key, text in others.items()]
+    found = b""
+    for key, value in entries:
+        found += b"\x18" + _varint(len(key)) + key
+        found += b"\x00" if value is None else b"\x18" + _varint(len(value)) + value + b"\x00"
+    field = b"\x09\x0a\xfc" + _varint(len(entries)) + found  # field 5, a list of structs
+    bare = _FOOTER[: _FOOTER.index(b"\x19\x1c\x18\x0cARROW:schema")]
+    assert key_values(bare + field + b"\x00", b"geo") == values
+
+
+def _varint(value: int) -> bytes:
+    found = bytearray()
+    while value > 0x7F:
+        found.append(value & 0x7F | 0x80)
+        value >>= 7
+    return bytes([*found, value])

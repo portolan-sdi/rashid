@@ -7,6 +7,7 @@ import glob as globmodule
 import io
 import math
 import re
+from collections.abc import Callable
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any
@@ -64,6 +65,9 @@ def _raster_open(path: str, *, overview_level: int | None = None) -> Any:
     return src
 
 
+# A streamed column chunk is read in pieces of this size, not whole.
+_STREAM_BYTES = 4 << 20
+
 # The value of ``row_boxes`` before the check; None means that the file has no complete boxes.
 NOT_READ = object()
 
@@ -97,6 +101,21 @@ class AssetFiles:
                 self._parquet_error = exc
                 raise
         return self._parquet
+
+    def parquet_stream(self, *dictionaries: str) -> Any:
+        """The Parquet file again, for a read of a whole column in bounded memory.
+
+        The binary columns in ``dictionaries`` keep the dictionary that the file has.
+        """
+        meta = self.parquet().metadata
+        # With ``pre_buffer``, pyarrow would read the column chunk of a row group at once.
+        return pq.ParquetFile(
+            self._handle,
+            metadata=meta,
+            read_dictionary=[*dictionaries],
+            buffer_size=_STREAM_BYTES,
+            pre_buffer=False,
+        )
 
     def footer(self) -> bytes:
         """The Parquet footer. A remote handle holds it from the open, so it sends no request."""
@@ -218,8 +237,14 @@ def listing_prefix(pattern: str) -> str:
     return literal.rpartition("/")[0]
 
 
-def remote_partition_files(
-    scheme: str, bucket: str, pattern: str, *, limit: int, config: dict[str, Any]
+def remote_partition_files(  # noqa: PLR0913 - the parts of the address, and the limits of the listing
+    scheme: str,
+    bucket: str,
+    pattern: str,
+    *,
+    limit: int,
+    config: dict[str, Any],
+    check_ended: Callable[[], object],
 ) -> tuple[list[tuple[str, int]], int, bool]:
     """The ``(key, size)`` of each listed object the glob matches, sorted by key.
 
@@ -227,7 +252,12 @@ def remote_partition_files(
     """
     regex = glob_regex(pattern)  # a bad pattern fails before any request
     listed, truncated = _store.list_objects(
-        scheme, bucket, listing_prefix(pattern), limit=limit, config=config
+        scheme,
+        bucket,
+        listing_prefix(pattern),
+        limit=limit,
+        config=config,
+        check_ended=check_ended,
     )
     matched = sorted((key, size) for key, size in listed if regex.fullmatch(key))
     return matched, len(listed), truncated

@@ -104,7 +104,7 @@ _needs_filter = pytest.mark.skipif(
         [],
         ["--no-data"],
         ["--data-scope", "local"],
-        ["--collection", "raster-b", "--deep-raster"],
+        ["--collection", "raster-b", "--full-scan"],
         ["--json", "--schema"],
         ["--no-data", "--schema", "--schema-map"],
     ],
