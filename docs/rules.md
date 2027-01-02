@@ -201,6 +201,8 @@ rashid check path/to/catalog --download-budget 100000000
 
 Before the first read, rashid goes through the remote assets in path order. It reserves the `file:size` of each asset, or the `Content-Length` from a HEAD when the asset has no `file:size`. An asset that does not fit in the rest of the budget is not read in full, and a later, smaller asset can still fit. An asset with no `file:size`, on a host that states no length, is not read in full. A read never goes past the bytes that were reserved for it. `PTL-DAT-000` information findings count the assets with a check that still needs a full read. Each finding gives one reason: the read would pass the budget, the file is larger than its `file:size` or than the length in its HEAD, or the host states no size.
 
+An asset past the budget still gets two small checks. `PTL-DAT-003` reads the 16-byte format signature, and `PTL-DAT-002` compares its `file:size` with the size that the host states. A file that is larger than its `file:size` is a `PTL-DAT-002` error, also when the host states no length and the read stops at the declared size. A HEAD with another length than `file:size` is not enough for the error, because some hosts answer a HEAD with a wrong length. The answer to a range request must give the same size as the HEAD. If the two differ, or the host ignores ranges, the size is deferred. If the host refuses the HEAD, rashid takes the size from the range answer. The checksum needs every byte, and it is deferred.
+
 These reads count against the budget:
 
 - The read of a whole asset for its checksum and its size. Two assets with the same URL count twice, because rashid reads the file twice.

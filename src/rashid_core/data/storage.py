@@ -5,7 +5,6 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 from collections.abc import Iterator
-from http import HTTPStatus
 from typing import Any
 
 from rashid_core import _store, _trace
@@ -47,10 +46,15 @@ def declared_size(asset: dict[str, Any]) -> int | None:
     return size if isinstance(size, int) and not isinstance(size, bool) else None
 
 
+def has_checksum(asset: dict[str, Any]) -> bool:
+    """Whether the asset has a ``file:checksum`` that rashid can compute."""
+    decoded = decode_multihash(asset.get("file:checksum"))
+    return decoded is not None and decoded[0] in _HASH_ALGOS
+
+
 def reads_whole(asset: dict[str, Any]) -> bool:
     """Whether the checksum or the size of the asset takes a read of every byte."""
-    decoded = decode_multihash(asset.get("file:checksum"))
-    return declared_size(asset) is not None or (decoded is not None and decoded[0] in _HASH_ALGOS)
+    return declared_size(asset) is not None or has_checksum(asset)
 
 
 def check_bytes(  # noqa: PLR0913 - one argument for each part of the check
@@ -84,22 +88,23 @@ def check_bytes(  # noqa: PLR0913 - one argument for each part of the check
         try:
             head = _read_head(stream)
         except OSError as exc:
-            return [_unread(key, href, exc)]
-        return _verify_checksum(key, decoded, algo, hasher) + _verify_format(key, expected, head)
+            return [unread(key, href, exc)]
+        defects = _verify_checksum(key, decoded, algo, hasher)
+        return defects + _verify_format(key, expected, head)
 
     try:
         head, count, doubt = _consume(stream, hasher)
     except _store.TooLargeError:
         raise
     except OSError as exc:
-        return [_unread(key, href, exc)]
+        return [unread(key, href, exc)]
 
-    defects: list[DataDefect] = []
-    defects.extend(_verify_checksum(key, decoded, algo, hasher))
+    defects = _verify_checksum(key, decoded, algo, hasher)
     if hasher is not None and not defects:
         doubt = ""  # the digest proves that the fields describe these bytes
     defects.extend(_verify_size(key, asset.get("file:size"), count))
-    if doubt and any(defect.severity is Severity.ERROR for defect in defects):
+    doubted = bool(doubt) and any(defect.severity is Severity.ERROR for defect in defects)
+    if doubted:
         defects = [defect for defect in defects if defect.severity is not Severity.ERROR]
         defects.append(_not_compared(key, doubt))
     if any(defect.severity is Severity.ERROR for defect in defects) and _is_local(
@@ -116,30 +121,40 @@ def check_bytes(  # noqa: PLR0913 - one argument for each part of the check
 
 
 def check_head(
-    key: str, *, asset: dict[str, Any], expected: str | None, url: str
+    key: str, expected: str | None, url: str, *, length: int | None
+) -> tuple[list[DataDefect], int | None]:
+    """Verify the format magic of a remote asset with one range read of ``_HEAD_BYTES``.
+
+    Also gives the size that the answer states, or the bytes that came when it refutes ``length``.
+    """
+    head, size, coding = _store.get_start(url, _HEAD_BYTES)
+    if size is None and length is not None and len(head) > length:
+        size = len(head)
+    return _verify_format(key, expected, head), None if _store.is_compressed(coding) else size
+
+
+def verify_stated_size(
+    key: str, asset: dict[str, Any], length: int | None, *, past: int | None = None
 ) -> list[DataDefect]:
-    """Verify the format magic of a remote asset with one range read of ``_HEAD_BYTES``."""
+    """Compare ``file:size`` with the length the host states, or with a read that went ``past`` it."""
+    declared = declared_size(asset)
+    right = length == declared if length is not None else past is None or past < (declared or 0)
+    if declared is None or right:
+        return []
+    found = f"more than {past} bytes" if length is None else f"{length} bytes"
+    message = f"asset '{key}' file:size is {declared} but the host serves {found}"
+    return [
+        DataDefect(
+            DAT_SIZE, Severity.ERROR, message, key, "file:size", expected=length, actual=declared
+        )
+    ]
+
+
+def unknown_hash(key: str, asset: dict[str, Any]) -> list[DataDefect]:
+    """The information finding for a checksum whose hash function rashid cannot compute."""
     decoded = decode_multihash(asset.get("file:checksum"))
-    algo = _HASH_ALGOS.get(decoded[0]) if decoded is not None else None
-    defects = [] if algo is not None else _verify_checksum(key, decoded, None, None)
-    if expected is None:
-        return defects
-    try:
-        head = _store.get_range(url, 0, _HEAD_BYTES, or_whole=False)
-    except OSError as exc:
-        refused = getattr(exc, "status", None) == HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE
-        if refused and _is_empty(url):
-            return defects  # no byte at offset 0
-        return [*defects, _unread(key, url, exc)]
-    return defects + _verify_format(key, expected, head)
-
-
-def _is_empty(url: str) -> bool:
-    """Whether the host states a length of zero."""
-    try:
-        return _store.head_size(url) == 0
-    except OSError:
-        return False
+    known = decoded is None or decoded[0] in _HASH_ALGOS
+    return [] if known else _verify_checksum(key, decoded, None, None)
 
 
 def _is_local(node: Node, href: str, reader: AssetReader) -> bool:
@@ -205,7 +220,7 @@ def _close(stream: Iterator[bytes]) -> None:
         close()
 
 
-def _unread(key: str, href: str, exc: OSError) -> DataDefect:
+def unread(key: str, href: str, exc: OSError) -> DataDefect:
     """A read that failed is unverified, not nonconformant."""
     return DataDefect(
         DAT_CHECKSUM,

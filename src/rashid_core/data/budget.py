@@ -8,13 +8,20 @@ from __future__ import annotations
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from functools import partial
+from http import HTTPStatus
 from pathlib import PurePosixPath
 from typing import Any
 
 from rashid_core import _store, _trace
 from rashid_core._href import store_member_href
 from rashid_core._media import is_zarr_store_asset
-from rashid_core._stac import asset_refers_to_self, assets_of, is_source_asset, read_target
+from rashid_core._stac import (
+    asset_refers_to_self,
+    assets_of,
+    is_source_asset,
+    read_target,
+)
 from rashid_core.catalog import CatalogGraph, Node
 from rashid_core.data._results import DataDefect
 from rashid_core.data.reader import AssetReader, Locator, can_limit, plan_of
@@ -23,7 +30,11 @@ from rashid_core.data.storage import (
     check_head,
     declared_size,
     expected_format,
+    has_checksum,
     reads_whole,
+    unknown_hash,
+    unread,
+    verify_stated_size,
 )
 
 # HEADs sent at once for the assets that declare no size.
@@ -43,24 +54,24 @@ class DownloadPlan:
     grants: dict[_Asset, int] = field(default_factory=dict)  # for the checksum and the size
     rasters: dict[_Asset, int] = field(default_factory=dict)  # for the pixels of --deep-raster
     metadata: dict[PurePosixPath, int] = field(default_factory=dict)  # for zarr.json documents
-    lengths: dict[_Asset, int | None] = field(default_factory=dict)  # from a HEAD
+    heads: dict[_Asset, dict[str, str]] = field(default_factory=dict)  # headers, empty for none
     withheld: set[_Asset] = field(default_factory=set)  # assets with a read past the budget
     unsized: set[_Asset] = field(default_factory=set)  # assets whose full read has no known size
     larger: set[_Asset] = field(default_factory=set)  # assets with more bytes than were reserved
     cut: set[PurePosixPath] = field(default_factory=set)  # objects with a zarr.json past it
 
-    def length(self, asset: _Asset, url: str) -> int | None:
-        """The ``Content-Length`` that the host states for an asset, asked for once."""
-        if asset not in self.lengths:
-            self.lengths[asset] = _stated_length(url)
-        return self.lengths[asset]
+    def head(self, asset: _Asset, url: str) -> dict[str, str]:
+        """The headers that the host states for an asset, asked for once."""
+        if asset not in self.heads:
+            self.heads[asset] = _head(url)
+        return self.heads[asset]
 
     def allows(self, granted: dict[_Asset, int], asset: _Asset, url: str) -> int | None:
         """The bytes that ``asset`` may read, or None when it got none or its host states more."""
         limit = granted.get(asset)
         if limit is None:
             return None
-        length = self.length(asset, url)
+        length = _length(self.head(asset, url))
         if length is None or length <= limit:
             return limit
         self.larger.add(asset)
@@ -72,7 +83,7 @@ class DownloadPlan:
             return True
         asset = (node.path, key)
         allowed = self.allows(self.rasters, asset, located.source) is not None
-        sized = self.length(asset, located.source) is not None
+        sized = _length(self.head(asset, located.source)) is not None
         if allowed and sized:
             return True
         self.withheld.add(asset)
@@ -83,7 +94,7 @@ class DownloadPlan:
     def metadata_limit(self, node: Node, url: str) -> int:
         """What is left for a ``zarr.json`` of ``node``; raises ``TooLargeError`` when it is longer."""
         limit = self.metadata.get(node.path, 0)
-        length = _stated_length(url) if limit else None
+        length = _length(_head(url)) if limit else None
         if not limit or (length is not None and length > limit):
             raise _store.TooLargeError(url, limit, length)
         return limit
@@ -100,12 +111,18 @@ class _Want:
     pixels: bool
 
 
-def _stated_length(url: str) -> int | None:
+def _head(url: str) -> dict[str, str]:
+    """The headers of a HEAD, or none for a host that does not answer."""
     try:
-        headers = _store.head(url, {})
-    except (OSError, ValueError):  # the read of the asset reports a host that does not answer
-        return None
-    return _store.content_length(headers.get("content-length"))
+        return _store.head(url, {})
+    except (OSError, ValueError):  # the read of the asset reports it
+        return {}
+
+
+def _length(headers: dict[str, str]) -> int | None:
+    """The size of the file, or None when the length is that of a compressed answer."""
+    compressed = _store.is_compressed(headers.get("content-encoding", ""))
+    return None if compressed else _store.content_length(headers.get("content-length"))
 
 
 def locate(reader: AssetReader, node: Node, href: str) -> Locator | None:
@@ -164,13 +181,13 @@ def make_plan(
     unsized = [want for want in wants if want.claim is None]
     pool = ThreadPoolExecutor(_WORKERS, thread_name_prefix="data-sizes")
     try:
-        asked = [(want.asset, _trace.submit(pool, _stated_length, want.url)) for want in unsized]
-        plan.lengths.update((asset, length.result()) for asset, length in asked)
+        asked = [(want.asset, _trace.submit(pool, _head, want.url)) for want in unsized]
+        plan.heads.update((asset, head.result()) for asset, head in asked)
     finally:  # on an interrupt, the queued requests are dropped
         pool.shutdown(wait=False, cancel_futures=True)
     left = budget
     for want in wants:
-        cost = plan.lengths.get(want.asset) if want.claim is None else want.claim
+        cost = _length(plan.heads.get(want.asset, {})) if want.claim is None else want.claim
         if cost is None:
             plan.unsized.add(want.asset)
         for wanted, granted in (
@@ -191,28 +208,90 @@ def check_within_budget(
 ) -> list[DataDefect]:
     """:func:`check_bytes`, which reads a remote asset in full only when the plan allows it."""
     plan = plan_of(reader)
-    found = None if plan is None else locate(reader, node, read_target(asset) or asset["href"])
+    whole = partial(check_bytes, key, asset=asset, expected=expected, node=node, reader=reader)
     if plan is None:
-        return check_bytes(key, asset=asset, expected=expected, node=node, reader=reader)
+        return whole()
     name = (node.path, key)
-    if found is None:
+    found = locate(reader, node, read_target(asset) or asset["href"])
+    limit = None if found is None else plan.allows(plan.grants, name, found.source)
+    stopped: _store.TooLargeError | None = None
+    if found is None or limit is not None:
         try:
-            return check_bytes(key, asset=asset, expected=expected, node=node, reader=reader)
-        except _store.TooLargeError:  # a reader with bytes from https, and no location for them
-            plan.withheld.add(name)
-            plan.unsized.add(name)
-            return []
-    url = found.source
-    if not reads_whole(asset):
-        return check_head(key, asset=asset, expected=expected, url=url)
-    limit = plan.allows(plan.grants, name, url)
-    if limit is not None:
-        try:
-            return check_bytes(
-                key, asset=asset, expected=expected, node=node, reader=reader, limit=limit
-            )
-        except _store.TooLargeError:  # the host stated no length, or a shorter one
+            return whole(limit=limit)
+        except _store.TooLargeError as exc:  # the host stated no length, or a shorter one
+            stopped = exc
             plan.larger.add(name)
             plan.rasters.pop(name, None)  # its size was wrong, and GDAL has no limit
-    plan.withheld.add(name)
-    return []
+    if found is None:  # a reader with bytes from https, and no location for them
+        plan.withheld.add(name)
+        plan.unsized.add(name)
+        return []
+    return _check_in_part(plan, name, asset, expected, url=found.source, stopped=stopped)
+
+
+@dataclass
+class _Start:
+    """What one range read of the signature says about an asset."""
+
+    defects: list[DataDefect] = field(default_factory=list)
+    size: int | None = None
+    reached: bool = False  # whether the host has the file, as far as rashid knows
+    whole: bool = False  # whether the format takes a full read, as the host ignores ranges
+
+
+def _read_start(
+    plan: DownloadPlan, name: _Asset, expected: str | None, *, url: str, reached: bool
+) -> _Start:
+    try:
+        length = _length(plan.heads.get(name, {}))
+        return _Start(*check_head(name[1], expected, url, length=length), reached=True)
+    except OSError as exc:
+        empty = getattr(exc, "status", None) == HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE
+        if empty and _length(plan.head(name, url)) == 0:
+            return _Start(size=0, reached=True)
+        if empty or isinstance(exc, _store.RangeIgnoredError):
+            return _Start(reached=True, whole=expected is not None)
+        return _Start([unread(name[1], url, exc)], reached=reached)
+
+
+def _check_in_part(  # noqa: PLR0913 - what to check, and what the full read found before it stopped
+    plan: DownloadPlan,
+    name: _Asset,
+    asset: dict[str, Any],
+    expected: str | None,
+    *,
+    url: str,
+    stopped: _store.TooLargeError | None,
+) -> list[DataDefect]:
+    """The checks that need no full read: headers, and one range read of the signature."""
+    declared = declared_size(asset)
+    headers = plan.head(name, url) if reads_whole(asset) else {}
+    start = _Start(reached=bool(headers) or stopped is not None)
+    stated = _length(headers)
+    past = size = None  # the bytes that a GET gave, and the size that it stated
+    if stopped is not None:
+        past, size = (None, None) if stopped.unsure else (stopped.limit, stopped.size)
+        stated = None
+    if expected is not None or (
+        reads_whole(asset) and (declared not in {None, stated} or not start.reached)
+    ):
+        start = _read_start(plan, name, expected, url=url, reached=start.reached)
+    if start.size is not None and start.size > plan.rasters.get(name, start.size):
+        plan.larger.add(name)
+        plan.rasters.pop(name)
+    if stated is None:
+        larger = start.size is not None and (past is None or start.size > past)
+        size = start.size if larger else size
+    elif start.size == stated or (start.size is None and declared in {None, stated}):
+        size = stated  # otherwise no GET confirms it, and some hosts state a wrong one
+    unsized = declared is not None and size is None and (past is None or past < declared)
+    deferred = start.reached and has_checksum(asset)
+    if deferred or start.whole or (start.reached and unsized):
+        plan.withheld.add(name)
+    if not reads_whole(asset) and _length(plan.heads.get(name, {})) is None:
+        plan.unsized.add(name)
+    return [
+        *unknown_hash(name[1], asset),
+        *verify_stated_size(name[1], asset, size, past=past),
+        *start.defects,
+    ]

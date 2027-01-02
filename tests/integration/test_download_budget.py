@@ -143,6 +143,247 @@ def test_an_asset_past_the_budget_is_not_downloaded(
     assert "t/collection.json#/assets/big" in _note(findings)
 
 
+@pytest.mark.parametrize("query", ["", "?token=secret"], ids=["obstore", "urllib"])
+def test_the_size_past_the_budget_comes_from_the_headers(
+    https_server: HttpsServer, tmp_path: Path, query: str
+) -> None:
+    right = _asset(https_server, f"right.png{query}", _png(10 * _MB))
+    wrong = _asset(https_server, f"wrong.png{query}", _png(10 * _MB), **{"file:size": 9 * _MB})
+    graph = _graph(tmp_path, {"right": right, "wrong": wrong})
+
+    findings = validate_data(graph, download_budget=_MB)
+
+    sizes = [f for f in findings if f.rule_id == "PTL-DAT-002"]
+    assert [(f.severity, f.json_pointer) for f in sizes] == [
+        (Severity.ERROR, "/assets/wrong/file:size")
+    ]
+    assert (sizes[0].expected, sizes[0].actual) == (10 * _MB, 9 * _MB)
+    assert "2 asset(s) not fully checked" in _note(findings)
+    assert _whole_gets(https_server) == []
+    assert sum(s.sent for s in https_server.seen) == 32
+
+
+def test_the_format_past_the_budget_takes_one_small_range(
+    https_server: HttpsServer, tmp_path: Path
+) -> None:
+    asset = _asset(https_server, "x.png", b"PAR1".ljust(_MB))
+
+    findings = validate_data(_graph(tmp_path, {"x": asset}), download_budget=10)
+
+    assert {f.rule_id for f in findings} == {"PTL-DAT-000", "PTL-DAT-003"}
+    assert [(s.method, s.sent) for s in https_server.seen] == [("HEAD", 0), ("GET", 16)]
+
+
+@pytest.mark.parametrize("media_type", ["image/png", "text/csv"])
+def test_an_asset_past_the_budget_that_is_gone_is_reported(
+    https_server: HttpsServer, tmp_path: Path, media_type: str
+) -> None:
+    asset = _asset(https_server, "x.png", _png(100), type=media_type)
+    https_server.routes.clear()
+    graph = _graph(tmp_path, {"x": asset})
+
+    def unread(budget: int) -> list[Finding]:
+        found = validate_data(graph, download_budget=budget)
+        return [f for f in found if "could not be read" in f.message]
+
+    assert [(f.rule_id, f.severity) for f in unread(0)] == [("PTL-DAT-001", Severity.INFO)]
+    assert not [f for f in validate_data(graph, download_budget=0) if f.path == "."]
+    assert unread(0) == unread(1000)
+
+
+def test_an_empty_file_past_the_budget_has_its_size_judged(
+    https_server: HttpsServer, tmp_path: Path
+) -> None:
+    asset = _asset(https_server, "x.png", b"", **{"file:size": 10})
+
+    findings = validate_data(_graph(tmp_path, {"x": asset}), download_budget=5)
+
+    assert [f.rule_id for f in findings if f.severity is Severity.ERROR] == ["PTL-DAT-002"]
+    assert [s.method for s in https_server.seen] == ["HEAD", "GET"]
+
+
+@pytest.mark.parametrize("query", ["", "?q=1"], ids=["obstore", "urllib"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        (Route(405), 100, set()),
+        (Route(405), 90, {"PTL-DAT-002"}),
+        (Route(body=b"x" * 50), 100, {"PTL-DAT-000"}),
+        (Route(), 100, {"PTL-DAT-000"}),
+    ],
+    ids=["refused-right", "refused-wrong", "short", "zero"],
+)
+def test_the_range_gives_the_size_that_the_head_does_not(
+    https_server: HttpsServer, tmp_path: Path, query: str, case: tuple[Route, int, set[str]]
+) -> None:
+    """Two sizes for one file settle nothing."""
+    head, claim, found = case
+    asset = _asset(https_server, f"x.png{query}", _png(100), **{"file:size": claim})
+    del asset["file:checksum"]
+    https_server.routes[f"HEAD /x.png{query}"] = head
+
+    findings = validate_data(_graph(tmp_path, {"x": asset}), download_budget=5)
+
+    assert {f.rule_id for f in findings} == found
+
+
+@pytest.mark.parametrize(("coding", "judged"), [("gzip", False), ("identity", True)])
+def test_the_length_of_a_compressed_answer_is_not_the_size(
+    https_server: HttpsServer, tmp_path: Path, coding: str, judged: bool
+) -> None:
+    asset = _asset(https_server, "x.png", _png(100), **{"file:size": 400})
+    https_server.routes["/x.png"].headers["Content-Encoding"] = coding
+    del asset["file:checksum"]
+
+    findings = validate_data(_graph(tmp_path, {"x": asset}), download_budget=5)
+
+    assert ("PTL-DAT-002" in {f.rule_id for f in findings}) is judged
+    assert ("PTL-DAT-000" in {f.rule_id for f in findings}) is not judged
+
+
+def test_two_sizes_for_a_file_of_no_known_format_settle_nothing(
+    https_server: HttpsServer, tmp_path: Path
+) -> None:
+    asset = _asset(https_server, "x.csv", b"x" * 100, type="text/csv")
+    https_server.routes["HEAD /x.csv"] = Route(body=b"x" * 50)
+    (note,) = validate_data(_graph(tmp_path, {"x": asset}), download_budget=5)
+    assert "1 asset(s) not fully checked" in note.message
+
+
+@pytest.mark.parametrize("stated", [True, False])
+def test_the_length_of_a_compressed_get_is_not_the_size(
+    https_server: HttpsServer, tmp_path: Path, stated: bool
+) -> None:
+    asset = _asset(https_server, "x.csv", b"x" * 10, type="text/csv")
+    compressed = Route(body=b"z" * 30, length=stated, headers={"Content-Encoding": "gzip"})
+    https_server.routes["/x.csv"] = compressed
+    (note,) = validate_data(_graph(tmp_path, {"x": asset}), download_budget=20)
+    assert "1 asset(s) not fully checked" in note.message
+
+
+def test_a_file_longer_than_a_negative_size_has_the_wrong_size(
+    https_server: HttpsServer, tmp_path: Path
+) -> None:
+    asset = _asset(https_server, "x.png", _png(100), **{"file:size": -5})
+    https_server.routes["/x.png"].length = https_server.routes["/x.png"].honor_range = False
+    https_server.routes["HEAD /x.png"] = Route(body=b"x" * 20)
+    findings = validate_data(_graph(tmp_path, {"x": asset}), download_budget=50)
+    assert [f.rule_id for f in findings if f.severity is Severity.ERROR] == ["PTL-DAT-002"]
+
+
+@pytest.mark.parametrize("query", ["", "?q=1"], ids=["obstore", "urllib"])
+@pytest.mark.parametrize("head", [Route(), Route(body=b"x" * 50), Route(405), Route(404)])
+@pytest.mark.parametrize("media_type", ["image/png", "text/csv"])
+def test_a_host_that_ignores_ranges_gives_no_false_error(
+    https_server: HttpsServer, tmp_path: Path, query: str, head: Route, media_type: str
+) -> None:
+    """Socrata answers a HEAD with a length of 0, and a range with the whole file."""
+    asset = _asset(https_server, f"x{query}", _png(100), type=media_type)
+    https_server.routes[f"/x{query}"].honor_range = False
+    https_server.routes[f"HEAD /x{query}"] = head
+    findings = validate_data(_graph(tmp_path, {"x": asset}), download_budget=5)
+    assert len(findings) == 1
+    assert "1 asset(s) not fully checked: a full read would pass" in _note(findings)
+
+
+def test_an_asset_of_no_known_size_has_its_own_note(
+    https_server: HttpsServer, tmp_path: Path
+) -> None:
+    bare = _asset(https_server, "bare.png", _png(100))
+    del bare["file:size"]
+    https_server.routes["/bare.png"].length = False
+    assets = {"bare": bare, "big": _asset(https_server, "big.png", _png(100))}
+    findings = validate_data(_graph(tmp_path, assets), download_budget=5)
+    notes = [f.message for f in findings if f.path == "."]
+    assert [("would pass" in note, "no size is known" in note) for note in notes] == [
+        (True, False),
+        (False, True),
+    ]
+    assert notes[0].endswith("#/assets/big")
+    assert notes[1].endswith("#/assets/bare")
+
+
+@pytest.mark.parametrize("length", [True, False])
+def test_a_stopped_read_of_another_success_gives_no_false_size(
+    https_server: HttpsServer, tmp_path: Path, length: bool
+) -> None:
+    """A host can answer 202 with a longer notice, and not with the file."""
+    asset = _asset(https_server, "x.png?v=1", _png(100))
+    https_server.routes["/x.png?v=1"] = Route(202, body=b"a" * 500, length=length)
+    findings = validate_data(_graph(tmp_path, {"x": asset}), download_budget=200)
+    assert [f.rule_id for f in findings] == ["PTL-DAT-000"]
+
+
+def test_an_asset_with_nothing_to_check_gets_no_request(
+    https_server: HttpsServer, tmp_path: Path
+) -> None:
+    asset = _asset(https_server, "a.csv", b"a", type="text/csv")
+    del asset["file:size"], asset["file:checksum"]
+    https_server.routes.clear()
+    assert validate_data(_graph(tmp_path, {"a": asset}), download_budget=0) == []
+    assert https_server.seen == []
+
+
+def test_a_raster_of_known_size_is_over_the_budget(
+    https_server: HttpsServer, tmp_path: Path
+) -> None:
+    asset = _asset(https_server, "a.tif", b"II*\x00".ljust(900), type="image/tiff")
+    del asset["file:size"], asset["file:checksum"]
+    graph = _graph(tmp_path, {"a": asset})
+    note = _note(validate_data(graph, deep_raster=True, download_budget=100))
+    assert "1 asset(s) not fully checked: a full read would pass" in note
+
+
+def test_a_range_longer_than_the_head_said_refutes_the_size(
+    https_server: HttpsServer, tmp_path: Path
+) -> None:
+    asset = _asset(https_server, "x.png?v=1", _png(8))
+    del asset["file:checksum"]
+    https_server.routes["GET /x.png?v=1"] = Route(
+        206, body=_png(16), headers={"Content-Range": "bytes 0-15/*"}
+    )
+    (note,) = validate_data(_graph(tmp_path, {"x": asset}), download_budget=0)
+    assert note.rule_id == "PTL-DAT-000"
+
+
+def test_a_refused_range_leaves_the_format_unverified(
+    https_server: HttpsServer, tmp_path: Path
+) -> None:
+    asset = _asset(https_server, "x.png", _png(100))
+    del asset["file:checksum"]
+    https_server.routes["GET /x.png"] = Route(416)
+    assert "would pass" in _note(validate_data(_graph(tmp_path, {"x": asset}), download_budget=5))
+
+
+def test_a_short_head_does_not_hide_the_format(https_server: HttpsServer, tmp_path: Path) -> None:
+    asset = _asset(https_server, "x.png", b"PAR1".ljust(100))
+    https_server.routes["HEAD /x.png"] = Route(body=b"xx")
+    findings = validate_data(_graph(tmp_path, {"x": asset}), download_budget=5)
+    assert {f.rule_id for f in findings} == {"PTL-DAT-000", "PTL-DAT-003"}
+
+
+def test_a_refused_range_is_not_an_empty_file(https_server: HttpsServer, tmp_path: Path) -> None:
+    asset = _asset(https_server, "x.csv", b"x" * 100, type="text/csv")
+    https_server.routes["HEAD /x.csv"] = Route(405)
+    https_server.routes["/x.csv"] = Route(416, headers={"Content-Range": "bytes */100"})
+    (note,) = validate_data(_graph(tmp_path, {"x": asset}), download_budget=5)
+    assert "1 asset(s) not fully checked" in note.message
+
+
+def test_a_size_alone_is_settled_by_the_headers(https_server: HttpsServer, tmp_path: Path) -> None:
+    asset = _asset(https_server, "x.png", _png(100))
+    del asset["file:checksum"]
+    assert validate_data(_graph(tmp_path, {"x": asset}), download_budget=5) == []
+
+
+def test_an_unknown_hash_function_is_still_named(https_server: HttpsServer, tmp_path: Path) -> None:
+    asset = _asset(https_server, "x.png", _png(100), **{"file:checksum": "1e20" + "0" * 64})
+
+    findings = validate_data(_graph(tmp_path, {"x": asset}), download_budget=5)
+
+    assert [(f.rule_id, f.severity) for f in findings] == [("PTL-DAT-001", Severity.INFO)]
+
+
 def test_reads_are_chosen_in_path_order_and_a_later_small_one_still_fits(
     https_server: HttpsServer, tmp_path: Path
 ) -> None:
@@ -213,6 +454,7 @@ def test_a_file_larger_than_its_claim_stops_at_the_claim(
     asset = _asset(https_server, f"x.png{query}", body)
     asset["file:size"] = 1000
     https_server.routes[f"/x.png{query}"].length = stated
+    https_server.routes[f"/x.png{query}"].honor_range = stated
     https_server.routes[f"HEAD /x.png{query}"] = Route(status=405)
     pulled: list[int] = []
     real = _store.stream
@@ -227,9 +469,12 @@ def test_a_file_larger_than_its_claim_stops_at_the_claim(
     findings = validate_data(_graph(tmp_path, {"x": asset}), download_budget=2000)
 
     assert sum(pulled) <= 1000
-    assert not [f for f in findings if f.rule_id == "PTL-DAT-001"]
+    errors = {f.rule_id for f in findings if f.severity is Severity.ERROR}
+    assert errors == {"PTL-DAT-002"}
     assert "secret" not in json.dumps([f.to_dict() for f in findings])
-    assert [f for f in findings if f.rule_id in ("PTL-DAT-000", "PTL-DAT-002")]
+    (size,) = [f for f in findings if f.rule_id == "PTL-DAT-002"]
+    assert (size.severity, size.actual) == (Severity.ERROR, 1000)
+    assert size.expected == (len(body) if stated else None)  # the host ignores Range
 
 
 def test_a_claim_that_the_head_refutes_sends_no_get(
@@ -237,9 +482,10 @@ def test_a_claim_that_the_head_refutes_sends_no_get(
 ) -> None:
     asset = _asset(https_server, "x.png", _png(3 * _MB), **{"file:size": 10})
 
-    validate_data(_graph(tmp_path, {"x": asset}), download_budget=_MB)
+    findings = validate_data(_graph(tmp_path, {"x": asset}), download_budget=_MB)
 
     assert _whole_gets(https_server) == []
+    assert [f.expected for f in findings if f.rule_id == "PTL-DAT-002"] == [3 * _MB]
 
 
 def test_an_asset_with_no_file_fields_costs_one_small_range(
@@ -399,7 +645,7 @@ def test_a_refused_range_of_an_asset_with_no_file_fields(
     https_server.routes["GET /x.png"] = Route(416)
     findings = validate_data(_graph(tmp_path, {"x": asset}), download_budget=5)
     assert [(f.rule_id, f.severity) for f in findings] == (
-        [("PTL-DAT-001", Severity.INFO)] if size else []
+        [("PTL-DAT-000", Severity.INFO)] if size else []
     )
 
 
@@ -422,27 +668,10 @@ def test_a_store_that_the_reader_cannot_place_is_counted(
     assert https_server.seen == []
 
 
-def test_an_asset_of_no_known_size_has_its_own_note(
-    https_server: HttpsServer, tmp_path: Path
-) -> None:
-    bare = _asset(https_server, "bare.png", _png(100))
-    del bare["file:size"]
-    https_server.routes["/bare.png"].length = False
-    assets = {"bare": bare, "big": _asset(https_server, "big.png", _png(100))}
-    findings = validate_data(_graph(tmp_path, assets), download_budget=5)
-    notes = [f.message for f in findings if f.path == "."]
-    assert [("would pass" in note, "no size is known" in note) for note in notes] == [
-        (True, False),
-        (False, True),
-    ]
-    assert notes[0].endswith("#/assets/big")
-    assert notes[1].endswith("#/assets/bare")
-
-
 def test_a_url_that_names_no_host_is_reported_not_raised(tmp_path: Path) -> None:
     asset = {"href": "https:///x.png", "type": "image/png", "file:checksum": "1220" + "0" * 64}
     graph = _graph(tmp_path, {"x": asset})
-    assert {f.severity for f in validate_data(graph, download_budget=5)} == {Severity.INFO}
+    assert validate_data(graph, download_budget=5) == validate_data(graph)
 
 
 def test_a_head_keeps_its_method_after_a_redirect(https_server: HttpsServer) -> None:
@@ -502,12 +731,14 @@ def _write_noise(path: Path) -> bytes:
     return path.read_bytes()
 
 
+@pytest.mark.parametrize("fields", [["file:checksum"], []])
 def test_a_file_longer_than_its_head_gets_no_pixel_read(
-    https_server: HttpsServer, tmp_path: Path
+    https_server: HttpsServer, tmp_path: Path, fields: list[str]
 ) -> None:
-    """GDAL has no byte limit, so a length that the full read refutes cannot allow it."""
+    """GDAL has no byte limit, so a length that another answer refutes cannot allow it."""
     asset = _asset(https_server, "a.tif", b"II*\x00".ljust(9000), type="image/tiff")
-    del asset["file:size"]
+    for name in {"file:size", "file:checksum"} - set(fields):
+        del asset[name]
     https_server.routes["HEAD /a.tif"] = Route(body=b"x" * 100)
     graph = _graph(tmp_path, {"a": asset})
     (node,) = graph.iter("collection")

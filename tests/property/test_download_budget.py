@@ -39,6 +39,7 @@ class _File:
     head: str  # right, refused, or short: the HEAD states half the length
     length: bool  # whether the GET states its length
     query: str  # a query sends the request over urllib, not obstore
+    ranges: bool = True  # whether the host honors a range request
 
 
 _FILES = st.lists(
@@ -50,6 +51,7 @@ _FILES = st.lists(
         head=st.sampled_from(["right", "right", "refused", "short"]),
         length=st.booleans(),
         query=st.sampled_from(["", "?sig=secret"]),
+        ranges=st.booleans(),
     ),
     min_size=1,
     max_size=6,
@@ -63,7 +65,7 @@ def _serve(server: HttpsServer, files: list[_File], *, collections: int = 1) -> 
     for index, file in enumerate(files):
         body = (b"\x89PNG\r\n\x1a\n" + bytes([index])).ljust(file.size, b"x")[: file.size]
         path = f"/{index}.png{file.query}"
-        server.routes[path] = Route(body=body, length=file.length)
+        server.routes[path] = Route(body=body, length=file.length, honor_range=file.ranges)
         if file.head != "right":
             short = Route(body=body[: file.size // 2])
             server.routes[f"HEAD {path}"] = Route(405) if file.head == "refused" else short
@@ -141,18 +143,24 @@ def test_the_report_does_not_depend_on_timing(
 
 
 @given(files=_FILES, budget=_BUDGETS)
+@example(files=[_File(100, 0, "right", "short", True, "")], budget=5)
+@example(files=[_File(100, 0, "right", "short", True, "", ranges=False)], budget=5)
 def test_a_budget_adds_no_error_and_hides_none_in_silence(
     server: HttpsServer, files: list[_File], budget: int
 ) -> None:
     """Without an error that an unlimited run gives, a finding names the asset."""
-    files = [file for file in files if file.head != "short"] or [
-        _File(9, 0, "right", "right", True, "")
-    ]
     graph = _serve(server, files)
     full, _taken = _run(graph, None)
     limited, _taken = _run(graph, budget)
 
     assert _errors(limited) <= _errors(full)
+    headers = {
+        f"/assets/a{i}/file:size"
+        for i, f in enumerate(files)
+        if f.head == "right" and f.length and f.ranges
+    }
+    lost = {pointer for rule, pointer in _errors(full) - _errors(limited) if rule == "PTL-DAT-002"}
+    assert not lost & headers
     note = "".join(f"{f.message}," for f in limited if f.path == ".")
     for _rule, pointer in _errors(full) - _errors(limited):
         key = str(pointer).split("/")[2]
@@ -172,6 +180,7 @@ def test_a_budget_for_every_file_loses_nothing(server: HttpsServer, files: list[
         if file.head != "short"
         and (file.claim is None or file.claim >= 0)
         and (file.claim is not None or file.head == "right")
+        and (file.ranges or file.claim is not None or file.checksum != "absent")
     ]
     graph = _serve(server, files)
     full, taken = _run(graph, None)

@@ -156,6 +156,23 @@ def test_a_download_budget_costs_one_head_for_each_full_read(cache_dir: Path) ->
     assert plain - within == Counter()
 
 
+def test_an_asset_past_the_budget_costs_a_head_and_a_small_range(cache_dir: Path) -> None:
+    pytest.importorskip("pyarrow")
+    pytest.importorskip("rasterio")
+    with scenarios.target("remote-data", "small", cache_dir=cache_dir) as target:
+        plain = _asset_requests(target, None)
+        past = _asset_requests(target, 0)
+    full_reads = {path for method, path, byte_range in plain if method == "GET" and not byte_range}
+    empty = "/layers/thumbnail.png"  # a budget of 0 covers an empty file
+    assert plain - past == Counter({("GET", path, ""): 1 for path in full_reads - {empty}})
+    assert past - plain == Counter(
+        {
+            **{("HEAD", path, ""): 1 for path in full_reads},
+            **{("GET", path, "bytes=0-15"): 1 for path in full_reads - {empty}},
+        }
+    )
+
+
 @pytest.mark.skipif(
     sys.platform == "win32",
     reason="GDAL's Schannel backend cannot check revocation for the local trustme CA certificates",
