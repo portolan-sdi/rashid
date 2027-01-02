@@ -109,6 +109,7 @@ def write_geoparquet(  # noqa: PLR0913 - keyword-only fixture settings vary inde
     null_rows: set[int] | None = None,
     nan_rows: set[int] | None = None,
     geo_column: Mapping[str, object] | None = None,
+    compression: Any = "snappy",  # one codec, or one for each column
 ) -> None:
     """A GeoParquet file of WKB points; ``bboxes`` and ``geo_column`` override its boxes and metadata.
 
@@ -164,7 +165,7 @@ def write_geoparquet(  # noqa: PLR0913 - keyword-only fixture settings vary inde
     table = pa.table(cols)
     if geo:
         table = table.replace_schema_metadata({b"geo": json.dumps(meta).encode()})
-    pq.write_table(table, path, row_group_size=row_group_size)
+    pq.write_table(table, path, row_group_size=row_group_size, compression=compression)
 
 
 def edit_geo(path: Path, edit: Callable[[dict[str, Any]], object]) -> None:

@@ -1,0 +1,99 @@
+"""A Parquet file with rows is reported exactly when no column has a codec (PTL-DAT-030)."""
+
+from __future__ import annotations
+
+import io
+import tempfile
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+pytest.importorskip("pyarrow")
+pytest.importorskip("rasterio")
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+from hypothesis import example, given
+from hypothesis import strategies as st
+
+from rashid_core.data._results import DataResults
+from rashid_core.data.formats._codecs import is_uncompressed
+from rashid_core.data.formats._files import AssetFiles
+from rashid_core.data.formats.geoparquet import check_geoparquet
+from rashid_core.data.reader import Locator
+from rashid_core.ids import DAT_COMPRESSION
+
+_CODECS = st.sampled_from(["none", "none", "snappy", "zstd", "gzip"])
+
+
+def _reported(path: Path) -> bool:
+    with AssetFiles(Locator(is_remote=False, source=str(path))) as files:
+        defects = check_geoparquet(path.name, files)
+    return any(defect.rule_id == DAT_COMPRESSION for defect in defects)
+
+
+@given(
+    codecs=st.lists(_CODECS, max_size=4),
+    rows=st.integers(0, 9),
+    group=st.integers(1, 4),
+    nested=st.booleans(),
+    version=st.sampled_from(["1.0", "2.0"]),
+)
+@example(codecs=["none", "zstd"], rows=3, group=2, nested=False, version="1.0")
+@example(codecs=["zstd"], rows=1, group=1, nested=False, version="2.0")  # it saves nothing
+def test_a_file_is_reported_exactly_when_no_column_has_a_codec(
+    codecs: list[Any], rows: int, group: int, nested: bool, version: Any
+) -> None:
+    values = pa.array([{"leaf": i} for i in range(rows)], pa.struct([("leaf", pa.int64())]))
+    column = values if nested else pa.array(range(rows), pa.int64())
+    leaf = ".leaf" if nested else ""
+    table = pa.table({f"c{i}": column for i in range(len(codecs))})
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "data.parquet"
+        chosen = {f"c{i}{leaf}": codec for i, codec in enumerate(codecs)}
+        pq.write_table(
+            table,
+            path,
+            row_group_size=group,
+            compression=chosen or "none",
+            data_page_version=version,
+            use_dictionary=False,
+        )
+        assert _reported(path) == (rows > 0 and bool(codecs) and set(codecs) == {"none"})
+
+
+@given(codecs=st.lists(st.sampled_from(["none", "zstd"]), min_size=1, max_size=6))
+def test_partition_files_give_at_most_one_finding_with_their_count(codecs: list[Any]) -> None:
+    results = DataResults()
+    with tempfile.TemporaryDirectory() as tmp:
+        for index, codec in enumerate(codecs):
+            path = Path(tmp) / f"{index}.parquet"
+            pq.write_table(pa.table({"value": [index]}), path, compression=codec)
+            with AssetFiles(Locator(is_remote=False, source=str(path))) as files:
+                results.extend(check_geoparquet(path.name, files), partition_total=len(codecs))
+    messages = [d.message for d in results.build() if d.rule_id == DAT_COMPRESSION]
+    plain = codecs.count("none")
+    assert len(messages) == min(plain, 1)
+    if plain > 1:
+        assert messages[0].startswith(f"{plain} of {len(codecs)} partition files")
+
+
+def _plain_footer() -> bytes:
+    stream = io.BytesIO()
+    pq.write_table(pa.table({"a": [1, 2], "b": ["x", "y"]}), stream, compression="none")
+    data = stream.getvalue()
+    return data[-8 - int.from_bytes(data[-8:-4], "little") : -8]
+
+
+_FOOTER = _plain_footer()
+
+
+@given(at=st.integers(0, len(_FOOTER) - 1), patch=st.binary(max_size=12))
+@example(at=0, patch=b"\x49\x18\x00\x00")  # a row group that is not a struct
+@example(at=0, patch=b"\x19\xf7" + b"\xff" * 8 + b"\x01")  # a list of 2**63 doubles
+@example(at=0, patch=b"\x19\xf1" + b"\xff" * 8 + b"\x01")  # a list of 2**63 booleans
+def test_a_damaged_footer_gives_an_answer(at: int, patch: bytes) -> None:
+    assert is_uncompressed(_FOOTER)
+    assert is_uncompressed(_FOOTER[:at] + patch + _FOOTER[at + len(patch) :]) in {True, False}
+    assert not is_uncompressed(_FOOTER[:at])

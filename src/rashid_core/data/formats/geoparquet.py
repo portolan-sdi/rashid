@@ -18,6 +18,7 @@ from rashid_core._stac import has_table_columns, roles_of
 from rashid_core.catalog import Node
 from rashid_core.data._results import DataDefect
 from rashid_core.data.checks import has_data_asset, unchecked
+from rashid_core.data.formats._codecs import is_uncompressed
 from rashid_core.data.formats._files import NOT_READ, AssetFiles, error_text
 from rashid_core.data.formats.spatial import (
     BBOX_2D,
@@ -33,6 +34,7 @@ from rashid_core.data.formats.spatial import (
     wrapped_bbox,
 )
 from rashid_core.ids import (
+    DAT_COMPRESSION,
     DAT_CONSISTENCY,
     DAT_GEO_BBOX,
     DAT_GEOPARQUET_VERSION,
@@ -85,7 +87,7 @@ _ORDERING_HINT = (
 def check_geoparquet(
     key: str, files: AssetFiles, *, subject: str | None = None, rows: bool = True
 ) -> list[DataDefect]:
-    """Check a GeoParquet file's row groups, statistics, and ordering (formats.md:30,64,75).
+    """Check any Parquet file's compression, and the structure of a GeoParquet file.
 
     ``subject`` names the file in messages; ``rows=False`` reads only the footer (no PTL-DAT-006).
     """
@@ -109,6 +111,16 @@ def _check_structure(
         return
 
     geo = geo_metadata(parquet)
+    if is_uncompressed(files.footer()):
+        defects.append(
+            DataDefect(
+                DAT_COMPRESSION,
+                Severity.WARNING,
+                f"{subject} is not compressed: the codec of every column is UNCOMPRESSED",
+                key,
+                fix_hint="write the file again with a compression codec; the spec recommends zstd",
+            )
+        )
     if isinstance(geo, _MalformedGeo):
         defects.append(unreadable_spatial_metadata(key, geo.message, subject=subject))
         return

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import glob as globmodule
+import io
 import math
 import re
 from http import HTTPStatus
@@ -15,13 +16,18 @@ import rasterio
 
 from rashid_core import _store, _trace
 from rashid_core._href import shown_text
-from rashid_core.data.reader import Locator
+from rashid_core.data.reader import PARQUET_TAIL, Locator
 
 
-def _parquet_file(source: Any) -> Any:
-    """``pq.ParquetFile(source)``, counted. Each open reads and parses the footer."""
+def _parquet_file(located: Locator) -> tuple[Any, Any]:
+    """The open handle and its ``pq.ParquetFile``, counted. Each open reads and parses the footer."""
     _trace.count("parquet.opens")
-    return pq.ParquetFile(source)
+    handle: Any = located.open_binary()
+    try:
+        return handle, pq.ParquetFile(handle)
+    except BaseException:
+        handle.close()
+        raise
 
 
 def _raster_open(path: str, *, overview_level: int | None = None) -> Any:
@@ -57,14 +63,17 @@ class AssetFiles:
             raise self._parquet_error.with_traceback(None)
         if self._parquet is None:
             try:
-                source: Any = self.located.source
-                if self.located.is_remote:
-                    source = self._handle = self.located.open_binary()
-                self._parquet = _parquet_file(source)
+                self._handle, self._parquet = _parquet_file(self.located)
             except Exception as exc:
                 self._parquet_error = exc
                 raise
         return self._parquet
+
+    def footer(self) -> bytes:
+        """The Parquet footer. A remote handle holds it from the open, so it sends no request."""
+        length = self.parquet().metadata.serialized_size
+        self._handle.seek(-PARQUET_TAIL - length, io.SEEK_END)
+        return bytes(self._handle.read(length))
 
     def raster(self) -> Any:
         if self._raster_error is not None:

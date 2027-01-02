@@ -509,6 +509,13 @@ _PASS_CHECKS: tuple[CheckInfo, ...] = (
         stage="data",
     ),
     CheckInfo(
+        ids.DAT_COMPRESSION,
+        "a Parquet file with rows compresses at least one column",
+        Severity.WARNING,
+        ("PORTO-FMT-005",),
+        stage="data",
+    ),
+    CheckInfo(
         ids.ZAR_STORE_VERSION,
         "a Zarr store asset points at a readable Zarr v3 store",
         Severity.WARNING,

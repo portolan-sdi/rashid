@@ -414,6 +414,7 @@ _GEOPARQUET_REWRITES: dict[str, dict[str, Any]] = {
     ids.DAT_ROWGROUP_SIZE: {"points": assets.ordered_points(150_001), "row_group_size": 200_000},
     ids.DAT_GEOPARQUET_VERSION: {"version": "1.0.0"},
     ids.DAT_GEO_BBOX: {"geo_column": {"bbox": [14.0, 50.0, 16.0, 52.0]}},
+    ids.DAT_COMPRESSION: {"compression": "none"},
 }
 _COG_REWRITES: dict[str, Any] = {
     ids.DAT_COG: assets.write_plain_tiff,
