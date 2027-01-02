@@ -56,13 +56,68 @@ def off_https_reference(href: str) -> bool:
     return parsed is not None and parsed.scheme.lower() not in ("", "https")
 
 
+# RFC 3986 appendix B: scheme, authority, path, query, and fragment, each with its delimiter.
+_REFERENCE = re.compile(
+    r"([A-Za-z][A-Za-z0-9+.-]*:)?(//[^/?#]*)?([^?#]*)(\?[^#]*)?(#.*)?", re.DOTALL
+)
+# A browser reads any number of slashes before the host of an https URL as two.
+_EXTRA_SLASHES = re.compile(r"(https:)?//+", re.IGNORECASE)
+
+
+_ENCODED_DOT = re.compile("%2e", re.IGNORECASE)
+
+
+def _resolve_reference(url: str, reference: str) -> str:
+    """RFC 3986 section 5.2 for an https ``url``, keeping the empty segments that ``urljoin`` drops.
+
+    ``https:x`` is relative, as browsers read it.
+    """
+    slashes = _EXTRA_SLASHES.match(reference)
+    if slashes is not None:
+        reference = f"{slashes[1] or ''}//{reference[slashes.end() :]}"
+    parts = _REFERENCE.fullmatch(reference)
+    if parts is None:  # pragma: no cover - every string matches
+        return reference
+    scheme, authority, path, query, fragment = (part or "" for part in parts.groups())
+    if scheme and scheme.lower() != "https:":
+        return reference
+    base = urlsplit(url)
+    if not authority:
+        authority = f"//{base.netloc}"
+        if not path:  # the base path stands as it is
+            return f"https:{authority}{base.path}{query or href_suffix(url.partition('#')[0])}{fragment}"
+        if not path.startswith("/"):
+            directory, slash, _name = (base.path or "/").rpartition("/")
+            path = directory + slash + path
+    return f"https:{authority}{_remove_dot_segments(path)}{query}{fragment}"
+
+
+def _remove_dot_segments(path: str) -> str:
+    """RFC 3986 section 5.2.4 for an absolute path or an empty one."""
+    segments = re.findall(r"/[^/]*", path)
+    kept: list[str] = []
+    for segment in segments:
+        dots = _ENCODED_DOT.sub(".", segment)  # a browser reads %2e as a dot here
+        if dots == "/..":
+            del kept[-1:]
+        elif dots != "/.":
+            kept.append(segment)
+    if segments and _ENCODED_DOT.sub(".", segments[-1]) in ("/.", "/.."):
+        kept.append("/")
+    return "".join(kept)
+
+
 def redirect_url(url: str, location: str) -> str | None:
     """The https URL that ``location`` names in an answer from ``url``; None when it names none.
 
     Spaces and raw bytes go out percent-encoded, and existing escapes stay as the server wrote them.
     """
+    path = re.split("[?#]", location, maxsplit=1)[0]
+    location = path.replace("\\", "/") + location[len(path) :]  # as browsers read it
     try:
-        target = urljoin(url, quote(location, safe=string.punctuation, encoding="iso-8859-1"))
+        target = _resolve_reference(
+            url, quote(location, safe=string.punctuation, encoding="iso-8859-1")
+        )
         parsed = urlsplit(target)
         _ = parsed.port  # an invalid port raises
     except ValueError:
@@ -261,6 +316,9 @@ def crawl_mirror_path(href: str) -> str | None:
     return path if path is not None and not _ENCODED_SLASH.search(path) else None
 
 
+_CONTROLS_AND_SPACE = "".join(map(chr, range(33)))
+
+
 def normalize_live_base(base_url: str) -> str:
     """Validate and normalize a publish base URL to https with one trailing slash.
 
@@ -270,6 +328,14 @@ def normalize_live_base(base_url: str) -> str:
     if parsed is None or not is_https_href(base_url) or not parsed.netloc:
         raise ValueError(f"live base_url must be an https URL, got: {base_url!r}")
     return base_url.rstrip("/") + "/"
+
+
+def canonical_url(url: str) -> str:
+    """An absolute https ``url`` without its fragment, and with one spelling of its host and port."""
+    # A URL parser drops these characters too.
+    parsed = re.sub(r"[\t\r\n]", "", url.lstrip(_CONTROLS_AND_SPACE))
+    rest = _ORIGIN.sub("", parsed, count=1)
+    return f"https://{href_host(url)}{rest.partition('#')[0]}"
 
 
 def live_host_href(directory: str, href: str, base: str | None) -> str | None:
@@ -392,19 +458,20 @@ def iri_to_uri(iri: str) -> str:
     return head + _NON_ASCII.sub(lambda run: quote(run[0], safe=""), iri[len(head) :])
 
 
+_PORT = re.compile(r":[0-9]*$")
 _ENCODED_SLASH = re.compile(r"%2f", re.IGNORECASE)
 
 
 def url_authority(parsed: SplitResult) -> str:
-    """Case-insensitive authority, omitting an explicit default HTTP port."""
+    """Case-insensitive authority with one spelling of its port, omitting a default HTTP port."""
     authority = parsed.netloc.lower()
     default = {"http": 80, "https": 443}.get(parsed.scheme.lower())
     try:
-        if default is not None and parsed.port == default:
-            authority = authority.rsplit(":", 1)[0]
+        port = parsed.port
     except ValueError:
-        pass  # Malformed ports are reported elsewhere.
-    return authority
+        return authority  # Malformed ports are reported elsewhere.
+    bare = _PORT.sub("", authority)
+    return bare if port in (None, default) else f"{bare}:{port}"
 
 
 def store_path(parsed: SplitResult) -> str | None:

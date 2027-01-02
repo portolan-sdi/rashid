@@ -2577,3 +2577,57 @@ def test_an_alternate_off_the_publish_host_is_listed_as_not_probed(
 def test_tests_without_the_network_marker_cannot_resolve_other_hosts() -> None:
     with pytest.raises(OSError, match="reached the network"):
         socket.getaddrinfo("example.com", 443)
+
+
+def test_two_spellings_of_one_link_are_asked_and_reported_once(catalog: CatalogBuilder) -> None:
+    """The port, the case of the host, and a fragment name no other file; the path and query do."""
+    missing = [
+        "https://data.example.org:8443/x",
+        " HTT\tPS://DATA.example.org:08443/x#part",
+        "https://data.example.org:8443/X",
+        "https://data.example.org:8443/x?v=1",
+    ]
+    catalog.collection("roads", links=[{"rel": "about", "href": href} for href in missing])
+
+    class _Missing(FakeProber):
+        def head(self, url: str) -> ProbeResponse:
+            self.head_calls.append(url)
+            return ProbeResponse(404 if "/x" in url.lower() else 200, {})
+
+    prober = _Missing()
+    graph = CatalogGraph.load(catalog.write())
+    findings = validate_live(graph, prober, base_url="https://data.example.org:08443/")
+
+    asked = sorted(url for url in prober.head_calls if "/x" in url.lower())
+    host = "https://data.example.org:8443"
+    assert asked == [f"{host}/X", f"{host}/x", f"{host}/x?v=1"]
+    assert sum(f.rule_id == LIV_LINK_TARGET and "/x" in f.message.lower() for f in findings) == 3
+
+
+def test_two_spellings_of_one_zarr_store_are_asked_once(catalog: CatalogBuilder) -> None:
+    hrefs = ["./x.zarr", "https://DATA.example.org:443/cat/roads/x.zarr"]
+    kind = "application/vnd.zarr; version=3"
+    assets = {f"z{i}": {"href": href, "type": kind} for i, href in enumerate(hrefs)}
+    catalog.collection("roads", assets=assets)
+
+    class _Counts(FakeProber):
+        def __init__(self) -> None:
+            super().__init__()
+            self.stores: list[str] = []
+
+        def get_range(self, url: str) -> ProbeResponse:
+            self.stores += [url] if url.endswith("zarr.json") else []
+            return super().get_range(url)
+
+    prober = _Counts()
+    graph = CatalogGraph.load(catalog.write())
+    validate_live(graph, prober, base_url="https://data.example.org:443/cat/")
+    assert prober.stores == ["https://data.example.org/cat/roads/x.zarr/zarr.json"]
+
+
+@pytest.mark.parametrize("href", ["https:cdn.example/x.zarr", "https://:8443/x.zarr"])
+def test_a_zarr_href_without_a_host_is_not_asked(catalog: CatalogBuilder, href: str) -> None:
+    graph = _graph_with_store(catalog, href)
+    prober = FakeProber()
+    validate_live(graph, prober)
+    assert not any("x.zarr" in url for url in prober.range_calls)

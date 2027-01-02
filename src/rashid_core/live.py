@@ -17,6 +17,7 @@ from typing import Any, NamedTuple, Protocol
 
 from rashid_core import _store, _trace
 from rashid_core._href import (
+    canonical_url,
     containment_href,
     href_host,
     is_absolute_href,
@@ -358,12 +359,12 @@ def _assets_with_hrefs(graph: CatalogGraph) -> Iterator[tuple[Node, str, dict[st
 def _probe_url(graph: CatalogGraph, node: Node, href: str, base: str | None) -> str | None:
     """The URL to probe for ``href``, or None when it is not probeable.
 
-    An absolute href is probed as declared; a relative one joins the publish base, wire-encoded.
+    An absolute href keeps its path and query; a relative one joins the publish base, wire-encoded.
     """
     url = live_host_href(str(graph.href_path(node).parent), href, base)
     if url is None:
         return None
-    return url if is_absolute_href(href) else wire_url("", url)
+    return canonical_url(url if is_absolute_href(href) else wire_url("", url))
 
 
 def _targets_by_host(graph: CatalogGraph, base_url: str | None = None) -> dict[str, list[_Target]]:
@@ -376,11 +377,9 @@ def _targets_by_host(graph: CatalogGraph, base_url: str | None = None) -> dict[s
     seen: set[str] = set()
 
     def add(node: Node, href: str, *, new_url_only: bool = False, **fields: Any) -> None:
-        url = live_host_href(str(graph.href_path(node).parent), href, base)
+        url = _probe_url(graph, node, href, base)
         if url is None:
             return
-        if not is_absolute_href(href):
-            url = wire_url("", url)
         if new_url_only and url in seen:
             return
         seen.add(url)
@@ -467,11 +466,9 @@ def _link_targets(graph: CatalogGraph, base: str) -> list[_LinkTarget]:
             href = link.get("href")
             if not isinstance(href, str) or not href:
                 continue
-            url = live_host_href(str(graph.href_path(node).parent), href, base)
+            url = _probe_url(graph, node, href, base)
             if url is None:
                 continue
-            if not is_absolute_href(href):
-                url = wire_url("", url)
             if url in first:
                 continue
             first[url] = _LinkTarget(
@@ -836,7 +833,7 @@ class _HeadCache:
     def __init__(self, prober: Prober, known: Mapping[str, int] | None = None) -> None:
         self._prober = prober
         self._responses: dict[str, ProbeResponse] = {}
-        self._known: dict[str, int] = dict(known or {})
+        self._known: dict[str, int] = {canonical_url(u): s for u, s in (known or {}).items()}
         self.failed: dict[str, Exception] = {}  # host -> the first transport error
         self._errors: dict[str, Exception] = {}  # url -> its prefetch's transport error
 
@@ -1232,7 +1229,8 @@ def _store_url(
     """
     href = str(asset["href"])
     if is_absolute_href(href):
-        return href if is_https_href(href) else https_alternate(asset)
+        url = href if is_https_href(href) else https_alternate(asset)
+        return canonical_url(url) if url is not None and href_host(url).partition(":")[0] else None
     return _probe_url(graph, node, href, base)
 
 
