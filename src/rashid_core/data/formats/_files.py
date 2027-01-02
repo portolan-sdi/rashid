@@ -150,7 +150,12 @@ class AssetFiles:
         shapes: list[tuple[int, int]] = []
         for level, factor in enumerate(src.overviews(1)):
             height, width = math.ceil(src.height / factor), math.ceil(src.width / factor)
-            if factor == 1 or src.width % factor or src.height * width != src.width * height:
+            if (
+                factor == 1
+                or width <= 2 * factor + 1
+                or src.width % factor
+                or src.height * width != src.width * height
+            ):
                 # Rounding, a saturated axis, or unequal pixel scales makes the factor ambiguous.
                 with self.overview(level) as overview:
                     height, width = overview.height, overview.width

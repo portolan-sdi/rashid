@@ -1200,6 +1200,8 @@ def test_geojson_geometry_builds_a_shape(geometry: object, expected: str) -> Non
         {"type": "Circle", "coordinates": [0, 0]},  # not a GeoJSON geometry type
         {"type": "Point", "coordinates": []},
         {"type": "Point", "coordinates": ["west", "north"]},
+        {"type": "Point", "coordinates": [10**400, 0]},  # past the largest float
+        {"type": "MultiPolygon", "coordinates": [[], [_SQUARE_JSON]]},
         {"type": "GeometryCollection", "geometries": {}},
         {"type": "GeometryCollection", "geometries": [{"type": "Circle"}]},
     ],
@@ -1261,6 +1263,7 @@ def test_geometry_agreement_reads_structure_not_only_vertices() -> None:
         ("2024-01-01", None),
         ("not a timestamp", None),
         ("2024-13-01T00:00:00Z", None),
+        ("0001-01-01T00:00:00+01:00", None),  # in UTC, before year 1
     ],
 )
 def test_timestamp_parsing(value: str, expected: datetime | None) -> None:

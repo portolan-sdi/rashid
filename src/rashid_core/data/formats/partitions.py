@@ -5,16 +5,19 @@ from __future__ import annotations
 import posixpath
 import re
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from functools import partial
 from http import HTTPStatus
+from itertools import islice
 from pathlib import Path
 from typing import Any, TypeVar
 from urllib.parse import quote
 
-from rashid_core import _store
+import pyarrow.types as pt
+
+from rashid_core import _json, _store
 from rashid_core._href import bucket_glob, is_absolute_href, is_https_href, shown_text, split_href
 from rashid_core._stac import assets_of, is_source_asset
 from rashid_core.catalog import CatalogGraph, Node
@@ -95,7 +98,7 @@ def _read_partitions(
     known = _Collection(node)
     read = partial(_read_file, known, rows=rows, scan=scan, check_ended=ask)
     found: list[DataDefect] = []
-    reference: tuple[str, dict[str, str]] | None = None
+    reference: tuple[str, _Schema] | None = None
     differences: list[tuple[str, str]] = []
     results = spread(reader, read, sources) if full_scan else map(read, sources)
     for (match, _located, _checked), file in zip(sources, results, strict=True):
@@ -128,7 +131,7 @@ class _Collection:
 class _FileRead:
     """What one partition file says about the collection and about itself."""
 
-    schema: dict[str, str] | None = None
+    schema: _Schema | None = None
     documented: list[DataDefect] | None = None
     declared: list[DataDefect] | None = None
     found: list[DataDefect] = field(default_factory=list)
@@ -150,7 +153,7 @@ def _read_file(
     try:
         with AssetFiles(located) as opened:
             parquet = opened.parquet()
-            file.schema = {column.name: str(column.type) for column in parquet.schema_arrow}
+            file.schema = _schema(parquet)
             if known.declared is None:
                 file.declared = partition_columns(known.node, parquet, match)
             if known.documented is None:
@@ -507,7 +510,72 @@ def _located(node: Node, href: str, reader: AssetReader) -> Locator | None:
         return None
 
 
-def _schema_difference(reference: dict[str, str], other: dict[str, str]) -> str | None:
+@dataclass(frozen=True)
+class _Column:
+    """One column: its Parquet leaves, which decide, and its Arrow type, which a reader knows."""
+
+    leaves: tuple[str, ...]
+    arrow: str
+
+
+_Schema = dict[str, _Column]
+
+
+def _schema(parquet: Any) -> _Schema:
+    """The Parquet schema by column. Writers can store one Parquet type as several Arrow types."""
+    leaves = (_leaf(leaf) for leaf in parquet.schema)
+    return {
+        column.name: _Column(
+            tuple(islice(leaves, sum(1 for _ in _arrow_leaves(column.type)))), str(column.type)
+        )
+        for column in parquet.schema_arrow
+    }
+
+
+def _arrow_leaves(kind: Any) -> Iterator[Any]:
+    """The types below ``kind`` that Parquet stores as a column of values each."""
+    pending = [kind]
+    while pending:
+        kind = pending.pop()
+        if hasattr(kind, "storage_type"):
+            pending.append(kind.storage_type)
+        elif pt.is_struct(kind):
+            pending += [child.type for child in kind]
+        elif pt.is_map(kind):
+            pending += [kind.key_type, kind.item_type]
+        elif hasattr(kind, "value_type"):  # a list or a dictionary
+            pending.append(kind.value_type)
+        else:
+            yield kind
+
+
+def _leaf(leaf: Any) -> str:
+    """The path, the physical type, and the logical type of one leaf."""
+    length = f"({leaf.length})" if leaf.physical_type == "FIXED_LEN_BYTE_ARRAY" else ""
+    repeated = f" repeated {levels}" if (levels := leaf.max_repetition_level) else ""
+    return f"{leaf.path} {leaf.physical_type}{length}{_logical_type(leaf.logical_type)}{repeated}"
+
+
+def _logical_type(logical: Any) -> str:
+    """The annotation as text, and the same text for two spellings of one type."""
+    native = getattr(logical, "type", None)
+    if native in {"GEOMETRY", "GEOGRAPHY"}:
+        return f" {native}"  # not its CRS: no requirement says when two of them are equal
+    try:
+        fields = _json.loads(logical.to_json())
+        name = fields.pop("Type")
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return f" {logical}"
+    # Parquet gives a 32-bit or 64-bit integer without an annotation the same meaning.
+    signed = name == "Int" and fields["isSigned"] and fields["bitWidth"] in {32, 64}
+    if name == "None" or signed:
+        return ""
+    # The writer's use of the older annotation is not a part of the type.
+    shown = [str(value) for key, value in sorted(fields.items()) if "converted" not in key]
+    return f" {name}({', '.join(shown)})" if shown else f" {name}"
+
+
+def _schema_difference(reference: _Schema, other: _Schema) -> str | None:
     """A one-line description of how two column maps diverge, or None if equal."""
     missing = sorted(set(reference) - set(other))
     extra = sorted(set(other) - set(reference))
@@ -519,6 +587,17 @@ def _schema_difference(reference: dict[str, str], other: dict[str, str]) -> str 
             parts.append(f"extra column(s) {extra}")
         return ", ".join(parts)
     for name, expected in reference.items():
-        if expected != other[name]:
-            return f"column '{name}' is {other[name]}, expected {expected}"
+        actual = other[name]
+        if expected.leaves == actual.leaves:
+            continue
+        if expected.arrow != actual.arrow:
+            return f"column '{name}' is {actual.arrow}, expected {expected.arrow}"
+        return f"column '{name}' is {_shown(name, actual, expected)}, expected {_shown(name, expected, actual)}"
     return None
+
+
+def _shown(name: str, column: _Column, other: _Column) -> str:
+    """The leaves that ``other`` does not have."""
+    return ", ".join(
+        leaf.removeprefix(f"{name} ") for leaf in column.leaves if leaf not in other.leaves
+    )
