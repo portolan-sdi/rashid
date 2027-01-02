@@ -18,7 +18,7 @@ from typing import Any, TypeGuard
 from urllib.parse import unquote
 
 from rashid_core import _json, _trace
-from rashid_core._href import shown_text, shown_url, store_member_href
+from rashid_core._href import resolve_local_href, shown_text, shown_url, store_member_href
 from rashid_core._media import ZARR_MEDIA_TYPE, media_base_type, media_parameters
 from rashid_core._stac import is_integer, read_target
 from rashid_core.catalog import Node
@@ -231,6 +231,8 @@ class _Store:
             if not path and self._local_v2():
                 # The local answer a remote host gives as a 404: no zarr.json here.
                 self._note(path, "the store root holds no zarr.json", 404)
+            elif resolve_local_href(self._node.path, member) is not None:
+                self._note(path, "no zarr.json on disk at the store root")
             else:
                 self._note(path, "the store is not reachable from this catalog")
             return None

@@ -405,6 +405,21 @@ def write_tiled_tiff(path: Path, *, size: int = 1024, blockx: int = 512, blocky:
         dst.write(arr)
 
 
+def write_pmtiles(path: Path, *, bbox: list[float] | None = None, tile: bytes = b"tile") -> None:
+    """A whole PMTiles v3 archive with one tile, and no compression of any part."""
+    # One entry: the number of entries, then tile 0, run length 1, the length, and the offset + 1.
+    directory = bytes([1, 0, 1, len(tile), 1])
+    metadata = b"{}"
+    starts = [127, 127 + len(directory), 0, 127 + len(directory) + len(metadata)]
+    lengths = [len(directory), len(metadata), 0, len(tile)]
+    sections = [number for pair in zip(starts, lengths, strict=True) for number in pair]
+    header = struct.pack("<7sB8Q3Q", b"PMTiles", 3, *sections, 1, 1, 1)
+    header += bytes([1, 1, 1, 0, 0, 0])  # clustered, no compression twice, any tile type, zooms
+    west, south, east, north = (round(side * 1e7) for side in bbox or BBOX)
+    header += struct.pack("<4iB2i", west, south, east, north, 0, west, south)
+    path.write_bytes(header + directory + metadata + tile)
+
+
 def write_plain_tiff(path: Path, *, size: int = 1024) -> None:
     """A striped GeoTIFF above 512px — a real TIFF that is not a COG."""
     arr = (np.arange(size * size, dtype="uint8") % 251).reshape(1, size, size)

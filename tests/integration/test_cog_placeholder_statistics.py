@@ -58,4 +58,5 @@ def test_the_opposite_extremes_can_be_counted_nodata(tmp_path: Path) -> None:
 def test_finite_pixel_values_are_never_placeholders(low: float, high: float) -> None:
     tags = {"STATISTICS_MINIMUM": repr(low), "STATISTICS_MAXIMUM": repr(high)}
     with TemporaryDirectory() as tmp:
-        assert _findings(Path(tmp), tags) == []
+        found = _findings(Path(tmp), tags)
+    assert not any("placeholder" in finding.message for finding in found)

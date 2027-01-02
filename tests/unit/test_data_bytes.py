@@ -23,8 +23,8 @@ pytestmark = pytest.mark.unit
 _HREF = "./data.parquet"
 _PARQUET = "application/vnd.apache.parquet"
 _MIB = 1 << 20
-# A stand-in for a real asset: parquet magic, then bulk no check needs.
-_PAYLOAD = b"PAR1" + b"\x00" * (4 * _MIB - 4)
+# A stand-in for a real asset: bulk no check needs between two parquet signatures.
+_PAYLOAD = b"PAR1" + b"\x00" * (4 * _MIB - 8) + b"PAR1"
 
 
 def _multihash(payload: bytes, code: str = "12") -> str:
@@ -142,7 +142,7 @@ def test_nothing_to_verify_reads_no_bytes() -> None:
 
 
 def test_format_only_reads_just_the_head() -> None:
-    """Only ``type`` is verifiable, and 16 bytes settle it."""
+    """Only ``type`` is verifiable, and the first bytes settle it."""
     reader = _CountingReader(chunk=8)
 
     defects = _run(_asset(type=_PARQUET), reader)
