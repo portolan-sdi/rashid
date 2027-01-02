@@ -673,3 +673,17 @@ def test_one_partition_with_two_faults_counts_once(tmp_path: Path) -> None:
     assert "partition files fail" not in found.message
     assert "'1.0.0'" in found.message
     assert "'gone'" in found.message
+
+
+def test_a_file_that_a_glob_matches_twice_counts_once(tmp_path: Path) -> None:
+    root = _two_collections(tmp_path)
+    nested = root / "vector-a" / "data" / "data"
+    nested.mkdir(parents=True)
+    for name in ("b.parquet", "c.parquet"):
+        assets.write_geoparquet(nested / name, version="1.0.0")
+    mutate_json(
+        root / "vector-a" / "collection.json",
+        lambda d: d.update({"partition:glob": "**/data/**/*.parquet"}),
+    )
+    (found,) = [f for f in _data_findings(root) if f.rule_id == DAT_GEOPARQUET_VERSION]
+    assert found.message.startswith("2 of 2 partition files fail this check")

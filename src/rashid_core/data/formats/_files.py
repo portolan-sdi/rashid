@@ -131,7 +131,8 @@ def partition_files(base: Path, pattern: str) -> list[tuple[str, Path]]:
 
     The caller owns href applicability and containment; this only enumerates files.
     """
-    matches = sorted(globmodule.glob(pattern, root_dir=str(base), recursive=True))
+    # Two `**` can match one path in two ways.
+    matches = sorted(set(globmodule.glob(pattern, root_dir=str(base), recursive=True)))
     return [(Path(match).as_posix(), base / match) for match in matches]
 
 
