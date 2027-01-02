@@ -53,6 +53,9 @@ _IDLE = timedelta(seconds=30)
 # obstore's errors name the status as "status code: 404 Not Found".
 _STATUS = re.compile(r"status code: (\d{3})\b")
 
+# They also give the time that the request took, which differs between two runs.
+_ELAPSED = re.compile(r" in [\d.]+[^\W\d]?s\b")
+
 # obstore's text for a response with no Content-Length, and for a redirect
 # it would not follow.
 _NO_LENGTH = "MissingContentLength"
@@ -160,7 +163,7 @@ def _error(method: str, url: str, exc: Exception) -> StoreError:
         return StoreError(f"{method} {url} returned {match[1]}", int(match[1]))
     if isinstance(exc, FileNotFoundError):
         return StoreError(f"{method} {url} returned 404", 404)
-    reason = text.splitlines()[0] if text else type(exc).__name__
+    reason = _ELAPSED.sub("", text.splitlines()[0]) if text else type(exc).__name__
     refused = _NO_LENGTH in text or _REDIRECT in text
     return StoreError(f"{method} {url}: {reason}", refused=refused)
 
