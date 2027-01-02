@@ -973,3 +973,17 @@ def test_a_group_with_items_and_a_failed_collection_can_belong_to_the_failed_cat
     found = [f.message for f in findings_for(validate(root), "PTL-LNK-002")]
     missing = "contained object 'roads/2024/catalog.json' has no child link"
     assert (missing in found) is parsed
+
+
+@pytest.mark.parametrize("mark", ["#", "?"])
+@pytest.mark.parametrize("rel", ["child", "about"])
+def test_a_mark_in_a_file_name_is_explained(catalog: CatalogBuilder, mark: str, rel: str) -> None:
+    """An unescaped # or ? ends the path, so the shown part alone looks like another fault."""
+    root = catalog.write()
+    links = [{"rel": rel, "href": f"./{name}", "title": "T"} for name in (f"r{mark}1/a.json", "s")]
+    mutate_json(root / "catalog.json", lambda data: data["links"].extend(links))
+    found = findings_for(validate(root, options=_METADATA), "PTL-LNK-006")
+    assert [f.message for f in found] == [
+        f"link rel:'{rel}' href './r' does not resolve to any file; a part of the href is not shown",
+        f"link rel:'{rel}' href './s' does not resolve to any file",
+    ]

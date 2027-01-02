@@ -188,7 +188,9 @@ def _unresolved_message(node: Node, graph: CatalogGraph, rel: str, href: str) ->
             "correct the href to the target's path relative to this file,"
             " or restore the missing file"
         )
-    return message, hint
+    # An unescaped # or ? in a file name ends the path there.
+    hidden = "" if shown == href else "; a part of the href is not shown"
+    return message + hidden, hint
 
 
 def _sidecar_gaps(node: Node, graph: CatalogGraph, rel: str) -> frozenset[int]:
