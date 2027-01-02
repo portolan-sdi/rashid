@@ -210,4 +210,6 @@ def remote_partition_files(
 def error_text(exc: BaseException, files: AssetFiles) -> str:
     """What ``exc`` or its cause says, without the query of the asset's URL, which can be secret."""
     url = files.located.source if files.located.is_remote else None
-    return shown_text(str(exc.__cause__ or exc), url)
+    # The text of a StoreError is clean; its cause gives the time that the request took.
+    shown = exc if isinstance(exc, _store.StoreError) else exc.__cause__ or exc
+    return shown_text(str(shown), url)

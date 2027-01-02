@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import socket
 import ssl
+from collections.abc import Callable
 from datetime import timedelta
 from importlib.metadata import version
 from pathlib import Path, PurePosixPath
@@ -37,6 +38,35 @@ def test_get_reports_the_status(https_server: HttpsServer, status: int) -> None:
         _store.get(https_server.url("x.json"))
     assert raised.value.status == status
     assert f"returned {status}" in str(raised.value)
+
+
+@pytest.mark.parametrize("read", ["get", "get_range", "stream", "head"])
+def test_an_error_text_has_no_time_in_it(https_server: HttpsServer, read: str) -> None:
+    """Two runs over one catalog give one report."""
+    for method in ("GET", "HEAD"):
+        https_server.routes[f"{method} /x"] = Route(302, headers={"Location": "ftp://h/x"})
+    url = https_server.url("x")
+    calls: dict[str, Callable[[], object]] = {
+        "get": lambda: _store.get(url),
+        "get_range": lambda: _store.get_range(url, 0, 4),
+        "stream": lambda: list(_store.stream(url, 10)),
+        "head": lambda: _store.head(url),
+    }
+
+    with pytest.raises(_store.StoreError, match=r"performing \w+ \S+ - HTTP error"):
+        calls[read]()
+
+
+def test_the_error_text_of_a_format_check_has_no_time_in_it(https_server: HttpsServer) -> None:
+    pytest.importorskip("rasterio")
+    from rashid_core.data.formats._files import AssetFiles, error_text
+    from rashid_core.data.reader import Locator
+
+    https_server.routes["/x"] = Route(302, headers={"Location": "ftp://h/x"})
+    files = AssetFiles(Locator(is_remote=True, source=https_server.url("x")))
+    with pytest.raises(_store.StoreError, match="HTTP error") as raised:
+        _store.get_range(files.located.source, 0, 4)
+    assert " in " not in error_text(raised.value, files)
 
 
 def test_a_failure_is_an_os_error(https_server: HttpsServer) -> None:
