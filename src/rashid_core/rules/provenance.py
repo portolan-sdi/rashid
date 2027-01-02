@@ -143,7 +143,7 @@ class MirrorUpdatedRule(Rule):
 
 
 def _collections_under(graph: CatalogGraph, catalog: Node) -> list[Node]:
-    """Every collection below ``catalog``, through sub-catalogs and nested collections.
+    """Every collection of its language below ``catalog``, through sub-catalogs and collections.
 
     Containment parents sit in shallower directories, so the walk is a tree.
     """
@@ -151,6 +151,8 @@ def _collections_under(graph: CatalogGraph, catalog: Node) -> list[Node]:
     pending = [catalog]
     while pending:
         for child in graph.children_of(pending.pop()):
+            if graph.language_root_of(child) is not graph.language_root_of(catalog):
+                continue  # A translation has its own root, with its own updated field.
             if child.kind == "collection":
                 found.append(child)
             pending.append(child)

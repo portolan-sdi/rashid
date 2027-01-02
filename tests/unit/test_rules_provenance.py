@@ -13,6 +13,7 @@ from tests.conftest import (
     mirror_providers,
     mutate_json,
     rule_ids,
+    write_language_trees,
 )
 
 pytestmark = pytest.mark.unit
@@ -106,6 +107,19 @@ def test_mixed_tree_does_not_require_updated_on_root(catalog: CatalogBuilder) ->
     root = catalog.write()
     _add_mirror_links(root)
     assert findings_for(validate(root), "PTL-PRO-003") == []
+
+
+def test_a_translation_is_judged_apart_from_its_source(catalog: CatalogBuilder) -> None:
+    """The source has no collection of its own here, and the translation has one mirror."""
+    root = write_language_trees(catalog)
+    for name in ("collection.json", "README.md", "AGENTS.md"):
+        (root / "roads" / name).unlink()
+    mutate_json(
+        root / "ro" / "roads" / "collection.json",
+        lambda data: data.update(providers=mirror_providers(), updated="2026-07-01T00:00:00Z"),
+    )
+    found = findings_for(validate(root), "PTL-PRO-003")
+    assert [f.path for f in found] == ["ro/catalog.json"]
 
 
 def test_official_with_via_link_is_rejected(catalog: CatalogBuilder) -> None:
