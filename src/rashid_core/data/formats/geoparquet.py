@@ -19,7 +19,7 @@ from rashid_core.catalog import Node
 from rashid_core.data._results import DataDefect
 from rashid_core.data.checks import has_data_asset, unchecked
 from rashid_core.data.formats._files import NOT_READ, AssetFiles, error_text
-from rashid_core.data.formats._footer import UnsafeFooterError
+from rashid_core.data.formats._footer import UnsafeFooterError, key_values
 from rashid_core.data.formats.spatial import (
     BBOX_2D,
     BBOX_3D,
@@ -37,6 +37,7 @@ from rashid_core.ids import (
     DAT_COMPRESSION,
     DAT_CONSISTENCY,
     DAT_GEO_BBOX,
+    DAT_GEO_KEYS,
     DAT_GEOPARQUET_VERSION,
     DAT_NATIVE_CRS,
     DAT_ORDERING,
@@ -116,6 +117,27 @@ def _check_compression(key: str, files: AssetFiles, *, subject: str) -> list[Dat
     ]
 
 
+def _check_geo_keys(key: str, files: AssetFiles, *, subject: str) -> list[DataDefect]:
+    """GeoParquet: the file metadata has "a ``geo`` key". A second one leaves readers a choice."""
+    footer = files.footer()
+    if footer.count(b"\x03geo") <= 1:  # the length and the text of the key
+        return []
+    values = key_values(footer, b"geo")
+    if len(values) <= 1:
+        return []
+    same = "the same value" if len(set(values)) == 1 else "different values"
+    return [
+        DataDefect(
+            DAT_GEO_KEYS,
+            Severity.WARNING,
+            f"{subject} has {len(values)} 'geo' keys in its Parquet footer, with {same};"
+            " a reader uses one of them, and another reader can use another one",
+            key,
+            fix_hint="write the file again with one geo key",
+        )
+    ]
+
+
 def _check_structure(
     key: str, files: AssetFiles, defects: list[DataDefect], *, subject: str, rows: bool
 ) -> None:
@@ -128,6 +150,7 @@ def _check_structure(
 
     geo = geo_metadata(parquet)
     defects.extend(_check_compression(key, files, subject=subject))
+    defects.extend(_check_geo_keys(key, files, subject=subject))
     if isinstance(geo, _MalformedGeo):
         defects.append(unreadable_spatial_metadata(key, geo.message, subject=subject))
         return

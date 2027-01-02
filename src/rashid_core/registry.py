@@ -555,6 +555,13 @@ _PASS_CHECKS: tuple[CheckInfo, ...] = (
         stage="data",
     ),
     CheckInfo(
+        ids.DAT_GEO_KEYS,
+        "a Parquet footer has one geo key at most",
+        Severity.WARNING,
+        ("PORTO-FMT-004",),
+        stage="data",
+    ),
+    CheckInfo(
         ids.MIR_LAYOUT,
         "an item mirror stores the item fields in the stac-geoparquet columns",
         Severity.WARNING,

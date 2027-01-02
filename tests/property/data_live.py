@@ -415,6 +415,11 @@ def _registry_code_native_crs(root: Path) -> ValidationOptions:
     return _rewrite(_vector(root), lambda path: write_native_crs_geoparquet(path, "srid:3857"))
 
 
+@breaks(ids.DAT_GEO_KEYS)
+def _second_geo_key(root: Path) -> ValidationOptions:
+    return _rewrite(_vector(root), lambda path: assets.repeat_geo(path, b"{}"))
+
+
 @breaks(ids.DAT_RASTER_BASE)
 def _base_lost_under_its_overviews(root: Path) -> ValidationOptions:
     def write(path: Path) -> None:

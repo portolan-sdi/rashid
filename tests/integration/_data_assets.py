@@ -178,6 +178,19 @@ def edit_geo(path: Path, edit: Callable[[dict[str, Any]], object]) -> None:
     pq.write_table(table, path, row_group_size=2)
 
 
+def repeat_geo(path: Path, *values: bytes) -> None:
+    """Rewrite a file with more ``geo`` keys behind the first one, which pyarrow cannot write."""
+    table = pq.read_table(path)
+    others = {f"ge{index}".encode(): value for index, value in enumerate(values)}
+    metadata = {**(table.schema.metadata or {}), **others}
+    pq.write_table(table.replace_schema_metadata(metadata), path, row_group_size=2)
+    data = path.read_bytes()
+    for name in others:
+        assert data.count(b"\x03" + name) == 1
+        data = data.replace(b"\x03" + name, b"\x03geo")
+    path.write_bytes(data)
+
+
 def drop_geo_fields(path: Path, *fields: str) -> None:
     """Remove ``fields`` from the geometry column entry of the ``geo`` metadata."""
     edit_geo(path, lambda geo: [geo["columns"]["geometry"].pop(field) for field in fields])

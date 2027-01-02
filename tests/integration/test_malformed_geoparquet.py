@@ -10,7 +10,9 @@ from click.testing import CliRunner
 
 from rashid_core import validate
 from rashid_core.cli import main
+from rashid_core.ids import DAT_GEO_KEYS
 from rashid_core.model import Severity
+from tests.conftest import findings_for
 from tests.integration import _data_assets as assets
 from tests.integration._owner_catalog import _catalog, _declare
 from tests.integration.test_native_geoparquet import _WKB
@@ -63,3 +65,20 @@ def test_a_file_bbox_past_the_largest_float_is_reported(tmp_path: Path) -> None:
         if "spatial metadata could not be read" in finding.message
     ]
     assert unreadable == [Severity.INFO]
+
+
+@pytest.mark.parametrize("same", [False, True])
+@pytest.mark.parametrize("declared", [False, True])
+def test_a_second_geo_key_is_reported(tmp_path: Path, same: bool, declared: bool) -> None:
+    """pyarrow shows one of them, so each reader can use another one."""
+    directory = _catalog(tmp_path, **{"partition:glob": "./*.parquet"})
+    path = directory / "twice.parquet"
+    assets.write_geoparquet(path)
+    geo = (pq.read_schema(path).metadata or {})[b"geo"]
+    assets.repeat_geo(path, geo if same else geo.replace(b'"Point"', b'"Polygon"'))
+    if declared:
+        _declare(directory, [path.name])
+    (finding,) = findings_for(validate(tmp_path), DAT_GEO_KEYS)
+    assert finding.severity is Severity.WARNING
+    values = "the same value" if same else "different values"
+    assert f"2 'geo' keys in its Parquet footer, with {values}" in finding.message
