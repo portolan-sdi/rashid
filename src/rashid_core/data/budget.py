@@ -1,0 +1,218 @@
+"""The download budget: which remote files the data pass reads in full, chosen before it reads any.
+
+Range reads, such as of a footer, a column, or a file signature, do not count.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import PurePosixPath
+from typing import Any
+
+from rashid_core import _store, _trace
+from rashid_core._href import store_member_href
+from rashid_core._media import is_zarr_store_asset
+from rashid_core._stac import asset_refers_to_self, assets_of, is_source_asset, read_target
+from rashid_core.catalog import CatalogGraph, Node
+from rashid_core.data._results import DataDefect
+from rashid_core.data.reader import AssetReader, Locator, can_limit, plan_of
+from rashid_core.data.storage import (
+    check_bytes,
+    check_head,
+    declared_size,
+    expected_format,
+    reads_whole,
+)
+
+# HEADs sent at once for the assets that declare no size.
+_WORKERS = 32
+
+# One asset: the path of its object, and its key.
+_Asset = tuple[PurePosixPath, str]
+
+
+@dataclass
+class DownloadPlan:
+    """What each remote asset may download. Only the thread of its object changes an entry."""
+
+    budget: int
+    can_limit: bool = True  # whether the reader can stop a read at a byte limit
+    hosted: bool = False  # whether a relative href leads to a host
+    grants: dict[_Asset, int] = field(default_factory=dict)  # for the checksum and the size
+    rasters: dict[_Asset, int] = field(default_factory=dict)  # for the pixels of --deep-raster
+    metadata: dict[PurePosixPath, int] = field(default_factory=dict)  # for zarr.json documents
+    lengths: dict[_Asset, int | None] = field(default_factory=dict)  # from a HEAD
+    withheld: set[_Asset] = field(default_factory=set)  # assets with a read past the budget
+    unsized: set[_Asset] = field(default_factory=set)  # assets whose full read has no known size
+    larger: set[_Asset] = field(default_factory=set)  # assets with more bytes than were reserved
+    cut: set[PurePosixPath] = field(default_factory=set)  # objects with a zarr.json past it
+
+    def length(self, asset: _Asset, url: str) -> int | None:
+        """The ``Content-Length`` that the host states for an asset, asked for once."""
+        if asset not in self.lengths:
+            self.lengths[asset] = _stated_length(url)
+        return self.lengths[asset]
+
+    def allows(self, granted: dict[_Asset, int], asset: _Asset, url: str) -> int | None:
+        """The bytes that ``asset`` may read, or None when it got none or its host states more."""
+        limit = granted.get(asset)
+        if limit is None:
+            return None
+        length = self.length(asset, url)
+        if length is None or length <= limit:
+            return limit
+        self.larger.add(asset)
+        return None
+
+    def allows_pixels(self, node: Node, key: str, located: Locator) -> bool:
+        """Whether ``--deep-raster`` may read the raster. GDAL has no limit, so its size must be known."""
+        if not located.is_remote:
+            return True
+        asset = (node.path, key)
+        allowed = self.allows(self.rasters, asset, located.source) is not None
+        sized = self.length(asset, located.source) is not None
+        if allowed and sized:
+            return True
+        self.withheld.add(asset)
+        if allowed:
+            self.unsized.add(asset)
+        return False
+
+    def metadata_limit(self, node: Node, url: str) -> int:
+        """What is left for a ``zarr.json`` of ``node``; raises ``TooLargeError`` when it is longer."""
+        limit = self.metadata.get(node.path, 0)
+        length = _stated_length(url) if limit else None
+        if not limit or (length is not None and length > limit):
+            raise _store.TooLargeError(url, limit, length)
+        return limit
+
+
+@dataclass(frozen=True)
+class _Want:
+    """One remote asset, its URL, and the full reads that its checks ask for."""
+
+    asset: _Asset
+    url: str
+    claim: int | None  # its file:size
+    whole: bool
+    pixels: bool
+
+
+def _stated_length(url: str) -> int | None:
+    try:
+        headers = _store.head(url, {})
+    except (OSError, ValueError):  # the read of the asset reports a host that does not answer
+        return None
+    return _store.content_length(headers.get("content-length"))
+
+
+def locate(reader: AssetReader, node: Node, href: str) -> Locator | None:
+    """The remote location of ``href``, or None for a local file and for one that no reader finds."""
+    try:
+        located = reader.locate(node, href)
+    except Exception:  # the asset's own checks report it
+        return None
+    return located if located is not None and located.is_remote else None
+
+
+def _wants(
+    nodes: Sequence[Node], graph: CatalogGraph, reader: AssetReader, *, deep_raster: bool
+) -> Iterator[_Want | Node]:
+    """Each remote asset that a check reads in full, and the object of each remote Zarr store."""
+    for node in sorted(nodes, key=lambda node: str(node.path)):
+        for _pointer, key, asset in sorted(assets_of(node), key=lambda entry: entry[1]):
+            declared = asset.get("href")
+            href = read_target(asset) or declared
+            if (
+                not isinstance(href, str)
+                or not href
+                or asset_refers_to_self(node, str(declared), graph)
+            ):
+                continue
+            source = is_source_asset(asset)
+            if is_zarr_store_asset(asset) and not source:
+                if locate(reader, node, store_member_href(href, "zarr.json")) is not None:
+                    yield node
+                continue
+            located = locate(reader, node, href)
+            media_type = asset.get("type")
+            raster = isinstance(media_type, str) and expected_format(media_type) == "tiff"
+            want = (reads_whole(asset), deep_raster and raster and not source)
+            if located is not None and any(want):
+                size = declared_size(asset)
+                claim = size if size is not None and size >= 0 else None
+                yield _Want((node.path, key), located.source, claim, *want)
+
+
+def make_plan(
+    budget: int,
+    nodes: Sequence[Node],
+    graph: CatalogGraph,
+    *,
+    reader: AssetReader,
+    deep_raster: bool,
+) -> DownloadPlan:
+    """Grant full reads in path order, each at its file:size, or at the length its host states.
+
+    A read that does not fit is skipped. The Zarr stores share what is left, as no size is declared.
+    """
+    plan = DownloadPlan(budget, can_limit(reader), graph.base_url is not None)
+    found = list(_wants(nodes, graph, reader, deep_raster=deep_raster)) if plan.can_limit else []
+    wants = [want for want in found if isinstance(want, _Want)]
+    unsized = [want for want in wants if want.claim is None]
+    pool = ThreadPoolExecutor(_WORKERS, thread_name_prefix="data-sizes")
+    try:
+        asked = [(want.asset, _trace.submit(pool, _stated_length, want.url)) for want in unsized]
+        plan.lengths.update((asset, length.result()) for asset, length in asked)
+    finally:  # on an interrupt, the queued requests are dropped
+        pool.shutdown(wait=False, cancel_futures=True)
+    left = budget
+    for want in wants:
+        cost = plan.lengths.get(want.asset) if want.claim is None else want.claim
+        if cost is None:
+            plan.unsized.add(want.asset)
+        for wanted, granted in (
+            (want.whole, plan.grants),
+            (want.pixels, plan.rasters),
+        ):
+            if wanted and cost is not None and cost <= left:
+                granted[want.asset] = cost
+                left -= cost
+    stores = [node.path for node in found if isinstance(node, Node)]
+    for path in stores:
+        plan.metadata[path] = plan.metadata.get(path, 0) + left // len(stores)
+    return plan
+
+
+def check_within_budget(
+    key: str, *, asset: dict[str, Any], expected: str | None, node: Node, reader: AssetReader
+) -> list[DataDefect]:
+    """:func:`check_bytes`, which reads a remote asset in full only when the plan allows it."""
+    plan = plan_of(reader)
+    found = None if plan is None else locate(reader, node, read_target(asset) or asset["href"])
+    if plan is None:
+        return check_bytes(key, asset=asset, expected=expected, node=node, reader=reader)
+    name = (node.path, key)
+    if found is None:
+        try:
+            return check_bytes(key, asset=asset, expected=expected, node=node, reader=reader)
+        except _store.TooLargeError:  # a reader with bytes from https, and no location for them
+            plan.withheld.add(name)
+            plan.unsized.add(name)
+            return []
+    url = found.source
+    if not reads_whole(asset):
+        return check_head(key, asset=asset, expected=expected, url=url)
+    limit = plan.allows(plan.grants, name, url)
+    if limit is not None:
+        try:
+            return check_bytes(
+                key, asset=asset, expected=expected, node=node, reader=reader, limit=limit
+            )
+        except _store.TooLargeError:  # the host stated no length, or a shorter one
+            plan.larger.add(name)
+            plan.rasters.pop(name, None)  # its size was wrong, and GDAL has no limit
+    plan.withheld.add(name)
+    return []

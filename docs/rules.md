@@ -189,7 +189,34 @@ If an asset has neither value, these two checks read only the 16-byte format sig
 
 `PORTO-CORE-028` defines `file:size` and `file:checksum` as SHOULD requirements. A publisher can omit them when it cannot process bytes on another host and remain conformant.
 
-When these values exist, rashid verifies them. Therefore, complete byte validation can transfer every byte of large remote assets. The metadata claims require this transfer; the reader implementation does not. If the host compresses the file on the way, only a match counts, and a difference is an information finding.
+When these values exist, rashid verifies them. Therefore, complete byte validation can transfer every byte of large remote assets. The metadata claims require this transfer; the reader implementation does not. If the host compresses the file on the way, only a match counts, and a difference is an information finding. The same is true for a status other than 200. Without a download budget, rashid sees that status only for a URL that it reads over urllib, such as one with a query.
+
+### Limit full downloads
+
+`--download-budget BYTES` sets the most bytes that full reads of remote assets transfer in one run. Without the option, there is no limit. In the Python API, set `ValidationOptions(download_budget=...)`.
+
+```bash
+rashid check path/to/catalog --download-budget 100000000
+```
+
+Before the first read, rashid goes through the remote assets in path order. It reserves the `file:size` of each asset, or the `Content-Length` from a HEAD when the asset has no `file:size`. An asset that does not fit in the rest of the budget is not read in full, and a later, smaller asset can still fit. An asset with no `file:size`, on a host that states no length, is not read in full. A read never goes past the bytes that were reserved for it. `PTL-DAT-000` information findings count the assets with a check that still needs a full read. Each finding gives one reason: the read would pass the budget, the file is larger than its `file:size` or than the length in its HEAD, or the host states no size.
+
+These reads count against the budget:
+
+- The read of a whole asset for its checksum and its size. Two assets with the same URL count twice, because rashid reads the file twice.
+- The pixels of a remote raster with `--deep-raster`, as one more read of the file.
+- The `zarr.json` documents of remote Zarr stores. The stores share what the other assets leave.
+
+Local files do not count. Range reads do not count either: format signatures, Parquet footers and columns, COG headers, and PMTiles headers. A column of a large Parquet file can be many bytes. With a budget, rashid refuses an answer that ignores the `Range` header, because that answer is the whole file.
+
+The budget counts the bytes that rashid reads. The network can carry more. When a file is larger than its host or its `file:size` states, rashid stops at the limit and closes the connection. The host can have sent up to one network buffer more by then, for each read that stops. This is often some hundred kilobytes, and it can be some megabytes on a fast connection.
+
+Two reads can pass the budget:
+
+- `--deep-raster` reads pixels through GDAL, which has no byte limit. rashid reserves the size that the host states, so a file that grows during the run, or a host that states too small a size, can take more.
+- A custom reader that gives no location for a relative `href`, or for an `s3://` or `gs://` `href`, and reads it from a host. rashid takes it for a local file.
+
+A custom `data_reader_factory` needs a `stream_limited(node, href, limit)` method, as `FilesystemHttpReader` has. Without it, rashid cannot stop a read at the budget, and it reads no remote asset in full. The `stream` method must download nothing before rashid asks for the first chunk.
 
 ## Limit Data Checks to Local Assets
 

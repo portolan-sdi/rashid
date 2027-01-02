@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 from collections.abc import Iterator
+from http import HTTPStatus
 from typing import Any
 
 from rashid_core import _store, _trace
@@ -14,7 +15,7 @@ from rashid_core._multihash import decode_multihash
 from rashid_core._stac import read_target
 from rashid_core.catalog import Node
 from rashid_core.data._results import DataDefect
-from rashid_core.data.reader import AssetReader
+from rashid_core.data.reader import AssetReader, stream_limited
 from rashid_core.ids import DAT_CHECKSUM, DAT_FORMAT, DAT_SIZE
 from rashid_core.model import Severity
 
@@ -40,30 +41,43 @@ REFRESH_HINT = (
 )
 
 
-def check_bytes(
+def declared_size(asset: dict[str, Any]) -> int | None:
+    """The asset's ``file:size``, when it is an integer."""
+    size = asset.get("file:size")
+    return size if isinstance(size, int) and not isinstance(size, bool) else None
+
+
+def reads_whole(asset: dict[str, Any]) -> bool:
+    """Whether the checksum or the size of the asset takes a read of every byte."""
+    decoded = decode_multihash(asset.get("file:checksum"))
+    return declared_size(asset) is not None or (decoded is not None and decoded[0] in _HASH_ALGOS)
+
+
+def check_bytes(  # noqa: PLR0913 - one argument for each part of the check
     key: str,
     *,
     asset: dict[str, Any],
     expected: str | None,
     node: Node,
     reader: AssetReader,
+    limit: int | None = None,
 ) -> list[DataDefect]:
     """Verify checksum, size, and format magic, reading only what they need.
 
-    Checksum and size read every byte, magic only ``_HEAD_BYTES``; declaring none means no fetch.
+    Checksum and size read every byte, which raises ``TooLargeError`` past ``limit``; magic reads few.
     """
     # An s3 href is read through its https alternate (PORTO-CORE-087).
     href = read_target(asset) or asset["href"]
-    stream = reader.stream(node, href)
+    stream = (
+        reader.stream(node, href) if limit is None else stream_limited(reader, node, href, limit)
+    )
     if stream is None:
         return []  # not fetchable; metadata pass owns missing/foreign hrefs
 
     decoded = decode_multihash(asset.get("file:checksum"))
     algo, hasher = _hasher_for(decoded)
-    declared_size = asset.get("file:size")
-    sized = isinstance(declared_size, int) and not isinstance(declared_size, bool)
 
-    if hasher is None and not sized:
+    if not reads_whole(asset):
         if expected is None:
             _close(stream)
             return _verify_checksum(key, decoded, algo, hasher)
@@ -75,6 +89,8 @@ def check_bytes(
 
     try:
         head, count, doubt = _consume(stream, hasher)
+    except _store.TooLargeError:
+        raise
     except OSError as exc:
         return [_unread(key, href, exc)]
 
@@ -82,7 +98,7 @@ def check_bytes(
     defects.extend(_verify_checksum(key, decoded, algo, hasher))
     if hasher is not None and not defects:
         doubt = ""  # the digest proves that the fields describe these bytes
-    defects.extend(_verify_size(key, declared_size, count))
+    defects.extend(_verify_size(key, asset.get("file:size"), count))
     if doubt and any(defect.severity is Severity.ERROR for defect in defects):
         defects = [defect for defect in defects if defect.severity is not Severity.ERROR]
         defects.append(_not_compared(key, doubt))
@@ -97,6 +113,33 @@ def check_bytes(
         ]
     defects.extend(_verify_format(key, expected, head))
     return defects
+
+
+def check_head(
+    key: str, *, asset: dict[str, Any], expected: str | None, url: str
+) -> list[DataDefect]:
+    """Verify the format magic of a remote asset with one range read of ``_HEAD_BYTES``."""
+    decoded = decode_multihash(asset.get("file:checksum"))
+    algo = _HASH_ALGOS.get(decoded[0]) if decoded is not None else None
+    defects = [] if algo is not None else _verify_checksum(key, decoded, None, None)
+    if expected is None:
+        return defects
+    try:
+        head = _store.get_range(url, 0, _HEAD_BYTES, or_whole=False)
+    except OSError as exc:
+        refused = getattr(exc, "status", None) == HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE
+        if refused and _is_empty(url):
+            return defects  # no byte at offset 0
+        return [*defects, _unread(key, url, exc)]
+    return defects + _verify_format(key, expected, head)
+
+
+def _is_empty(url: str) -> bool:
+    """Whether the host states a length of zero."""
+    try:
+        return _store.head_size(url) == 0
+    except OSError:
+        return False
 
 
 def _is_local(node: Node, href: str, reader: AssetReader) -> bool:

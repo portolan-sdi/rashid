@@ -73,6 +73,8 @@ class ValidationOptions:
     data_reader_factory: DataReaderFactory | None = None
     #: Decode every full-resolution COG block for ``PTL-DAT-024``; reads each raster in full.
     deep_raster: bool = False
+    #: The most bytes that full reads of remote assets may download in one run; ``None`` is no limit.
+    download_budget: int | None = None
     #: Probe hosting for range and CORS; ``None`` means on for a catalog URL, off on disk.
     live: bool | None = None
     #: A replacement prober; its ``head`` must be thread-safe.
@@ -149,6 +151,7 @@ def _optional_passes(
                     options.data_validator,
                     reader_factory=options.data_reader_factory,
                     deep_raster=options.deep_raster,
+                    download_budget=options.download_budget,
                 ),
             )
             if f.rule_id not in config.disabled

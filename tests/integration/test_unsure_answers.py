@@ -1,4 +1,4 @@
-"""An answer that can differ from the file, because the host compressed it."""
+"""An answer that can differ from the file: compressed, or with a status other than 200."""
 
 from __future__ import annotations
 
@@ -27,10 +27,11 @@ def _graph(root: Path, url: str, body: bytes, size: int) -> CatalogGraph:
     return CatalogGraph.load(builder.write())
 
 
+@pytest.mark.parametrize("budget", [None, 1000])
 @pytest.mark.parametrize("query", ["", "?q=1"], ids=["obstore", "urllib"])
 @pytest.mark.parametrize("described", [_FILE, _STORED], ids=["inner", "stored"])
 def test_a_compressed_answer_can_prove_the_fields_right_but_not_wrong(
-    https_server: HttpsServer, tmp_path: Path, described: bytes, query: str
+    https_server: HttpsServer, tmp_path: Path, described: bytes, query: str, budget: int | None
 ) -> None:
     """Some hosts send gzip that nobody asked for, and only the GET says so."""
     path = f"/x.csv{query}"
@@ -38,7 +39,7 @@ def test_a_compressed_answer_can_prove_the_fields_right_but_not_wrong(
     https_server.routes[f"HEAD {path}"] = Route(405)
     graph = _graph(tmp_path, https_server.url(path), described, len(described))
 
-    findings = validate_data(graph)
+    findings = validate_data(graph, download_budget=budget)
 
     if described is _STORED:
         assert findings == []
@@ -69,3 +70,17 @@ def test_an_uncompressed_answer_still_proves_the_fields_wrong(
         "PTL-DAT-001",
         "PTL-DAT-002",
     }
+
+
+@pytest.mark.parametrize("budget", [None, 1000])
+@pytest.mark.parametrize("status", [203, 206])
+@pytest.mark.parametrize("right", [True, False])
+def test_another_success_can_prove_the_fields_right_but_not_wrong(
+    https_server: HttpsServer, tmp_path: Path, status: int, right: bool, budget: int | None
+) -> None:
+    https_server.routes["/x.csv?q=1"] = Route(status, body=_FILE if right else _FILE[:9])
+    graph = _graph(tmp_path, https_server.url("x.csv?q=1"), _FILE, len(_FILE))
+    findings = validate_data(graph, download_budget=budget)
+    assert [(f.rule_id, f.severity) for f in findings] == (
+        [] if right else [("PTL-DAT-001", Severity.INFO)]
+    )

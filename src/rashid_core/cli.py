@@ -157,6 +157,20 @@ def main(
     ctx.obj = {"timings": timings_mode is not None}
 
 
+def _check_data_options(
+    catalog: Path | str, *, data: bool, scope: str, deep: bool, budget: int | None
+) -> None:
+    asked = {
+        "--data-scope": scope != "all",
+        "--deep-raster": deep,
+        "--download-budget": budget is not None,
+    }
+    for option in (name for name, given in asked.items() if given and not data):
+        raise click.UsageError(f"{option} and --no-data ask for opposite things.")
+    if scope != "all" and isinstance(catalog, str):
+        raise click.UsageError("--data-scope local reads the tree on disk; a catalog URL has none.")
+
+
 def _check_live_options(
     catalog: Path | str, *, live: bool | None, base_url: str | None, strict: bool
 ) -> None:
@@ -234,6 +248,15 @@ def _publish_base(_ctx: click.Context, _param: click.Parameter, value: str | Non
     "pixels but kept its overviews. Slow: reads each raster in full, also over the network.",
 )
 @click.option(
+    "--download-budget",
+    type=click.IntRange(min=0),
+    metavar="BYTES",
+    default=None,
+    help="Most bytes that full reads of remote assets may download in one run, with the assets "
+    "taken in path order. An asset past it is not read in full, and the report counts it. Range "
+    "reads, such as of a footer or a column, do not count. Default: no limit.",
+)
+@click.option(
     "--live/--no-live",
     "live",
     default=None,
@@ -278,6 +301,7 @@ def check(  # noqa: PLR0913, PLR0917 - Click passes one argument per CLI option
     data: bool,
     data_scope: str,
     deep_raster: bool,
+    download_budget: int | None,
     live: bool | None,
     live_base_url: str | None,
     live_strict: bool,
@@ -296,12 +320,9 @@ def check(  # noqa: PLR0913, PLR0917 - Click passes one argument per CLI option
         raise click.UsageError("--schema-map requires --schema.")
     if list_all and force_summary:
         raise click.UsageError("--all and --summary ask for opposite things.")
-    if data_scope != "all" and not data:
-        raise click.UsageError("--data-scope and --no-data ask for opposite things.")
-    if deep_raster and not data:
-        raise click.UsageError("--deep-raster and --no-data ask for opposite things.")
-    if data_scope != "all" and isinstance(catalog, str):
-        raise click.UsageError("--data-scope local reads the tree on disk; a catalog URL has none.")
+    _check_data_options(
+        catalog, data=data, scope=data_scope, deep=deep_raster, budget=download_budget
+    )
     _check_live_options(catalog, live=live, base_url=live_base_url, strict=live_strict)
     with _trace.span("check"):
         report = validate(
@@ -315,6 +336,7 @@ def check(  # noqa: PLR0913, PLR0917 - Click passes one argument per CLI option
                 data=data,
                 data_reader_factory=LocalOnlyReader if data_scope == "local" else None,
                 deep_raster=deep_raster,
+                download_budget=download_budget,
                 live=live,
                 live_base_url=live_base_url,
                 live_strict=live_strict,
