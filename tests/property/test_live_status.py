@@ -106,9 +106,9 @@ def _declare(served: _Served, url: str) -> dict[str, Any]:
     return asset
 
 
-def _graph(assets: dict[str, Any]) -> CatalogGraph:
+def _graph(assets: dict[str, Any], self_base: str | None = None) -> CatalogGraph:
     with TemporaryDirectory() as tmp:
-        catalog = CatalogBuilder(Path(tmp))
+        catalog = CatalogBuilder(Path(tmp), self_base=self_base)
         catalog.collection("roads", assets=assets)
         return CatalogGraph.load(catalog.write())
 
@@ -162,7 +162,7 @@ def test_each_asset_is_judged_by_its_status_first(assets: list[_Served], *, base
     """
     files = {f"{_BASE}{index}.bin": served for index, served in enumerate(assets)}
     with TemporaryDirectory() as tmp:
-        catalog = CatalogBuilder(Path(tmp))
+        catalog = CatalogBuilder(Path(tmp), self_base=_BASE if based else None)
         declared = {f"a{i}": _declare(s, url) for i, (url, s) in enumerate(files.items())}
         catalog.collection("roads", assets=declared)
         graph = CatalogGraph.load(catalog.write())
@@ -426,7 +426,7 @@ def test_a_host_that_is_down_hides_no_link_that_the_crawl_found_missing() -> Non
     served = _Served(partial_read=True, declared=1, status=200, length=1)
     known = {f"{_BASE}AGENTS.md": 404, f"{_BASE}catalog.json": 200}
     findings = validate_live(
-        _graph({"a": _declare(served, url)}),
+        _graph({"a": _declare(served, url)}, self_base=_BASE),
         _Down({}),
         base_url=_BASE,
         known_statuses=known,

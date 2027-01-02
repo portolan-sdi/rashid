@@ -711,7 +711,7 @@ _PASS_CHECKS: tuple[CheckInfo, ...] = (
     ),
     CheckInfo(
         ids.LIV_SELF_BASE,
-        "the root self link names the base the catalog is published under",
+        "the root has an absolute self link that names the base the catalog is published under",
         Severity.WARNING,
         ("PORTO-CORE-081",),
         stage="live",

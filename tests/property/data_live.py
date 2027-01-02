@@ -80,7 +80,7 @@ def _write_members(store: Path) -> None:
 
 def write_catalog(root: Path, specs: list[Spec]) -> Path:
     """Write a valid catalog holding ``specs`` at ``root`` and return it."""
-    CatalogBuilder(root).write()
+    CatalogBuilder(root, self_base=BASE_URL).write()
     for spec in specs:
         add_collection(root, spec)
     return root
@@ -567,10 +567,9 @@ def _missing_link_target(root: Path) -> ValidationOptions:
 
 @breaks(ids.LIV_SELF_BASE)
 def _self_link_elsewhere(root: Path) -> ValidationOptions:
-    self_link = {
-        "rel": "self",
-        "href": "https://elsewhere.example.org/catalog.json",
-        "type": "application/json",
-    }
-    mutate_json(root / "catalog.json", lambda d: d["links"].append(self_link))
+    def move(document: dict[str, Any]) -> None:
+        (link,) = (link for link in document["links"] if link["rel"] == "self")
+        link["href"] = "https://elsewhere.example.org/catalog.json"
+
+    mutate_json(root / "catalog.json", move)
     return live_options(TreeProber(root))
