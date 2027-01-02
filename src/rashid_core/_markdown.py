@@ -14,7 +14,7 @@ _BLOCK = re.compile(
 )
 _LIST_ITEM = re.compile(r"\s*(?:[-+*]|[0-9]{1,9}[.)])\s")
 _FRONT_MATTER = re.compile(r"\A---[ \t]*\n(?:.*\n)*?(?:---|\.\.\.)[ \t]*$", re.MULTILINE)
-_COMMENT = re.compile(r"<!--.*?-->")
+_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
 
 
 def without_blocks(text: str) -> str:
