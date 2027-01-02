@@ -189,7 +189,7 @@ If an asset has neither value, these two checks read only the 16-byte format sig
 
 `PORTO-CORE-028` defines `file:size` and `file:checksum` as SHOULD requirements. A publisher can omit them when it cannot process bytes on another host and remain conformant.
 
-When these values exist, rashid verifies them. Therefore, complete byte validation can transfer every byte of large remote assets. The metadata claims require this transfer; the reader implementation does not.
+When these values exist, rashid verifies them. Therefore, complete byte validation can transfer every byte of large remote assets. The metadata claims require this transfer; the reader implementation does not. If the host compresses the file on the way, only a match counts, and a difference is an information finding.
 
 ## Limit Data Checks to Local Assets
 

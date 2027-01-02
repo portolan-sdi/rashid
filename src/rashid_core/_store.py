@@ -90,6 +90,29 @@ class StoreError(OSError):
         self.refused = refused
 
 
+class Unsure(bytes):
+    """An empty first chunk of an answer that can differ from the file, and ``why``."""
+
+    why = ""
+
+
+def _unsure(coding: str | None) -> Iterator[Unsure]:
+    """One :class:`Unsure` for a compressed answer."""
+    if is_compressed(coding or ""):
+        chunk = Unsure()
+        chunk.why = "compressed it"
+        yield chunk
+
+
+# An uploader can also set a value that changes no bytes, such as ``utf-8``.
+_COMPRESSIONS = {"gzip", "x-gzip", "deflate", "compress", "x-compress", "br", "zstd", "dcb", "dcz"}
+
+
+def is_compressed(coding: str) -> bool:
+    """Whether a ``Content-Encoding`` says that the answer is a compressed form of the file."""
+    return not _COMPRESSIONS.isdisjoint(part.strip().lower() for part in coding.split(","))
+
+
 @cache
 def _store(origin: str) -> HTTPStore:
     """One store, and so one connection pool, per ``https://host``."""
@@ -651,6 +674,7 @@ def stream(url: str, chunk_size: int) -> Iterator[bytes]:
                 raise _error("GET", url, exc) from exc
             _fallback("GET", url, exc)
         else:
+            yield from _unsure(result.attributes.get("Content-Encoding"))
             try:
                 for chunk in result.stream(min_chunk_size=chunk_size):
                     yield bytes(chunk)
@@ -660,6 +684,7 @@ def stream(url: str, chunk_size: int) -> Iterator[bytes]:
     else:
         _fallback("GET", url, "obstore cannot request this path")
     with _urlopen(url, "GET") as response:
+        yield from _unsure(response.headers.get("Content-Encoding"))
         # A filling read can consume EOF with a short chunk, then read TLS past EOF on Windows.
         while chunk := response.read1(chunk_size):
             yield chunk
