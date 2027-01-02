@@ -7,6 +7,7 @@ import re
 import string
 from pathlib import PurePath, PurePosixPath
 from typing import TYPE_CHECKING
+from unicodedata import normalize
 from urllib.parse import SplitResult, quote, unquote, urljoin, urlsplit
 
 if TYPE_CHECKING:
@@ -172,7 +173,7 @@ def split_catalog_url(url: str) -> tuple[str, str]:
     if parsed is None or not is_https_href(url) or not parsed.netloc:
         raise ValueError(f"catalog URL must be https, got: {shown_url(url)!r}")
     parsed = parsed._replace(query="", fragment="")
-    parsed = parsed._replace(scheme=parsed.scheme.lower(), netloc=parsed.netloc.lower())
+    parsed = parsed._replace(scheme=parsed.scheme.lower(), netloc=_lower(parsed.netloc))
     path = parsed.path
     if path.endswith("/catalog.json") or path == "catalog.json":
         path = path[: -len("catalog.json")]
@@ -537,19 +538,40 @@ def sendable_url(url: str) -> str:
     return re.sub(r"[\x00-\x20\x7f]", lambda char: quote(char[0]), plain)
 
 
+_MAX_LABEL = 63  # the longest part of a DNS name between two dots
+_HOST_NAME = re.compile(r"[a-z0-9._-]+")
 _PORT = re.compile(r":[0-9]*$")
 _ENCODED_SLASH = re.compile(r"%2f", re.IGNORECASE)
 
 
+def _lower(host: str) -> str:
+    """``host`` in lowercase as a browser maps it: a sigma at the end of a word stays a sigma."""
+    return host.lower() if host.isascii() else "".join(map(str.lower, host))
+
+
+def _ascii_host(host: str) -> str:
+    """``host`` with its international labels in punycode, as a browser sends them."""
+    if host.isascii():
+        return host
+    mapped = ".".join(
+        label
+        if label.isascii() or len(label) > _MAX_LABEL
+        else "xn--" + label.encode("punycode").decode()
+        for label in _lower(normalize("NFKC", host)).replace("。", ".").split(".")
+    )
+    return mapped if _HOST_NAME.fullmatch(mapped) else host
+
+
 def url_authority(parsed: SplitResult) -> str:
-    """Case-insensitive authority with one spelling of its port, omitting a default HTTP port."""
-    authority = parsed.netloc.lower()
+    """Case-insensitive authority with one spelling of its host and port, omitting a default port."""
+    authority = _lower(parsed.netloc)
     default = {"http": 80, "https": 443}.get(parsed.scheme.lower())
     try:
         port = parsed.port
     except ValueError:
         return authority  # Malformed ports are reported elsewhere.
-    bare = _PORT.sub("", authority)
+    user, at, host = _PORT.sub("", authority).rpartition("@")
+    bare = f"{user}{at}{_ascii_host(host)}"
     return bare if port in (None, default) else f"{bare}:{port}"
 
 

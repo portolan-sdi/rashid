@@ -509,3 +509,33 @@ def test_a_fragment_that_no_url_can_hold_does_not_hide_the_file() -> None:
 def test_a_publish_base_needs_a_path_that_a_url_can_hold() -> None:
     with pytest.raises(ValueError, match="live base_url must be"):
         normalize_live_base("https://h/\ud800/")
+
+
+@pytest.mark.parametrize(
+    ("host", "ascii_host"),
+    [
+        ("münchen.example", "xn--mnchen-3ya.example"),
+        ("MÜNCHEN.Example:443", "xn--mnchen-3ya.example"),
+        ("mu\u0308nchen.example", "xn--mnchen-3ya.example"),
+        ("www.straße.example:8443", "www.xn--strae-oqa.example:8443"),
+        ("\uff48.example", "h.example"),
+        ("münchen\u3002example", "xn--mnchen-3ya.example"),
+        ("\uff3b.example", "\uff3b.example"),
+        ("\u039f\u0394\u039f\u03a3-1.example", "xn---1-k9b7bby.example"),
+        (".".join(["u\u0308" * 45] * 3), ".".join(["xn--tda" + "a" * 44] * 3)),
+        ("XN--MNCHEN-3YA.example", "xn--mnchen-3ya.example"),
+        ("[::1]:8443", "[::1]:8443"),
+    ],
+)
+def test_both_spellings_of_an_international_host_are_one_host(host: str, ascii_host: str) -> None:
+    url = f"https://{host}/a"
+    assert href_host(url) == ascii_host
+    assert object_location(url) == object_location(f"https://{ascii_host}/a")
+    assert live_host_href("", url, f"https://{ascii_host}/") == url
+    assert href_host(split_catalog_url(url)[0]) == ascii_host
+
+
+@given(st.text(max_size=80))
+def test_any_host_gets_one_stable_spelling(host: str) -> None:
+    once = href_host(f"https://{host}/")
+    assert href_host(f"https://{once}/") == once
