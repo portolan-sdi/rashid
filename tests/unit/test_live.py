@@ -28,6 +28,7 @@ from rashid_core.ids import (
     LIV_CORS_ORIGIN,
     LIV_CORS_PREFLIGHT,
     LIV_HEAD_LENGTH,
+    LIV_HTTP_VERSION,
     LIV_LINK_TARGET,
     LIV_NOT_SERVED,
     LIV_OFF_HTTPS,
@@ -486,6 +487,7 @@ def test_disabling_every_live_check_skips_pass(catalog: CatalogBuilder) -> None:
             {
                 LIV_RANGE,
                 LIV_HEAD_LENGTH,
+                LIV_HTTP_VERSION,
                 LIV_CORS_ORIGIN,
                 LIV_CORS_EXPOSE,
                 LIV_CORS_PREFLIGHT,

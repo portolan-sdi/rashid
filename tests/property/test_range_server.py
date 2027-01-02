@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import pytest
@@ -18,12 +18,13 @@ from rashid_core.ids import (
     LIV_CORS_EXPOSE,
     LIV_CORS_ORIGIN,
     LIV_CORS_PREFLIGHT,
+    LIV_HTTP_VERSION,
     LIV_NOT_SERVED,
     LIV_RANGE,
     LIV_RANGE_CLIENTS,
     LIV_UNAVAILABLE,
 )
-from rashid_core.live import ProbeResponse
+from rashid_core.live import ProbeResponse, _HeadCache, _note_http_version, _Target
 from tests.conftest import CatalogBuilder
 
 pytestmark = pytest.mark.unit
@@ -456,14 +457,14 @@ def test_a_stopped_redirect_of_a_range_reader_says_why(stopped: str | None) -> N
     assert ("no usable Access-Control-Allow-Origin" in finding.message) is (stopped is None)
 
 
-def _check_assets(host: _Host, assets: dict[str, Any]) -> None:
+def _check_assets(host: _Host, assets: dict[str, Any]) -> list[Finding]:
     builder = CatalogBuilder(Path("catalog"))
     builder.collection("t", assets=assets)
     documents = {
         "catalog.json": builder.build(),
         "t/collection.json": builder.collections[0].build(),
     }
-    validate_live(CatalogGraph.from_documents(Path("catalog"), documents), host)
+    return validate_live(CatalogGraph.from_documents(Path("catalog"), documents), host)
 
 
 @pytest.mark.parametrize("busy", ["asset", "store"])
@@ -531,6 +532,99 @@ def test_a_file_that_changed_since_its_etag_is_no_finding() -> None:
     assert _check(_Host(100, edit)) == []
 
 
+@pytest.mark.parametrize(("based", "severity"), [(True, Severity.ERROR), (False, Severity.WARNING)])
+def test_http_1_0_is_an_error_on_the_publish_host_only(based: bool, severity: Severity) -> None:
+    sent: list[str] = []
+
+    def old(_method: str, headers: dict[str, str], answer: ProbeResponse) -> ProbeResponse:
+        sent.append(headers.get("Range", ""))
+        return replace(answer, version=10)
+
+    (finding,) = _check(_Host(100, old), based=based)
+
+    assert (finding.rule_id, finding.severity) == (LIV_HTTP_VERSION, severity)
+    assert not any(asked.startswith("bytes=-") for asked in sent)  # no request of a range reader
+
+
+@pytest.mark.parametrize(
+    ("href", "based", "severity"),
+    [
+        (None, True, Severity.ERROR),
+        ("./x.zarr", True, Severity.ERROR),
+        ("https://pub.example/x.zarr", False, Severity.WARNING),
+        ("https://upstream.example/x.zarr", True, None),
+    ],
+    ids=["metadata", "store", "store-without-a-base", "upstream-store"],
+)
+def test_http_1_0_is_found_on_a_host_with_no_file_to_range(
+    href: str | None, based: bool, severity: Severity | None
+) -> None:
+    class _Old(_Host):
+        def get_range(self, url: str) -> ProbeResponse:
+            upstream = url.startswith("https://upstream.example/")
+            old = upstream or href is None or url.endswith("zarr.json")
+            return replace(super().get_range(url), version=10 if old else 11)
+
+    builder = CatalogBuilder(Path("catalog"))
+    store = {"href": href, "type": "application/vnd.zarr; version=3", "roles": ["data"]}
+    builder.collection("t", assets={} if href is None else {"x": store})
+    documents = {
+        "catalog.json": builder.build(),
+        "t/collection.json": builder.collections[0].build(),
+    }
+    graph = CatalogGraph.from_documents(Path("catalog"), documents)
+    findings = validate_live(graph, _Old(100), base_url=_BASE if based else None)
+    found = [f.severity for f in findings if f.rule_id == LIV_HTTP_VERSION]
+    assert found == ([] if severity is None else [severity])
+
+
+def test_a_redirect_target_that_speaks_http_1_0_is_a_warning_once() -> None:
+    def moved(_method: str, _headers: dict[str, str], answer: ProbeResponse) -> ProbeResponse:
+        hop = ProbeResponse(302, _POLICY, url=f"{_BASE}x.parquet", version=11)
+        return replace(answer, url="https://cdn.example/x", redirects=(hop,), version=10)
+
+    (finding,) = _check(_Host(100, moved))
+    assert (finding.rule_id, finding.severity) == (LIV_HTTP_VERSION, Severity.WARNING)
+    assert "cdn.example" in finding.message
+
+
+@pytest.mark.parametrize("based", [False, True])
+def test_a_host_of_an_asset_and_a_store_is_reported_once_for_http_1_0(based: bool) -> None:
+    """Without a base, one note says why it is a warning, also when a store alone is old."""
+    builder = CatalogBuilder(Path("catalog"))
+    store = {"href": f"{_BASE}x.zarr", "type": "application/vnd.zarr; version=3", "roles": ["data"]}
+    parquet = {"href": f"{_BASE}x.parquet", "type": PARQUET_MEDIA_TYPE}
+    for name, assets in (("t", {"x": parquet, "z": store}), ("u", {"z": store})):
+        builder.collections.clear()
+        builder.collection(name, assets=assets)
+        documents = {
+            "catalog.json": builder.build(),
+            f"{name}/collection.json": builder.collections[0].build(),
+        }
+        graph = CatalogGraph.from_documents(Path("catalog"), documents)
+        host = _Host(100, lambda _method, _headers, answer: replace(answer, version=10))
+        found = validate_live(graph, host, base_url=_BASE if based else None)
+        assert sum(f.rule_id == LIV_HTTP_VERSION for f in found) == 1
+        assert sum("hosting findings are warnings" in f.message for f in found) == (not based)
+
+
+def test_a_middle_that_comes_from_an_http_1_0_host_is_found() -> None:
+    def edit(_method: str, headers: dict[str, str], answer: ProbeResponse) -> ProbeResponse:
+        middle = headers.get("Range") == "bytes=50-65"
+        return replace(answer, url="https://cdn.example/x", version=10) if middle else answer
+
+    (finding,) = _check(_Host(100, edit))
+    assert (finding.rule_id, finding.severity) == (LIV_HTTP_VERSION, Severity.WARNING)
+
+
+@pytest.mark.parametrize(("version", "checked"), [(None, "not_run"), (11, "sampled")])
+def test_the_report_says_whether_a_version_was_seen(version: int | None, checked: str) -> None:
+    coverage = LiveCoverage()
+    edit = lambda _method, _headers, answer: replace(answer, version=version)  # noqa: E731
+    _check(_Host(100, edit), coverage=coverage)
+    assert coverage.checks["http_version"] == checked
+
+
 def test_a_blocked_middle_is_reported_beside_hidden_headers() -> None:
     def edit(method: str, headers: dict[str, str], answer: ProbeResponse) -> ProbeResponse:
         if method == "GET" and _mid(headers):
@@ -578,6 +672,26 @@ def test_a_required_request_that_slows_down_stops_the_others(slow: str) -> None:
         assets = {"a": assets["a"], "z": {"href": "https://a.example/x.zarr", "type": kind}}
     _check_assets(_Cdn(100), assets)
     assert suffixes == []
+
+
+@pytest.mark.parametrize("old", ["middle", "redirect"])
+def test_a_host_that_leads_to_http_1_0_gets_no_request_of_a_range_reader(old: str) -> None:
+    sent: list[str] = []
+
+    def edit(method: str, headers: dict[str, str], answer: ProbeResponse) -> ProbeResponse:
+        _recorder(sent)(method, headers, answer)
+        asked = sent[-1]
+        if old == "middle" and asked == "bytes=50-65":
+            return replace(answer, url="https://cdn.example/x", version=10)
+        if old == "redirect" and asked == "bytes=0-0":
+            hop = ProbeResponse(302, _POLICY, url=f"{_BASE}x.parquet", version=10)
+            return replace(answer, version=11, redirects=(hop,))
+        return answer
+
+    (finding,) = _check(_Host(100, edit))
+    severity = Severity.WARNING if old == "middle" else Severity.ERROR
+    assert (finding.rule_id, finding.severity) == (LIV_HTTP_VERSION, severity)
+    assert "bytes=-8" not in sent
 
 
 @pytest.mark.parametrize("asked", [None, "bytes=50-65", "bytes=-8", "bytes=100-100", "bytes=0-"])
@@ -663,6 +777,40 @@ def test_a_host_that_drops_an_optional_request_gets_no_more_of_them() -> None:
     assert sent == ["https://a.example/x"]
 
 
+@given(
+    st.lists(
+        st.tuples(st.sampled_from([10, 11]), st.sampled_from([206, 302, 403, 404, 429, 503])),
+        max_size=5,
+    )
+)
+def test_an_error_over_http_1_0_counts_only_without_an_answer_over_1_1(
+    answers: list[tuple[int, int]],
+) -> None:
+    catalog = CatalogBuilder(Path("catalog"))
+    catalog.collection("t")
+    graph = CatalogGraph.from_documents(
+        Path("catalog"), {"t/collection.json": catalog.collections[0].build()}
+    )
+    rep = _Target(
+        node=graph.nodes[PurePosixPath("t/collection.json")],
+        key="x",
+        url=f"{_BASE}x",
+        declared_size=None,
+        partial_read=True,
+        pointer="/assets/x/href",
+        subject="asset 'x'",
+    )
+    heads = _HeadCache(_Host(100))
+    for version, status in answers:
+        failed = "https://cdn.example/x, which failed" if status == 302 else None
+        answer = ProbeResponse(status, {}, version=version, failed=failed)
+        _note_http_version(rep, answer, heads)
+    spoke = {version for version, _status in answers}
+    served = {(10, 206), (10, 302)} & set(answers)
+    assert bool(heads.old_hosts) == (bool(served) or spoke == {10})
+    assert not heads.busy  # only a finding that stays keeps the range readers away
+
+
 def test_a_policy_that_is_reported_for_the_first_byte_is_not_reported_again() -> None:
     def edit(_method: str, headers: dict[str, str], answer: ProbeResponse) -> ProbeResponse:
         if headers.get("Range") == "bytes=50-65":
@@ -698,3 +846,62 @@ def test_a_new_version_of_a_file_still_gives_the_bytes_asked_for(sent: str, corr
     found = _check(_Host(100, edit))
     assert [f.rule_id for f in found] == ([] if correct else [LIV_RANGE])
     assert "None" not in "".join(f.message for f in found)
+
+
+@pytest.mark.parametrize("moved", [False, True])
+@pytest.mark.parametrize("version", [None, 10, 11, 20])
+def test_a_preflight_shows_that_a_proxy_sent_the_http_1_0_error(
+    version: int | None, moved: bool
+) -> None:
+    def denied(_method: str, _headers: dict[str, str], answer: ProbeResponse) -> ProbeResponse:
+        error = replace(answer, status=403, version=10)
+        if not moved:
+            return error
+        hop = ProbeResponse(302, _POLICY, url=f"{_BASE}x.parquet", version=11)
+        return replace(error, url="https://cdn.example/x", redirects=(hop,))
+
+    class _Proxied(_Host):
+        def preflight(self, url: str) -> ProbeResponse:
+            return replace(super().preflight(url), version=11 if moved else version)
+
+        def preflight_hop(self, url: str, _origin: str) -> ProbeResponse:
+            return replace(super().preflight(url), version=version)
+
+    found = [f.rule_id for f in _check(_Proxied(100, denied))]
+    assert (LIV_HTTP_VERSION in found) == (version == 10)
+
+
+@pytest.mark.parametrize(
+    ("status", "version", "old"),
+    [(403, 11, False), (403, 10, True), (200, None, False), (404, None, True), (200, 10, True)],
+)
+def test_a_head_shows_that_a_proxy_sent_the_http_1_0_error(
+    status: int, version: int | None, old: bool
+) -> None:
+    def denied(method: str, _headers: dict[str, str], answer: ProbeResponse) -> ProbeResponse:
+        if method == "HEAD":
+            return replace(answer, status=status, version=version)
+        return replace(answer, status=403, version=10)
+
+    class _OldPreflight(_Host):
+        def preflight(self, url: str) -> ProbeResponse:
+            return replace(super().preflight(url), version=10)
+
+    found = [f.rule_id for f in _check(_OldPreflight(100, denied))]
+    assert (LIV_HTTP_VERSION in found) == old
+
+
+def test_a_cross_origin_head_shows_that_a_proxy_sent_the_http_1_0_error() -> None:
+    class _Proxied(_Host):
+        def head(self, _url: str) -> ProbeResponse:
+            return ProbeResponse(404, dict(_POLICY))
+
+        def preflight(self, url: str) -> ProbeResponse:
+            return replace(super().preflight(url), version=10)
+
+    def faulty(method: str, _headers: dict[str, str], answer: ProbeResponse) -> ProbeResponse:
+        if method == "HEAD":
+            return replace(answer, version=11)
+        return replace(answer, status=416, version=10)
+
+    assert LIV_HTTP_VERSION not in [f.rule_id for f in _check(_Proxied(100, faulty))]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import socket
 from collections.abc import Iterator
+from http import HTTPStatus
 from typing import Any
 from urllib.error import URLError
 from urllib.request import Request
@@ -20,6 +21,7 @@ from rashid_core.ids import (
     LIV_CORS_ORIGIN,
     LIV_CORS_PREFLIGHT,
     LIV_HEAD_LENGTH,
+    LIV_HTTP_VERSION,
     LIV_LINK_TARGET,
     LIV_NOT_SERVED,
     LIV_OFF_HTTPS,
@@ -58,6 +60,7 @@ def host(module_host: HttpsServer) -> HttpsServer:
 
 def _reset(host: HttpsServer) -> None:
     """A host that serves one file correctly."""
+    host.http_1_0 = False
     host.routes.clear()
     host.seen.clear()
     host.routes["/x"] = Route(body=_BODY, headers=dict(_POLICY))
@@ -315,7 +318,7 @@ def test_a_dead_redirect_target_is_connected_to_once(
     sent: list[str] = []
     send = _store._send_probe
 
-    def record(request: Request) -> tuple[int, Any]:
+    def record(request: Request) -> tuple[int, Any, int | None]:
         sent.append(href_host(request.full_url))
         return send(request)
 
@@ -342,7 +345,7 @@ def test_one_failed_redirect_does_not_condemn_a_host_that_is_up(
     host.routes["/b"] = _moved(f"{base}/x")
     send = _store._send_probe
 
-    def drop(request: Request) -> tuple[int, Any]:
+    def drop(request: Request) -> tuple[int, Any, int | None]:
         if request.full_url.endswith("/broken"):
             raise error
         return send(request)
@@ -566,6 +569,33 @@ def test_a_dropped_preflight_hides_no_answer(
     assert "CORS preflight" in warning.message
     assert "secret" not in warning.message
     assert [f for f in dropped if f != warning] == answered
+
+
+# --- HTTP version (PORTO-CORE-044) -----------------------------------------------
+
+
+@given(
+    status=st.sampled_from([200, 302, 403, 404, 503]),
+    old=st.booleans(),
+    media_type=st.sampled_from([PARQUET_MEDIA_TYPE, "image/png"]),
+)
+def test_a_host_that_speaks_only_http_1_0_is_reported_once(
+    module_host: HttpsServer, status: int, media_type: str, *, old: bool
+) -> None:
+    """Once for the host, whatever it answers to the ranged GET."""
+    _reset(module_host)
+    module_host.http_1_0 = old
+    module_host.routes["/y"] = module_host.routes["/x"]
+    if status != HTTPStatus.OK:
+        moved = {"Location": "/y", **_POLICY}
+        module_host.routes["/x"] = Route(status=status, headers=moved)
+    url = module_host.url("x")
+
+    findings = _check(url, media_type=media_type)
+
+    found = [f for f in findings if f.rule_id == LIV_HTTP_VERSION]
+    assert len(found) == old
+    assert {f.severity for f in found} <= {Severity.WARNING}  # no publish base
 
 
 @pytest.mark.parametrize("status", [503, None])

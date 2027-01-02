@@ -54,6 +54,7 @@ HOSTING_CHECKS = (
     "content_type",
     "range",
     "cors",
+    "http_version",
     "size",
     "links",
     "external_links",

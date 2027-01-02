@@ -736,6 +736,13 @@ _PASS_CHECKS: tuple[CheckInfo, ...] = (
         spec_note="The spec sets the declared media type; it does not set the served one.",
     ),
     CheckInfo(
+        ids.LIV_HTTP_VERSION,
+        "a server that hosts metadata or asset files speaks HTTP/1.1 or later",
+        Severity.ERROR,
+        ("PORTO-CORE-044",),
+        stage="live",
+    ),
+    CheckInfo(
         ids.ZAR_CORS,
         "the host of a Zarr store permits a cross-origin read of its metadata",
         Severity.WARNING,

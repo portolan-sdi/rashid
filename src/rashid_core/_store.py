@@ -39,7 +39,7 @@ if TYPE_CHECKING:
     from ssl import SSLContext
     from urllib.request import HTTPSHandler, OpenerDirector, Request
 
-    _Answer = tuple[int, Any]
+    _Answer = tuple[int, Any, int | None]
 
     from obstore.store import HTTPStore
 
@@ -291,17 +291,18 @@ class Hop:
     headers: list[tuple[str, str]]
     stopped: str | None = None
     failed: str | None = None
+    version: int | None = None  # of HTTP/1.x, as http.client gives it: 10 or 11
 
 
-def _send_probe(request: Request, *, public: bool = False) -> tuple[int, Any]:
-    """The status and headers of one answer; an HTTP error is an answer like any other."""
+def _send_probe(request: Request, *, public: bool = False) -> tuple[int, Any, int | None]:
+    """The status, headers, and HTTP version of one answer; an HTTP error is an answer as well."""
     opener = _probe_opener(public=True) if public else _probe_opener()
     try:
         with opener.open(request, timeout=_IDLE.total_seconds()) as response:
-            return response.status, response.headers
+            return response.status, response.headers, getattr(response, "version", None)
     except HTTPError as exc:
         with exc:
-            return exc.code, exc.headers
+            return exc.code, exc.headers, getattr(exc.fp, "version", None)
 
 
 def _next_url(url: str, location: str, followed: int) -> tuple[str | None, str | None]:
@@ -318,7 +319,7 @@ def _next_url(url: str, location: str, followed: int) -> tuple[str | None, str |
 
 def _send_hop(
     request: Request, hops: list[Hop], dead: dict[str, str], send: Callable[[Request], _Answer]
-) -> tuple[int, Any] | None:
+) -> tuple[int, Any, int | None] | None:
     """One answer of a chain; None, with the reason on the last of ``hops``, when its target is down.
 
     ``dead`` maps each other host that did not answer to its error, so nobody waits for it twice.
@@ -368,14 +369,15 @@ def probe(  # noqa: PLR0913 - one argument for each property of the request
         answer = _send_hop(request, hops, dead, send)
         if answer is None:
             return hops
-        status, answered = answer
+        status, answered, version = answer
         target, stopped = None, None
         location = answered.get("location")
         # A preflight never follows a redirect, and no probe follows one off https.
         moved = status in _REDIRECTS and method != "OPTIONS" and location is not None
         if moved and not off_https_reference(location):
             target, stopped = _next_url(url, location, len(hops))
-        hops.append(Hop(url, headers.get("Origin"), status, list(answered.items()), stopped))
+        sent = list(answered.items())
+        hops.append(Hop(url, headers.get("Origin"), status, sent, stopped, version=version))
         if target is None:
             return hops
         if "Origin" in headers and not same_origin(url, target):

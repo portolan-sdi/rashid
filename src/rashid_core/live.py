@@ -55,6 +55,7 @@ from rashid_core.ids import (
     LIV_CORS_ORIGIN,
     LIV_CORS_PREFLIGHT,
     LIV_HEAD_LENGTH,
+    LIV_HTTP_VERSION,
     LIV_LINK_TARGET,
     LIV_MEDIA_TYPE,
     LIV_NOT_SERVED,
@@ -109,6 +110,9 @@ _REQUIRED_EXPOSED = (
     "ETag",
 )
 
+# core.md, Data Storage: the oldest version a server may speak, as http.client gives it.
+_HTTP_1_1 = 11
+
 # core.md, Data Storage: request headers a server MUST allow for a partial-read file.
 # The conditional ones let a browser revalidate a cached range instead of refetching it.
 _REQUIRED_REQUEST = (
@@ -134,6 +138,7 @@ class ProbeResponse:
     redirects: tuple[ProbeResponse, ...] = ()  # each redirect followed to get here, in order
     stopped: str | None = None  # why a browser gives up at this redirect
     failed: str | None = None  # the target of this redirect that did not answer, and why
+    version: int | None = None  # the HTTP version as http.client gives it, 10 for HTTP/1.0
 
     def header(self, name: str) -> str | None:
         return self.headers.get(name.lower())
@@ -347,6 +352,7 @@ def _probe_response(
             origin=hop.origin,
             stopped=hop.stopped,
             failed=hop.failed,
+            version=hop.version,
         )
         for hop in _store.probe(url, method, headers, **options)
     ]
@@ -790,6 +796,7 @@ def _check_mid_range(
             heads.unanswered.add(rep.url)
             found.append(answer)
         elif answer is not None:
+            _note_http_version(rep, answer, heads)
             found.extend(_mid_answer(rep, ranged, answer, heads))
             if not (answer.no_answer() or answer.access_denied()):
                 replaced = answer.status in _SIZED and _changed(ranged, answer)
@@ -1043,6 +1050,7 @@ def _check_head_cors(rep: _Target, prober: Prober, heads: _HeadCache) -> list[Fi
     answer = _ask(rep, prober, "HEAD", {}, "a cross-origin HEAD")
     if answer is None or isinstance(answer, Finding):
         return [] if answer is None else [answer]
+    heads.note_chain(rep.url, answer)
     heads.note_busy(rep.url, answer)
     if _store.is_success(answer.status):
         return _check_reads(rep, answer.chain(), "HEAD")
@@ -1093,6 +1101,7 @@ def _check_hop_preflights(rep: _Target, ranged: ProbeResponse, heads: _HeadCache
             )
             return [rep.unreachable(message)]
         heads.note_busy(url, response)
+        heads.note_modern(href_host(url), response)
         findings = _check_preflight(rep, response, f" of the redirect target {named}")
         if findings:
             return findings
@@ -1233,7 +1242,12 @@ class _HeadCache:
         self.range_judged: set[str] = set()  # URLs whose ranged GET was judged
         self.cors_judged = False
         self.answered = False  # a GET without a login got an answer about a file
+        self.old_hosts: dict[str, Finding] = {}  # host -> its finding for HTTP/1.0
+        self.leads: dict[str, set[str]] = {}  # host -> the hosts of the files that led to it
+        self.old_errors: set[str] = set()  # the hosts in it that only an error speaks for
+        self.modern: set[str] = set()  # hosts that answered with HTTP/1.1 or later
         self.correct: list[tuple[_Target, ProbeResponse]] = []  # a file of each host that passed
+        self.versioned = False  # an answer stated its HTTP version
         self.busy: set[str] = set()  # hosts that get no more requests than the checks need
         self.links = (0, 0)  # the link targets with a status, and all of them
         self.types = (0, 0)  # the files whose Content-Type was compared, and all with a type
@@ -1247,6 +1261,22 @@ class _HeadCache:
         if all(known is not target for known in same_url):
             same_url.append(target)
         denied.ranged = denied.ranged or ranged
+
+    def note_modern(self, host: str, answer: ProbeResponse) -> None:
+        """Let another answer outrank an HTTP/1.0 error, which a proxy can send.
+
+        obstore does not say the version of a success, which is no HTTP/1.0 answer either.
+        """
+        unknown = answer.version is None and _store.is_success(answer.status)
+        if unknown or (answer.version or 0) >= _HTTP_1_1:
+            self.modern.add(host)
+            if host in self.old_errors:
+                self.old_hosts.pop(host, None)
+
+    def note_chain(self, url: str, answer: ProbeResponse) -> None:
+        """:meth:`note_modern` for each answer of a probe of ``url``."""
+        for hop in answer.chain():
+            self.note_modern(href_host(hop.url or url), hop)
 
     def note_busy(self, url: str, answer: ProbeResponse) -> None:
         """Remember the host of ``url``, and the one that answered, when it asks to slow down."""
@@ -1286,10 +1316,12 @@ class _HeadCache:
     def _try_head(self, url: str) -> ProbeResponse | Exception:
         _trace.count("live.heads")
         try:
-            return self.prober.head(url)
+            answer = self.prober.head(url)
         except Exception as exc:  # kept for head() to report in order
             self.unanswered.add(url)
             return exc
+        self.note_chain(url, answer)
+        return answer
 
     def head(self, url: str) -> ProbeResponse | None:
         response = self._responses.get(url)
@@ -1419,6 +1451,7 @@ def _probe_host(host: str, rep: _Target, prober: Prober, heads: _HeadCache) -> _
         return rep.unreachable(message)
     heads.ranged[rep.url] = ranged
     heads.answered = heads.answered or ranged.settled()
+    _note_http_version(rep, ranged, heads)
     unanswered = _unranged(rep, ranged)
     heads.cors_judged = heads.cors_judged or any(f.rule_id == LIV_CORS_ORIGIN for f in unanswered)
     preflighted = _preflight(rep, prober) if rep.partial_read and not unanswered else None
@@ -1434,6 +1467,40 @@ def _preflight(rep: _Target, prober: Prober) -> ProbeResponse | Finding:
         named = containment_href(rep.url)
         reason = _reason(exc)
         return rep.unreachable(f"CORS preflight of {named} failed: {reason}")
+
+
+def _note_http_version(rep: _Target, ranged: ProbeResponse, heads: _HeadCache) -> None:
+    """PTL-LIV-012: keep one finding for each host that answers with HTTP/1.0, whatever it says.
+
+    A host that only a redirect leads to is not the publisher's, so it gets a warning.
+    """
+    for answer in ranged.chain():
+        host = href_host(answer.url or rep.url)
+        direct = host == href_host(rep.url)
+        heads.versioned = heads.versioned or answer.version is not None
+        if answer.version is None or answer.version >= _HTTP_1_1:
+            heads.note_modern(host, answer)
+            continue
+        if answer.status >= HTTPStatus.BAD_REQUEST:
+            if host in heads.modern:
+                continue  # a proxy can answer for a server that is down
+            if host not in heads.old_hosts:
+                heads.old_errors.add(host)
+        else:
+            heads.old_errors.discard(host)
+        heads.leads.setdefault(host, set()).add(href_host(rep.url))
+        if host in heads.old_hosts and not direct:
+            continue
+        found = rep.server_finding(
+            LIV_HTTP_VERSION,
+            message="it answers with HTTP/1.0"
+            if direct
+            else f"its redirect leads to '{host}', which answers with HTTP/1.0",
+            fix_hint="turn on HTTP/1.1 in the server or the proxy in front of it",
+            expected="HTTP/1.1 or later",
+            actual="HTTP/1.0",
+        )
+        heads.old_hosts[host] = found if direct else replace(found, severity=Severity.WARNING)
 
 
 def _check_server(
@@ -1460,6 +1527,7 @@ def _check_server(
     elif probed.preflighted is not None:
         heads.cors_judged = True
         heads.note_busy(rep.url, probed.preflighted)
+        heads.note_modern(href_host(rep.url), probed.preflighted)
         findings.extend(
             _check_preflight(rep, probed.preflighted) or _check_hop_preflights(rep, ranged, heads)
         )
@@ -1861,13 +1929,36 @@ def _zarr_unjudged(node: Node, key: str, detail: str) -> Finding:
     )
 
 
+def _note_store_version(
+    store: tuple[Node, str, str], response: ProbeResponse, heads: _HeadCache, base: str | None
+) -> None:
+    """PTL-LIV-012 for a store that the publisher hosts, or that it can host without a base."""
+    node, key, url = store
+    if base is not None and href_host(url) != href_host(base):
+        return
+    rep = _Target(
+        node=node,
+        key=key,
+        url=url,
+        declared_size=None,
+        partial_read=False,
+        pointer=json_pointer("assets", key, "href"),
+        subject=f"asset '{key}'",
+        owned=base is not None,
+    )
+    _note_http_version(rep, response, heads)
+
+
 def _dead_store(node: Node, detail: str, *, strict: bool) -> list[Finding]:
     """The error of ``--live-strict`` for a store whose metadata gets no answer."""
     return [_unreachable(f"{detail}; unreachable", node, strict=True)] if strict else []
 
 
 def _check_zarr_cors(
-    stores: list[tuple[Node, str, str]], heads: _HeadCache, strict_host: str | None
+    stores: list[tuple[Node, str, str]],
+    heads: _HeadCache,
+    base: str | None,
+    strict_host: str | None,
 ) -> list[Finding]:
     """PTL-ZAR-003: each Zarr store's host permits a cross-origin metadata read.
 
@@ -1896,6 +1987,7 @@ def _check_zarr_cors(
                 _zarr_unjudged(node, key, f"the Zarr CORS probe of {named} failed: {_reason(exc)}")
             )
             continue
+        _note_store_version((node, key, url), response, heads, base)
         heads.note_busy(url, response)
         answered = (
             f"returned {response.status}"
@@ -2141,6 +2233,7 @@ def _checks_run(
         "content_type": _extent(*heads.types),
         "range": "sampled" if heads.range_judged else None,
         "cors": "sampled" if heads.cors_judged else None,
+        "http_version": "sampled" if heads.versioned else None,
         "size": _extent(coverage.size_checked, sized),
         "links": _extent(*heads.links),
         "external_links": _extent(external, external + skipped),
@@ -2164,9 +2257,10 @@ def _check_correct_hosts(heads: _HeadCache) -> list[Finding]:
     """The requests of range readers, for each host that passed the required checks."""
     findings: list[Finding] = []
     stopped = heads.throttled()
+    outdated = set(chain.from_iterable(heads.leads[host] for host in heads.old_hosts))
     for rep, ranged in heads.correct:
         hosts = {href_host(rep.url), *(href_host(a.url or rep.url) for a in ranged.chain())}
-        if not hosts & {*heads.failed, *stopped, *heads.busy}:
+        if not hosts & {*heads.failed, *outdated, *stopped, *heads.busy}:
             findings.extend(_check_client_requests(rep, ranged, heads.prober, heads))
     return findings
 
@@ -2198,11 +2292,13 @@ def _probe_all(
         if base is None:
             return findings
     findings.extend(_check_hosts(by_host, heads))
+    unread = _check_zarr_cors(stores, heads, base, strict_host)
+    hosting = (*findings, *heads.old_hosts.values())
     if base is None and any(
-        f.severity is Severity.WARNING and f.rule_id != LIV_UNAVAILABLE for f in findings
+        f.severity is Severity.WARNING and f.rule_id != LIV_UNAVAILABLE for f in hosting
     ):
         findings.append(_NO_BASE_NOTE)
-    findings.extend(_check_zarr_cors(stores, heads, strict_host))
+    findings.extend(unread)
     targets: list[_Target | _LinkTarget] = list(chain.from_iterable(by_host.values()))
     if base is not None:
         base_host = href_host(base)
@@ -2217,5 +2313,6 @@ def _probe_all(
     else:
         targets.extend(_pmtiles_types(graph))
     findings.extend(_check_served_types(targets, heads))
+    findings.extend(heads.old_hosts.values())  # one for each host, whichever probe found it
     findings.extend(_check_correct_hosts(heads))  # last: a host that throttles is then left alone
     return findings

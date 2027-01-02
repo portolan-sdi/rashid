@@ -64,6 +64,7 @@ class HttpsServer:
         self.seen: list[Seen] = []
         self.base = ""
         self.ca_pem = b""
+        self.http_1_0 = False  # answer as a server that speaks only HTTP/1.0
         self.in_flight = 0
         self.peak_in_flight = 0
         self.counted: Callable[[str], bool] = lambda _path: True
@@ -155,6 +156,7 @@ class _Handler(BaseHTTPRequestHandler):
         headers = self._headers_of(route)
         if status == 200:
             body, status = self._select(route, headers)
+        self.protocol_version = "HTTP/1.0" if self.state.http_1_0 else "HTTP/1.1"
         self.send_response(status)
         for name, value in headers.items():
             self.send_header(name, value)
