@@ -6,10 +6,12 @@ It runs by default (CLI ``--no-data`` skips it); ``reader_factory`` chooses whic
 from __future__ import annotations
 
 import threading
+from collections import deque
 from collections.abc import Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Executor, Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from functools import partial
+from typing import TypeVar
 
 from rashid_core import _trace
 from rashid_core._href import bucket_glob
@@ -22,6 +24,9 @@ from rashid_core.data.storage import REFRESH_HINT
 from rashid_core.ids import DAT_UNAVAILABLE
 from rashid_core.model import Finding, Severity, json_pointer
 
+_T = TypeVar("_T")
+_R = TypeVar("_R")
+
 # Assets are declared on collections and items; catalogs have none.
 _DATA_KINDS: tuple[Kind, ...] = ("collection", "item")
 
@@ -32,6 +37,8 @@ _REMOTE_WORKERS = 32
 #: Objects with only local assets checked at once. Footer parsing holds the GIL: the large ``data``
 #: scenario took 36 ms on 4 threads, 43 ms on 8, and 60 ms on 32.
 _LOCAL_WORKERS = 4
+# Partition files of one object that a full scan reads at once.
+_SPREAD = 8
 # Unread assets one finding names before it counts the rest.
 _SHOWN = 10
 
@@ -102,9 +109,9 @@ def validate_data(
 
     findings = unavailable + _unreachable_note(nodes)
     ended = threading.Event()
-    shared = _EndableReader(reader, ended)
     remote = ThreadPoolExecutor(_REMOTE_WORKERS, thread_name_prefix="data-remote")
     local = ThreadPoolExecutor(_LOCAL_WORKERS, thread_name_prefix="data-local")
+    shared = _EndableReader(reader, ended, remote)
     try:
         futures = [
             _trace.submit(remote if _reads_remote(node, reader) else local, validator, node, shared)
@@ -143,13 +150,38 @@ class _EndableReader:
     GDAL's own ``/vsicurl`` reads bypass it. A full scan, the long one, asks between blocks.
     """
 
-    def __init__(self, reader: AssetReader, ended: threading.Event) -> None:
+    def __init__(
+        self, reader: AssetReader, ended: threading.Event, pool: Executor | None = None
+    ) -> None:
         self._reader = reader
         self._ended = ended
+        self._pool = pool
 
     def check_ended(self) -> None:
         if self._ended.is_set():
             raise _PassEnded("the data pass ended before this object finished")
+
+    def spread(self, call: Callable[[_T], _R], items: list[_T]) -> Iterator[_R]:
+        """``map(call, items)``, with a few calls at once on the pool.
+
+        The caller can be on the pool too, so it runs each call that no thread has taken.
+        """
+        waiting: deque[tuple[_T, Future[_R]]] = deque()
+
+        def finish() -> _R:
+            item, future = waiting.popleft()
+            return call(item) if future.cancel() else future.result()
+
+        for item in items:
+            self.check_ended()
+            if self._pool is None:
+                yield call(item)
+                continue
+            waiting.append((item, _trace.submit(self._pool, call, item)))
+            if len(waiting) == _SPREAD:
+                yield finish()
+        while waiting:
+            yield finish()
 
     def locate(self, node: Node, href: str) -> Locator | None:
         self.check_ended()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+import threading
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -17,7 +18,7 @@ from pyproj.exceptions import ProjError
 from shapely.errors import GEOSException
 
 from rashid_core.catalog import Node
-from rashid_core.data._results import DataDefect
+from rashid_core.data._results import UNREAD, DataDefect
 from rashid_core.data.checks import unchecked
 from rashid_core.data.formats._files import AssetFiles, error_text
 from rashid_core.data.formats.geoparquet import (
@@ -53,6 +54,8 @@ _MAX_PLAIN_ROWS = 1 << 10
 _DICTIONARY_BYTES = 32 << 20
 # pyarrow reads no page in another encoding, such as DELTA_BYTE_ARRAY, into a dictionary.
 _DICTIONARY_ENCODINGS = {"PLAIN", "RLE", "BIT_PACKED", "PLAIN_DICTIONARY", "RLE_DICTIONARY"}
+# Files whose rows a full scan reads at once, because each can hold some hundred MB.
+AT_ONCE = threading.BoundedSemaphore(8)
 _BBOX_ZM = 8  # [minx, miny, minz, minm, maxx, maxy, maxz, maxm]
 # Other types that one finding names before it counts the rest.
 _SHOWN = 5
@@ -228,19 +231,23 @@ def check_geometries(
     defects: list[DataDefect] = []
     for column in _columns(node, parquet):
         try:
-            for first_row, values in _batches(files, parquet, column.name):
-                check_ended()
-                batch = _batch(values, column.encoding)
-                column.read += len(batch.index)
-                column.add(batch, first_row)
+            with AT_ONCE:
+                for first_row, values in _batches(files, parquet, column.name):
+                    check_ended()
+                    batch = _batch(values, column.encoding)
+                    column.read += len(batch.index)
+                    column.add(batch, first_row)
         except _UnknownEncodingError as exc:
             message = f"{subject} geometry column '{column.name}' was not scanned: {exc}"
-            defects.append(DataDefect(DAT_GEOMETRY_BOUNDS, Severity.INFO, message, key))
+            claim = f"layout of {column.name}"
+            defects.append(
+                DataDefect(DAT_GEOMETRY_BOUNDS, Severity.INFO, message, key, claim=claim)
+            )
             continue
         except Exception as exc:  # bytes that cannot be read must not hide the other findings
             check_ended()
             what = f"{subject} geometry column '{column.name}'"
-            defect = unchecked(what, key, error_text(exc, files))
+            defect = replace(unchecked(what, key, error_text(exc, files)), claim=UNREAD)
             if column.read:
                 message = (
                     f"{what} was read only for its first {column.read} of {total} rows, and the rest was"
@@ -479,6 +486,8 @@ def _type_defects(key: str, column: _Column, scanned: str, subject: str) -> list
             actual=column.declared,
             fix_hint="write each type that the rows hold to geometry_types, with its Z, or an"
             " empty list if the types are not known",
+            rows=sum(count for count, _ in others.values()),
+            claim=f"types of {column.name}",
         )
     ]
 
@@ -499,6 +508,8 @@ def _bounds_defects(key: str, column: _Column, scanned: str, subject: str) -> li
                 f" from 0) has the point {x:.4f}, {y:.4f}",
                 key,
                 fix_hint="compute the bbox from the geometries, or correct these rows",
+                rows=bounds.outside,
+                claim=bounds.label,
             )
         )
     if column.lost:
@@ -510,6 +521,8 @@ def _bounds_defects(key: str, column: _Column, scanned: str, subject: str) -> li
                 " geometry that rashid cannot decode or cannot place in WGS84, so the scan"
                 f" did not check them in full; for example, row {column.first_lost} (counted from 0)",
                 key,
+                rows=column.lost,
+                claim=f"geometries of {column.name}",
             )
         )
     return defects

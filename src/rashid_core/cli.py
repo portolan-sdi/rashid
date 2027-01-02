@@ -330,9 +330,9 @@ def _usage_error(error: type[ValueError], option: str) -> Iterator[None]:
     is_flag=True,
     help="Scan rasters and vectors in full: every block of each COG, and every geometry of each "
     "GeoParquet file. Finds a COG that lost its pixels but kept its overviews, a geometry of a "
-    "type that the metadata does not declare, and a coordinate outside the declared bbox. Of the "
-    "partition files in a bucket, scans a sample. Slow, also over the network. Does not run by "
-    "default.",
+    "type that the metadata does not declare, and a coordinate outside the declared bbox. Slow: "
+    "reads every partition file too, so it can read a whole bucket over the network. Does not "
+    "run by default.",
 )
 @click.option(
     "--live/--no-live",

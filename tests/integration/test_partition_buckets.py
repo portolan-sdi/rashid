@@ -5,6 +5,8 @@ End-to-end tests list a local HTTPS server as ``custom-s3`` storage, with real o
 
 from __future__ import annotations
 
+import threading
+import time
 from email.message import Message
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -18,11 +20,14 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from rashid_core import ValidationOptions, _store, _trace, validate
+from rashid_core import data as data_pass
 from rashid_core._href import bucket_glob
 from rashid_core.catalog import CatalogGraph, Node
 from rashid_core.data import _reads_remote
+from rashid_core.data.checks import unchecked
 from rashid_core.data.formats import partitions
 from rashid_core.data.formats._files import glob_regex, listing_prefix
+from rashid_core.data.formats.geoparquet import check_geoparquet
 from rashid_core.data.reader import Locator
 from rashid_core.ids import (
     DAT_GEOMETRY_TYPES,
@@ -137,17 +142,22 @@ def _serve(
 
 
 def _bucket_catalog(tmp_path: Path, base: str, **fields: Any) -> Path:
+    return _bucket_collections(tmp_path, base, 1, fields)
+
+
+def _bucket_collections(tmp_path: Path, base: str, count: int, fields: dict[str, Any]) -> Path:
     catalog = CatalogBuilder(tmp_path / "catalog")
     scheme = {"type": "custom-s3", "platform": base, "bucket": "bkt", "region": "us-east-1"}
-    catalog.collection(
-        "buildings",
-        assets={},
-        **{
-            "partition:glob": "s3://bkt/parts/*.parquet",
-            "storage:schemes": {"local": scheme},
-            **fields,
-        },
-    )
+    for index in range(count):
+        catalog.collection(
+            f"buildings{index or ''}",
+            assets={},
+            **{
+                "partition:glob": "s3://bkt/parts/*.parquet",
+                "storage:schemes": {"local": scheme},
+                **fields,
+            },
+        )
     return catalog.write()
 
 
@@ -216,20 +226,124 @@ def test_a_large_listing_is_sampled(
     assert read == [f"/bkt/parts/{n}.parquet" for n in ("p00", "p02", "p05", "p07")]
 
 
-def test_a_full_scan_says_which_rows_it_left_out(
+_WRONG = {"geo_column": {"geometry_types": ["Polygon"]}}
+
+
+def test_a_full_scan_reads_each_file_of_the_bucket(
     https_server: HttpsServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A scan of a bucket reads the sample of rows, also when it reads each footer."""
-    wrong = {"geo_column": {"geometry_types": ["Polygon"]}}
-    _serve(https_server, tmp_path, ["a", "b", "c"], a=wrong, b=wrong, c=wrong)
-    monkeypatch.setattr(partitions, "_ROW_SAMPLE", 2)
+    """The two wrong files are in neither sample, so a normal run does not open them."""
+    names = [f"p{i:02}" for i in range(20)]
+    _serve(https_server, tmp_path, names, p07=_WRONG, p12=_WRONG)
+    monkeypatch.setattr(partitions, "_FOOTER_SAMPLE", 2)
+    monkeypatch.setattr(partitions, "_ROW_SAMPLE", 1)
+    monkeypatch.setattr(partitions, "_LIST_CAP", 10)
     root = _bucket_catalog(tmp_path, https_server.base)
-    assert not [f for f in _dat(root) if f.rule_id in {DAT_UNAVAILABLE, DAT_GEOMETRY_TYPES}]
+    assert DAT_GEOMETRY_TYPES not in {f.rule_id for f in _dat(root)}
     found = {f.rule_id: f.message for f in _dat(root, full_scan=True)}
-    assert found[DAT_UNAVAILABLE] == (
-        "partition:glob: read the footers of 3 of 3 matched partition files and the rows of 2"
+    assert DAT_UNAVAILABLE not in found
+    assert found[DAT_GEOMETRY_TYPES].startswith(
+        "2 of 20 partition files fail this check, in 12 rows; e.g. partition file"
+        " 'parts/p07.parquet' declares the geometry types Polygon"
     )
-    assert found[DAT_GEOMETRY_TYPES].startswith("2 of 2 partition files")
+
+
+def test_a_full_scan_limits_the_files_whose_row_order_it_reads(
+    https_server: HttpsServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """That check can hold a whole geometry column in memory, as the scan can."""
+    _serve(https_server, tmp_path, list("abcdef"))
+    root = _bucket_catalog(tmp_path, https_server.base)
+    check, running, most = check_geoparquet, [0], [0]
+
+    def counted(*args: Any, **options: Any) -> Any:
+        running[0] += 1
+        most[0] = max(most[0], running[0])
+        time.sleep(0.05)
+        defects = check(*args, **options)
+        running[0] -= 1
+        return defects
+
+    monkeypatch.setattr(partitions, "check_geoparquet", counted)
+    monkeypatch.setattr(partitions, "AT_ONCE", threading.BoundedSemaphore(1))
+    _dat(root, full_scan=True)
+    assert most == [1]
+
+
+def test_a_full_scan_counts_the_files_with_one_schema_difference(
+    https_server: HttpsServer, tmp_path: Path
+) -> None:
+    """A bucket of thousands of files would otherwise give as many findings."""
+    other = {"columns": {"height": [1.0] * 6}}
+    _serve(https_server, tmp_path, ["a", "b", "c", "d"], b=other, c=other)
+    root = _bucket_catalog(tmp_path, https_server.base)
+    (finding,) = (f for f in _dat(root, full_scan=True) if f.rule_id == DAT_PARTITION_SCHEMA)
+    assert finding.message.startswith("partition file 'parts/b.parquet' does not share 'parts/a")
+    assert finding.message.endswith("; 2 files differ in this way")
+    assert len([f for f in _dat(root) if f.rule_id == DAT_PARTITION_SCHEMA]) == 2
+
+
+def test_a_full_scan_says_which_files_it_did_not_read(
+    https_server: HttpsServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _serve(https_server, tmp_path, ["a", "b", "c", "d"])
+    for name in ("b", "c"):
+        https_server.routes[f"/bkt/parts/{name}.parquet"] = Route(status=403)
+    root = _bucket_catalog(tmp_path, https_server.base)
+    (unread,) = (f for f in _dat(root, full_scan=True) if f.rule_id == DAT_UNAVAILABLE)
+    assert unread.severity is Severity.WARNING
+    assert unread.message.startswith("2 of 4 partition files could not be checked in full; e.g.")
+    monkeypatch.setattr(partitions, "_SCAN_LIST_CAP", 1)
+    stopped = [f for f in _dat(root, full_scan=True) if "stopped" in f.message]
+    assert [(f.severity, f.message) for f in stopped] == [
+        (
+            Severity.WARNING,
+            "partition:glob: scanned 1 partition files, but the listing stopped at 1 objects, so"
+            " an unknown number of files after them was not scanned",
+        )
+    ]
+
+
+def test_a_full_scan_counts_an_unread_file_once(
+    https_server: HttpsServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The check of the row order and the scan can both fail on one page."""
+    _serve(https_server, tmp_path, ["a", "b"])
+    root = _bucket_catalog(tmp_path, https_server.base)
+
+    def unread(key: str, *_files: Any, subject: str, **_options: Any) -> list[Any]:
+        return [unchecked(subject, key, "a page is damaged")]
+
+    monkeypatch.setattr(partitions, "check_geoparquet", unread)
+    (found,) = (f for f in _dat(root, full_scan=True) if f.rule_id == DAT_UNAVAILABLE)
+    assert found.message.startswith("2 of 2 partition files could not be checked in full; e.g.")
+
+
+def test_a_listing_stops_when_the_pass_has_ended(https_server: HttpsServer, tmp_path: Path) -> None:
+    class Ended(BaseException):
+        pass
+
+    def ended() -> None:
+        raise Ended
+
+    _serve(https_server, tmp_path, ["a"])
+    config = {"endpoint": https_server.base, "region": "auto"}
+    with pytest.raises(Ended):
+        _store.list_objects("s3", "bkt", "parts", limit=9, config=config, check_ended=ended)
+
+
+def test_full_scans_of_more_buckets_than_threads_finish(
+    https_server: HttpsServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each collection waits for its files on the pool that it runs on itself."""
+    monkeypatch.setattr(data_pass, "_REMOTE_WORKERS", 2)
+    names = [f"p{i:02}" for i in range(20)]
+    _serve(https_server, tmp_path, names, **dict.fromkeys(names, _WRONG))
+    root = _bucket_collections(tmp_path, https_server.base, 6, {})
+    found = [f for f in _dat(root, full_scan=True) if f.rule_id == DAT_GEOMETRY_TYPES]
+    assert [f.message.split(";")[0] for f in found] == [
+        "20 of 20 partition files fail this check, in 120 rows"
+    ] * 6
 
 
 @pytest.mark.parametrize(("status", "why"), [(403, "denied"), (404, "not found"), (400, "failed")])

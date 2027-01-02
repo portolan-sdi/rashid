@@ -7,6 +7,7 @@ import glob as globmodule
 import io
 import math
 import re
+from collections.abc import Callable
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any
@@ -236,8 +237,14 @@ def listing_prefix(pattern: str) -> str:
     return literal.rpartition("/")[0]
 
 
-def remote_partition_files(
-    scheme: str, bucket: str, pattern: str, *, limit: int, config: dict[str, Any]
+def remote_partition_files(  # noqa: PLR0913 - the parts of the address, and the limits of the listing
+    scheme: str,
+    bucket: str,
+    pattern: str,
+    *,
+    limit: int,
+    config: dict[str, Any],
+    check_ended: Callable[[], object],
 ) -> tuple[list[tuple[str, int]], int, bool]:
     """The ``(key, size)`` of each listed object the glob matches, sorted by key.
 
@@ -245,7 +252,12 @@ def remote_partition_files(
     """
     regex = glob_regex(pattern)  # a bad pattern fails before any request
     listed, truncated = _store.list_objects(
-        scheme, bucket, listing_prefix(pattern), limit=limit, config=config
+        scheme,
+        bucket,
+        listing_prefix(pattern),
+        limit=limit,
+        config=config,
+        check_ended=check_ended,
     )
     matched = sorted((key, size) for key, size in listed if regex.fullmatch(key))
     return matched, len(listed), truncated
