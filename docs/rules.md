@@ -27,6 +27,7 @@ Severities follow the Portolan specification. MUST requirements produce errors, 
 - `PTL-VIZ-004` produces an info finding when a large vector lacks a visual derivative. The render-path MUST depends on whether source rendering is viable, which metadata cannot prove. The 100 MB threshold is also heuristic.
 - `PTL-VIZ-007` applies to a collection when its raster items have two or more distinct bboxes. Each item's bbox must cover at most half of the collection's extent. Metadata cannot show that the items share bands and a time, so rashid reports nothing for fewer or larger items.
 - `PTL-MIR-003` produces a warning. The MUST it cites, `PORTO-FMT-041`, already has an error-severity check in `PTL-MIR-002`. Rule `003` reaches an asset that neither the role nor the filename names as a mirror, so its evidence is weaker. See [Unmarked item mirrors](#unmarked-item-mirrors).
+- `PTL-MIR-004` produces a warning. The specification names stac-geoparquet as the format of an item mirror, and `PORTO-FMT-040` is a SHOULD. No requirement states the columns. See [Item mirror columns](#item-mirror-columns).
 
 `PTL-CNF-004` reads `src/rashid_core/_schemas/extension-registry.json`. This file contains the profile's registry table from `stac/README.md` in the specification.
 
@@ -114,6 +115,24 @@ The rule skips an asset that `PTL-MIR-002` recognizes. One asset then gets one f
 
 A column list on the asset takes priority over a list on the collection. One list on a collection applies to every Parquet asset of that collection, and metadata cannot say which file holds the items. The rule reports each candidate, and its message states that the collection declares the columns.
 
+## Item mirror columns
+
+`PTL-MIR-004` reads the Parquet schema of each item mirror in the data pass, and no rows. It compares the schema with the [stac-geoparquet specification](https://github.com/radiantearth/stac-geoparquet-spec/blob/main/stac-geoparquet-spec.md):
+
+| Column | Type |
+|---|---|
+| `id` | String |
+| `stac_extensions` | List of strings |
+| `geometry` | WKB or GeoArrow geometry |
+| `bbox` | Struct with the numbers `xmin`, `ymin`, `xmax`, and `ymax` |
+| `links` | List of structs with the strings `href` and `rel` |
+| `assets` | Struct with one struct for each asset, and a string `href` in each |
+| `datetime`, `start_datetime`, `end_datetime` | Timestamp, when the column is present |
+
+Writers such as `stac-geoparquet` and `rustac` leave out a column that is empty in every item. The rule therefore accepts a missing column, or one of any type, when none of the collection's items fills the field. When rashid read no items, it accepts only a `stac_extensions` column that is missing or of the null type.
+
+The rule doesn't compare the values of `links` or `assets` with the items. It doesn't require the `stac-geoparquet` key in the file metadata, because `rustac` and DuckDB don't write it. It doesn't read the files that a `partition:glob` matches.
+
 ## Rule Groups
 
 | Group | Rules | Checks |
@@ -141,7 +160,7 @@ A column list on the asset takes priority over a list on the collection. One lis
 | `PTL-COL` | 001–005 | Requires a single-file collection to expose data through a collection asset instead of one item. Prohibits nested collections. Requires collection IDs to follow the naming convention and remain unique within their language tree. Requires raster scenes to appear on items instead of the collection. Requires a collection to publish the items that its scene files or its item mirror imply. |
 | `PTL-CAT` | 001 | Recommends subcatalogs when a catalog or collection has at least 20 ungrouped collections or items. Subcatalogs do not count as ungrouped children. |
 | `PTL-ZAR` | 001–020 | Checks a Zarr store asset against the Zarr profile of the specification. Reads only Zarr metadata, never chunk data. Requires Zarr v3, the `spatial` and `proj` conventions, the `multiscales` convention when the store has or needs a pyramid, the `application/vnd.zarr; version=3` media type on an asset whose `href` names a group, an affine `spatial:transform` on every renderable array with the spatial axes last and Y before X, row-major storage, `proj:code` or `proj:projjson` in the store attributes, a multiscale pyramid whose coarsest level fits in 4 chunks, `cube:variables` for more than one data variable, a display range, a declared `nodata`, chunking that reads no more than 8 samples per drawn sample, chunks of 256 to 1024 samples on X and Y, and codecs with a JavaScript implementation. A band dimension is exempt from the chunk-length rule but still counts toward the 8-sample bound. The lower chunk bound does not apply to a spatial axis shorter than 256 samples. An 8-bit array with three or more bands needs no display range, and an array with an alpha band needs no `nodata`. A convention counts as declared only when `zarr_conventions` carries its UUID. An asset counts as a Zarr store when its media type names Zarr however it is spelled, or when a `data` asset at a `.zarr` prefix has no media type or `application/octet-stream`; rule `004` then names the media type the profile requires. Rule `003` probes the store's cross-origin policy from the live pass, for every store on any host, and exempts a `source` asset. The probe reads the store's `zarr.json`. The live pass does not probe a store `href` as an asset, because a store `href` names a key prefix and a host returns no object for it. A store whose `href` uses another scheme, such as `s3`, is read and probed through its HTTPS `alternate`. Rule `001` reports a store root without `zarr.json` as a warning, because a Zarr v2 store has none. This applies to a remote 404 and to a local Zarr v2 directory. Rule `001` reports a store that it cannot read for another reason as information. It also reports information when it finds no data variable, because the checks for each array then do not run. Rule `020` warns when `proj:shape`, on the asset or its object, is the height and width of no data array at any level. It gives nothing when the consolidated metadata, the declared names, or the axis names do not show every shape. No profile sentence requires this agreement. See [Checks that only warn](#checks-that-only-warn). |
-| `PTL-MIR` | 001–003 | Recommends an `items.parquet` mirror for a raster collection with scene items. Requires a published mirror to be a collection asset with the `collection-mirror` role and `application/vnd.apache.parquet` media type, as the stac-geoparquet specification defines. Rules `001` and `002` find a mirror by that role or by the `items.parquet` filename. Rule `003` warns about a collection Parquet asset that reads as an item mirror on other evidence, without the role and without that filename. Only its strong evidence answers rule `001`. See [Unmarked item mirrors](#unmarked-item-mirrors). |
+| `PTL-MIR` | 001–004 | Recommends an `items.parquet` mirror for a raster collection with scene items. Requires a published mirror to be a collection asset with the `collection-mirror` role and `application/vnd.apache.parquet` media type, as the stac-geoparquet specification defines. Rules `001` and `002` find a mirror by that role or by the `items.parquet` filename. Rule `003` warns about a collection Parquet asset that reads as an item mirror on other evidence, without the role and without that filename. Only its strong evidence answers rule `001`. See [Unmarked item mirrors](#unmarked-item-mirrors). Rule `004` runs in the data pass and warns about a mirror without the stac-geoparquet columns. See [Item mirror columns](#item-mirror-columns). |
 
 `rashid_core.registry.CHECKS` provides the same list in machine-readable form. It maps each check ID to its description, highest possible severity, specification requirements, and validation pass. Checks without a manifest requirement record the reason in `spec_note`.
 
@@ -226,7 +245,7 @@ report = validate_data(graph, reader_factory=LocalOnlyReader)
 Two settings omit the data pass instead of limiting it:
 
 - `--no-data` skips the pass.
-- A `RulesConfig` that disables every rule from `PTL-DAT-001` through `PTL-DAT-023`, every rule from `PTL-DAT-025` through `PTL-DAT-027`, `PTL-DAT-030`, and every `PTL-ZAR` rule except `PTL-ZAR-003`, skips the pass. With `--deep-raster`, the list must also include `PTL-DAT-024`.
+- A `RulesConfig` that disables every rule from `PTL-DAT-001` through `PTL-DAT-023`, every rule from `PTL-DAT-025` through `PTL-DAT-027`, `PTL-DAT-030`, `PTL-MIR-004`, and every `PTL-ZAR` rule except `PTL-ZAR-003`, skips the pass. With `--deep-raster`, the list must also include `PTL-DAT-024`.
 
 If you disable only some data rules, the pass still runs and suppresses only those findings.
 

@@ -345,10 +345,19 @@ def _undocumented_table(root: Path) -> ValidationOptions:
 
 @breaks(ids.DAT_MIRROR)
 def _mirror_without_ids(root: Path) -> ValidationOptions:
+    return _mirror(root, None)
+
+
+@breaks(ids.MIR_LAYOUT)
+def _mirror_with_json_assets(root: Path) -> ValidationOptions:
+    return _mirror(root, ["a"], layout={"assets": pa.array(['{"data": {}}'])})
+
+
+def _mirror(root: Path, item_ids: list[str] | None, **columns: Any) -> ValidationOptions:
     directory = collection_of(root, "raster")
     mirror = {"href": "./items.parquet", "type": PARQUET_MEDIA_TYPE, "roles": ["collection-mirror"]}
     mutate_json(directory / "collection.json", lambda d: d["assets"].__setitem__("items", mirror))
-    assets.write_item_mirror(directory / "items.parquet", None)
+    assets.write_item_mirror(directory / "items.parquet", item_ids, **columns)
     seal(directory / "collection.json")
     return _LEAN
 

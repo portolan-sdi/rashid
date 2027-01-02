@@ -535,6 +535,13 @@ _PASS_CHECKS: tuple[CheckInfo, ...] = (
         stage="data",
     ),
     CheckInfo(
+        ids.MIR_LAYOUT,
+        "an item mirror stores the item fields in the stac-geoparquet columns",
+        Severity.WARNING,
+        ("PORTO-FMT-040",),
+        stage="data",
+    ),
+    CheckInfo(
         ids.ZAR_STORE_VERSION,
         "a Zarr store asset points at a readable Zarr v3 store",
         Severity.WARNING,

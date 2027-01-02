@@ -1,6 +1,6 @@
 """Item-mirror rules (spec: formats.md, Raster § Item mirror; PORTO-FMT-040, PORTO-FMT-041).
 
-Metadata only: the data pass (PTL-DAT-016) checks that the mirror's rows match the items.
+Metadata only: the data pass checks the mirror's rows (PTL-DAT-016) and its columns (PTL-MIR-004).
 """
 
 from __future__ import annotations
