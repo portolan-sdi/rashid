@@ -94,7 +94,7 @@ def class_object_errors(entry: Any) -> Iterator[tuple[str | None, str]]:
         value = entry[field]
         if _type_error(value, limits["type"]):
             yield field, f"is not a JSON {limits['type']}"
-        elif "pattern" in limits and not re.search(limits["pattern"], value):
+        elif "pattern" in limits and not re.search(_json.ecma_pattern(limits["pattern"]), value):
             yield field, f"does not match {limits['pattern']}"
         elif "minimum" in limits and value < limits["minimum"]:
             yield field, f"is below the minimum of {limits['minimum']}"

@@ -44,7 +44,8 @@ def decode_multihash(value: object) -> tuple[int, bytes] | None:
 
     None when ``value`` is not a hex string that decodes as a complete multihash.
     """
-    if not isinstance(value, str) or not value:
+    # fromhex skips white space, and a hex string has none.
+    if not isinstance(value, str) or not value.isalnum():
         return None
     try:
         raw = bytes.fromhex(value)

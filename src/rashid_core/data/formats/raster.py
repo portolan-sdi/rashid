@@ -241,7 +241,7 @@ def _length_defect(key: str, severity: Severity, detail: str) -> DataDefect:
     return DataDefect(DAT_COG, severity, f"asset '{key}' {detail}", key)
 
 
-_COLOR_HINT = re.compile(r"^[0-9A-Fa-f]{6}$")
+_COLOR_HINT = re.compile(r"[0-9A-Fa-f]{6}\Z")
 
 
 def _hinted_classes(key: str, asset: dict[str, Any]) -> Iterator[tuple[int | None, int, str, str]]:

@@ -58,7 +58,7 @@ def spec_commit() -> str | None:
 
 
 SCHEMA_URI_PATTERN = re.compile(
-    r"^https://schemas\.portolan-sdi\.org/portolan/v\d+\.\d+\.\d+/schema\.json$"
+    r"https://schemas\.portolan-sdi\.org/portolan/v\d+\.\d+\.\d+/schema\.json\Z"
 )
 
 
@@ -77,7 +77,7 @@ _REGISTRY_RESOURCE = "extension-registry.json"
 # Every registered URI pins a version: <base>/vX.Y.Z/schema.json. The base (host plus extension
 # path) identifies the extension across versions on either registry host.
 EXTENSION_URI_PATTERN = re.compile(
-    r"^(?P<base>https://\S+?)/(?P<version>v\d+\.\d+\.\d+)/schema\.json$"
+    r"(?P<base>https://\S+?)/(?P<version>v\d+\.\d+\.\d+)/schema\.json\Z"
 )
 
 

@@ -6,6 +6,8 @@ To refuse a BOM or non-UTF-8 bytes, decode as UTF-8 and pass a str, as ``Catalog
 from __future__ import annotations
 
 import json
+import re
+from functools import lru_cache
 from typing import Any
 
 from rashid_core import _trace
@@ -29,3 +31,12 @@ def loads_document(raw: bytes | str) -> tuple[Any, str | None]:
     except RecursionError:
         raise ValueError("the JSON has too many levels") from None
     return value, f"{next(iter(found))} is not valid JSON" if found else None
+
+
+_PATTERN_TOKEN = re.compile(r"\\.|\[(?:\\.|[^\]\\])*\]|\$", re.DOTALL)
+
+
+@lru_cache(maxsize=256)
+def ecma_pattern(pattern: str) -> str:
+    """A JSON Schema pattern for ``re``: in ECMA 262, ``$`` does not match before a last line break."""
+    return _PATTERN_TOKEN.sub(lambda token: r"\Z" if token[0] == "$" else token[0], pattern)

@@ -73,13 +73,17 @@ def validator_from_schema(schema: dict[str, Any], *, allow_network: bool = False
 
     Draft-07 is what the published schema declares. ``allow_network`` lets it fetch a ``$ref``.
     """
-    from jsonschema import Draft7Validator
     from referencing import Registry
 
-    from rashid_core._jsonschema import compile_rust, screened, specifications_rust_registry
+    from rashid_core._jsonschema import (
+        compile_python,
+        compile_rust,
+        screened,
+        specifications_rust_registry,
+    )
 
     return screened(
-        Draft7Validator(schema) if allow_network else Draft7Validator(schema, registry=Registry()),
+        compile_python(schema, None if allow_network else Registry(), draft7=True),
         compile_rust(schema, specifications_rust_registry(), draft7=True),
     )
 

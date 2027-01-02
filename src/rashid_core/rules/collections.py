@@ -20,7 +20,7 @@ _UNKNOWN = "unknown"
 
 # core.md, Collections: IDs SHOULD use lowercase letters, digits, hyphens, and underscores, and
 # start with a letter. A nested collection's ID is a POSIX path, so each segment is checked.
-_ID_SEGMENT = re.compile(r"^[a-z][a-z0-9_-]*$")
+_ID_SEGMENT = re.compile(r"[a-z][a-z0-9_-]*")
 
 # PORTO-CORE-071 binds a collection "holding multiple raster scenes": one stray file is a
 # leftover, and a lone COG is a collection-level asset by PORTO-CORE-072.
@@ -200,7 +200,7 @@ class CollectionIdRule(Rule):
         for node in graph.iter("collection"):
             if node.id is None:
                 continue  # the structural pass reports a missing id
-            if not all(_ID_SEGMENT.match(segment) for segment in node.id.split("/")):
+            if not all(_ID_SEGMENT.fullmatch(segment) for segment in node.id.split("/")):
                 yield self.finding(
                     node,
                     f"collection id '{node.id}' does not follow the naming convention"

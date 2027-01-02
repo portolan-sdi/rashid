@@ -13,6 +13,7 @@ from rashid_core._jsonschema import (
     SchemaError,
     SchemaPass,
     SchemaTarget,
+    compile_python,
     compile_rust,
     extension_registry,
     extension_rust_registry,
@@ -45,10 +46,8 @@ def _compile(schema: dict[str, Any]) -> Any:
 
     A hardcoded draft is the bug in https://github.com/stac-utils/stac-check/issues/159.
     """
-    from jsonschema.validators import validator_for
-
     return screened(
-        validator_for(schema)(schema, registry=extension_registry()),
+        compile_python(schema, extension_registry()),
         compile_rust(schema, extension_rust_registry()),
     )
 
