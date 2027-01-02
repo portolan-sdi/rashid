@@ -117,21 +117,25 @@
       "type": "array",
       "items": {
         "type": "object",
-        "required": ["what", "count", "reason", "names"],
+        "required": ["what", "count", "reason", "names", "total"],
         "properties": {
           "what": {
-            "description": "`assets` and `partition_globs`: their files were not read. `remote_assets` and `remote_partition_globs`: the same, for files on a host. `files`: local files that assets and links name. `directories`: the same, for assets that name a directory. `objects`: the STAC objects, which the STAC core schemas did not check. `extension_schemas`: the schemas of the extension versions that objects declare. `rules`: check ids.",
-            "enum": ["assets", "partition_globs", "remote_assets", "remote_partition_globs", "files", "directories", "objects", "extension_schemas", "rules"]
+            "description": "`collections`: their files and their hosting were not checked, as far as `passes` has `data` and `live`. `catalogs`: the live pass did not check their links. `collection_ids`: the ids that `--collection` gives and that no collection has. `assets` and `partition_globs`: their files were not read. `remote_assets` and `remote_partition_globs`: the same, for files on a host. `files`: local files that assets and links name. `directories`: the same, for assets that name a directory. `objects`: the STAC objects, which the STAC core schemas did not check. `extension_schemas`: the schemas of the extension versions that objects declare. `rules`: check ids.",
+            "enum": ["collections", "catalogs", "collection_ids", "assets", "partition_globs", "remote_assets", "remote_partition_globs", "files", "directories", "objects", "extension_schemas", "rules"]
           },
           "count": {"type": "integer", "minimum": 1},
           "reason": {
-            "description": "`no_data` and `local_scope`: the options `--no-data` and `--data-scope local`. `no_structural` and `no_extensions`: the options of these names. `gitignore`: git ignores the files, and the catalog directory does not have them. `pointer`: git-annex or DVC keeps them elsewhere. `sparse_checkout`: git tracks them, and the sparse checkout leaves them out. `absent`: the catalog directory does not have them. `directory`: the checks read only files. `disabled`: the configuration disables the rules, or each rule that reads files.",
-            "enum": ["no_data", "local_scope", "no_structural", "no_extensions", "gitignore", "pointer", "sparse_checkout", "absent", "directory", "disabled"]
+            "description": "`collection`: the option `--collection` names other collections. `not_found`: no collection has the id, and rashid could not read each file of the catalog. `no_data` and `local_scope`: the options `--no-data` and `--data-scope local`. `no_structural` and `no_extensions`: the options of these names. `gitignore`: git ignores the files, and the catalog directory does not have them. `pointer`: git-annex or DVC keeps them elsewhere. `sparse_checkout`: git tracks them, and the sparse checkout leaves them out. `absent`: the catalog directory does not have them. `directory`: the checks read only files. `disabled`: the configuration disables the rules, or each rule that reads files.",
+            "enum": ["collection", "not_found", "no_data", "local_scope", "no_structural", "no_extensions", "gitignore", "pointer", "sparse_checkout", "absent", "directory", "disabled"]
           },
           "names": {
-            "description": "Each rule id for `rules`; empty for the others.",
+            "description": "Each rule id for `rules` and each id for `collection_ids`; empty for the others.",
             "type": "array",
             "items": {"type": "string"}
+          },
+          "total": {
+            "description": "The number of collections in the catalog for `collections`; null for the others.",
+            "type": ["integer", "null"]
           }
         },
         "additionalProperties": false

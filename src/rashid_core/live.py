@@ -14,6 +14,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from http import HTTPStatus
 from itertools import chain, islice
+from pathlib import PurePosixPath
 from typing import Any, NamedTuple, Protocol
 
 from rashid_core import _store, _trace
@@ -35,6 +36,7 @@ from rashid_core._href import (
     is_https_href,
     live_host_href,
     location_key,
+    names_directory,
     normalize_live_base,
     off_https_reference,
     redirect_url,
@@ -439,7 +441,7 @@ def _assets_with_hrefs(graph: CatalogGraph) -> Iterator[tuple[Node, str, dict[st
 
     Sorted paths and asset keys make each host's first target, the probe representative, fixed.
     """
-    for node in graph.iter(*_LIVE_KINDS):
+    for node in graph.checked(*_LIVE_KINDS):
         if node.parse_error is not None:
             continue
         for _pointer, key, asset in sorted(assets_of(node), key=lambda entry: entry[1]):
@@ -484,7 +486,7 @@ def _targets_by_host(
             _Target(node=node, url=url, owned=base is not None, strict=strict, **fields)
         )
 
-    for node in graph.iter(*_LIVE_KINDS):
+    for node in graph.checked(*_LIVE_KINDS):
         if node.parse_error is not None:
             continue
         for _pointer, key, asset in sorted(assets_of(node), key=lambda entry: entry[1]):
@@ -522,7 +524,7 @@ def _targets_by_host(
 
 def _pmtiles_links(graph: CatalogGraph) -> Iterator[tuple[Node, int, str, object]]:
     """``rel: pmtiles`` links: a client reads their target in ranges (web-map-links)."""
-    for node in graph.iter(*_LIVE_KINDS):
+    for node in graph.checked(*_LIVE_KINDS):
         if node.parse_error is not None:
             continue
         for index, link in indexed_links_of(node):
@@ -545,7 +547,7 @@ def _unprobeable_assets(graph: CatalogGraph, base: str | None) -> list[str]:
     An alternate on another host than the base is skipped too. PMTiles links with a secret follow.
     """
     unprobeable = []
-    for node in graph.iter(*_LIVE_KINDS):
+    for node in graph.checked(*_LIVE_KINDS):
         if node.parse_error is not None:
             continue
         directory = str(graph.href_path(node).parent)
@@ -575,7 +577,7 @@ def _link_targets(graph: CatalogGraph, base: str, *, strict: bool = False) -> li
     The first link in path order stands for each URL, so a failure is reported once.
     """
     first: dict[str, _LinkTarget] = {}
-    for node in graph.iter(*_LINK_KINDS):
+    for node in graph.checked(*_LINK_KINDS):
         if node.parse_error is not None:
             continue
         for index, link in indexed_links_of(node):
@@ -1812,7 +1814,7 @@ def _check_served_types(
 def _external_links(graph: CatalogGraph, base: str) -> dict[str, list[_LinkTarget]]:
     """Links of ``_EXTERNAL_RELS`` to other https hosts by URL, one for each rel, in URL order."""
     found: dict[str, dict[object, _LinkTarget]] = {}
-    for node in graph.iter(*_LINK_KINDS):
+    for node in graph.checked(*_LINK_KINDS):
         if node.parse_error is not None:
             continue
         for index, link in indexed_links_of(node):
@@ -1900,17 +1902,39 @@ def _check_external_links(
     return findings, [groups[key] for key in sorted(groups)]
 
 
+def _store_directories(graph: CatalogGraph) -> Iterator[PurePosixPath]:
+    """The directory of each Zarr store that an asset names."""
+    for node in graph.iter("collection", "item"):
+        for _pointer, _key, asset in assets_of(node):
+            others = asset.get("alternate")
+            for place in (asset, *(others.values() if isinstance(others, dict) else ())):
+                href = place.get("href") if isinstance(place, dict) else None
+                path = graph.path_of(node, href) if isinstance(href, str) and href else None
+                if path is not None and is_zarr_store_asset(asset):
+                    yield path
+
+
 def _asked_guide_links(
     graph: CatalogGraph, base: str, probed: set[str]
 ) -> dict[str, dict[str, GuideLink]]:
     """The URLs to ask for each guide; the asset and link checks report the ``probed`` ones."""
-    declared = declared_paths(graph)
+    declared = answered = declared_paths(graph)
+    directories = set()
+    if graph.selected is not None:
+        # No check asks for a file of another collection, but a host need not answer for a directory.
+        answered = declared_paths(graph, graph.checked(*_LINK_KINDS))
+        directories = {up for path in declared.paths for up in path.parents}
+        directories |= {*declared.patterns, *_store_directories(graph)}
     asked: dict[str, dict[str, GuideLink]] = {}
-    for link in guide_links(graph):
+    for link in guide_links(graph, graph.checked("catalog", "collection")):
         url = _probe_url(graph, link.node, link.href, base)
         path = graph.local_path(link.node, link.href)
-        if url is None or path is None or is_declared(path, declared):
+        if url is None or path is None or is_declared(path, answered):
             continue  # The metadata pass reports a link that leaves the catalog.
+        if is_declared(path, declared) and (
+            path not in declared.paths or path in directories or names_directory(link.href)
+        ):
+            continue
         url = url.split("#")[0]
         if url not in probed:
             asked.setdefault(str(link.guide), {}).setdefault(url, link)
@@ -2331,7 +2355,7 @@ def _count_assets(
     coverage: LiveCoverage,
 ) -> None:
     """Add each declared asset to one field of ``coverage``, whichever of them share a URL."""
-    readable = (node for node in graph.iter(*_LIVE_KINDS) if node.parse_error is None)
+    readable = (node for node in graph.checked(*_LIVE_KINDS) if node.parse_error is None)
     coverage.not_probed += sum(len(assets_of(node)) for node in readable)
     for target in chain.from_iterable(by_host.values()):
         if not target.is_asset:

@@ -219,6 +219,10 @@ class CatalogGraph:
     absent: frozenset[PurePosixPath] = field(default=frozenset(), init=False)
     #: Each local file that an asset or a link names and that is not there; the runner fills it.
     absences: dict[PurePosixPath, Absence] = field(default_factory=dict, init=False)
+    #: The objects whose files and hosting the run checks; None means all.
+    selected: frozenset[PurePosixPath] | None = field(default=None, init=False)
+    #: The chosen ids that no collection has, in a catalog with a file that rashid could not read.
+    unmatched: tuple[str, ...] = field(default=(), init=False)
     #: Why git did not say which absent files it ignores.
     git_error: str | None = field(default=None, init=False)
     #: Whether the live pass of a crawl asks for the links of README.md and AGENTS.md.
@@ -493,6 +497,12 @@ class CatalogGraph:
             earlier = first.setdefault((value, *tree), node)
             if earlier is not node:
                 yield node, earlier
+
+    def checked(self, *kinds: Kind) -> Iterator[Node]:
+        """The nodes of :meth:`iter` whose files and hosting this run checks."""
+        for node in self.iter(*kinds):
+            if self.selected is None or node.path in self.selected:
+                yield node
 
     def file_exists(self, rel_path: PurePosixPath) -> bool:
         """True when the walk saw a file at this relative path."""

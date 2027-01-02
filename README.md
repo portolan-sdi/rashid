@@ -61,6 +61,12 @@ Use `--no-data` when you only need a metadata and structure result. Use `--data-
 rashid check path/to/catalog --data-scope local
 ```
 
+Use `--collection` to check the files of one collection after an edit. Repeat the option for more collections. The metadata checks still cover the whole catalog.
+
+```bash
+rashid check path/to/catalog --collection roads
+```
+
 ## Check a published catalog
 
 Give `rashid check` the URL of the root `catalog.json`, or of the directory that holds it.

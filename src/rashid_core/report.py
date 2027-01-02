@@ -117,13 +117,14 @@ class DataCoverage:
 class NotChecked:
     """Something that a run left out: how many of what, and the option or the fact behind it.
 
-    The report schema lists the values of ``what`` and ``reason``; ``names`` holds rule ids.
+    The report schema defines each field; ``names`` holds rule ids, ``total`` counts collections.
     """
 
     what: str
     count: int
     reason: str
     names: tuple[str, ...] = ()
+    total: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to a JSON-serializable dict."""

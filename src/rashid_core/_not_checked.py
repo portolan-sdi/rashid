@@ -45,6 +45,21 @@ def files_not_read(graph: CatalogGraph, scope: str | None, *, disabled: bool) ->
     return [left_out for left_out in found if left_out.count]
 
 
+def collections_not_read(graph: CatalogGraph, ran: Sequence[str]) -> list[NotChecked]:
+    """What the data and live passes left alone, because the caller chose other collections."""
+    if graph.selected is None or not {"data", "live"} & set(ran):
+        return []
+    catalogs = sum(1 for _ in graph.iter("catalog")) if "live" in ran else 0
+    total = sum(1 for _ in graph.iter("collection"))
+    left_out = total - sum(1 for _ in graph.checked("collection"))
+    found = [
+        NotChecked("collections", left_out, "collection", total=total),
+        NotChecked("catalogs", catalogs, "collection"),
+        NotChecked("collection_ids", len(graph.unmatched), "not_found", graph.unmatched),
+    ]
+    return [entry for entry in found if entry.count]
+
+
 def schemas_not_used(
     graph: CatalogGraph, *, structural: bool, extensions: bool
 ) -> list[NotChecked]:

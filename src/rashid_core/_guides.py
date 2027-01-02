@@ -9,7 +9,7 @@ import glob
 import html
 import posixpath
 import re
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from fnmatch import fnmatchcase
 from itertools import chain
 from pathlib import PurePosixPath
@@ -66,10 +66,10 @@ class Declared(NamedTuple):
     patterns: dict[PurePosixPath, set[str]]
 
 
-def guide_links(graph: CatalogGraph) -> Iterator[GuideLink]:
+def guide_links(graph: CatalogGraph, nodes: Iterable[Node] | None = None) -> Iterator[GuideLink]:
     """Each relative link of each guide, once per guide and target, with its first line."""
     read: set[PurePosixPath] = set()
-    for node in graph.iter("catalog", "collection"):
+    for node in graph.iter("catalog", "collection") if nodes is None else nodes:
         for name in _GUIDES:
             guide = node.path.with_name(name)
             if guide in read:
@@ -119,14 +119,14 @@ def _has_opening(prose: str, end: int) -> bool:
     return False
 
 
-def declared_paths(graph: CatalogGraph) -> Declared:
+def declared_paths(graph: CatalogGraph, nodes: Iterable[Node] | None = None) -> Declared:
     """Each asset and link path, and a pattern for each glob, with the directories above them.
 
     A git checkout can omit these files, and the link and asset rules answer for them.
     """
     paths: set[PurePosixPath] = set()
     patterns: dict[PurePosixPath, set[str]] = {}
-    for node in graph.iter("catalog", "collection", "item"):
+    for node in graph.iter("catalog", "collection", "item") if nodes is None else nodes:
         hrefs = [link.get("href") for _, link in indexed_links_of(node)]
         for _, _, asset in assets_of(node):
             named = asset.get("alternate")

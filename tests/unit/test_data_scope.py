@@ -538,6 +538,7 @@ def test_what_was_not_checked_does_not_change_the_result(catalog: CatalogBuilder
         "count": 2,
         "reason": "local_scope",
         "names": [],
+        "total": None,
     }
     assert report["passed"] is (report["error_count"] == 0)
     assert result.exit_code == (0 if report["passed"] else 1)

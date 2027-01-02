@@ -67,7 +67,7 @@ def validate_data(
     """
     unavailable: list[Finding] = []
     reader = (reader_factory or FilesystemHttpReader)(graph)
-    nodes = [node for node in graph.iter(*_DATA_KINDS) if node.parse_error is None]
+    nodes = [node for node in graph.checked(*_DATA_KINDS) if node.parse_error is None]
     if validator is None:
         try:
             validator = default_validator(graph, deep_raster=deep_raster)
