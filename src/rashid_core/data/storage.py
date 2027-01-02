@@ -7,7 +7,7 @@ import hashlib
 from collections.abc import Iterator
 from typing import Any
 
-from rashid_core import _trace
+from rashid_core import _store, _trace
 from rashid_core._href import is_absolute_href, shown_text
 from rashid_core._media import is_tiff_media_type
 from rashid_core._multihash import decode_multihash
@@ -74,13 +74,18 @@ def check_bytes(
         return _verify_checksum(key, decoded, algo, hasher) + _verify_format(key, expected, head)
 
     try:
-        head, count = _consume(stream, hasher)
+        head, count, doubt = _consume(stream, hasher)
     except OSError as exc:
         return [_unread(key, href, exc)]
 
     defects: list[DataDefect] = []
     defects.extend(_verify_checksum(key, decoded, algo, hasher))
+    if hasher is not None and not defects:
+        doubt = ""  # the digest proves that the fields describe these bytes
     defects.extend(_verify_size(key, declared_size, count))
+    if doubt and any(defect.severity is Severity.ERROR for defect in defects):
+        defects = [defect for defect in defects if defect.severity is not Severity.ERROR]
+        defects.append(_not_compared(key, doubt))
     if any(defect.severity is Severity.ERROR for defect in defects) and _is_local(
         node, href, reader
     ):
@@ -116,18 +121,19 @@ def _hasher_for(decoded: tuple[int, bytes] | None) -> tuple[str | None, Any]:
     return algo, hashlib.new(algo) if algo is not None else None
 
 
-def _consume(stream: Iterator[bytes], hasher: Any) -> tuple[bytes, int]:
-    """Read the whole object, returning its head and its byte count."""
-    head = b""
+def _consume(stream: Iterator[bytes], hasher: Any) -> tuple[bytes, int, str]:
+    """Read the whole object: its head, its byte count, and why the bytes may not be the file."""
+    head, doubt = b"", ""
     count = 0
     for chunk in stream:
+        doubt = chunk.why if isinstance(chunk, _store.Unsure) else doubt
         count += len(chunk)
         if len(head) < _HEAD_BYTES:
             head += chunk[: _HEAD_BYTES - len(head)]
         if hasher is not None:
             hasher.update(chunk)
     _trace.count("data.bytes_read", count)
-    return head, count
+    return head, count, doubt
 
 
 def _read_head(stream: Iterator[bytes]) -> bytes:
@@ -164,6 +170,15 @@ def _unread(key: str, href: str, exc: OSError) -> DataDefect:
         f"asset '{key}' bytes could not be read ({shown_text(str(exc), href)}); not verified",
         key,
     )
+
+
+def _not_compared(key: str, why: str) -> DataDefect:
+    """The fields can describe other bytes than the answer, so a difference proves nothing."""
+    message = (
+        f"asset '{key}' could not be compared with its file:size and file:checksum:"
+        f" the host {why}; not verified"
+    )
+    return DataDefect(DAT_CHECKSUM, Severity.INFO, message, key)
 
 
 def _verify_checksum(
