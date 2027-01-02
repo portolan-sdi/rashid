@@ -48,6 +48,17 @@ class LinkCoverage:
     not_checked: int = 0
 
 
+#: The hosting checks a live report states as run, sampled (some files stand for all), or not_run.
+HOSTING_CHECKS = (
+    "anonymous_access",
+    "range",
+    "cors",
+    "size",
+    "links",
+    "external_links",
+)
+
+
 @dataclass
 class LiveCoverage:
     """What the live pass learned about each declared asset; every asset counts in one of six.
@@ -64,6 +75,9 @@ class LiveCoverage:
     size_checked: int = 0
     range_checked: int = 0
     external_links: list[LinkCoverage] = field(default_factory=list)
+    base_url: str | None = None
+    checked_at: str | None = None  # RFC 3339, in UTC
+    checks: dict[str, str] = field(default_factory=lambda: dict.fromkeys(HOSTING_CHECKS, "not_run"))
 
     @property
     def declared(self) -> int:
@@ -75,7 +89,12 @@ class LiveCoverage:
         """Convert to a JSON-serializable dict."""
         counts = asdict(self)
         links = counts.pop("external_links")
-        return {"assets": {"declared": self.declared, **counts}, "external_links": links}
+        hosting = {name: counts.pop(name) for name in ("base_url", "checked_at", "checks")}
+        return {
+            "hosting": hosting,
+            "assets": {"declared": self.declared, **counts},
+            "external_links": links,
+        }
 
 
 # The JSON Schema of Report.to_dict(), shipped at _schemas/report/<version>/.

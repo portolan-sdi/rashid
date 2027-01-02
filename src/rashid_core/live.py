@@ -11,6 +11,7 @@ from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from http import HTTPStatus
 from itertools import chain, islice
 from typing import Any, NamedTuple, Protocol
@@ -163,6 +164,10 @@ class ProbeResponse:
         if self.unreachable():
             return "unreachable"
         return "served" if _store.is_success(self.status) else "other"
+
+    def settled(self) -> bool:
+        """Whether the host said what it has at the URL, and did not lead elsewhere or fail."""
+        return not (self.unreachable() or self.stopped is not None or self.off_https() is not None)
 
     def no_answer(self) -> bool:
         """Whether the file did not answer: it is missing, unreachable, or behind a bad redirect."""
@@ -911,6 +916,9 @@ class _HeadCache:
         self.unanswered: set[str] = set()  # URLs of which one request got no answer
         self.compared: set[int] = set()  # ids of the targets whose HEAD length was judged
         self.range_judged: set[str] = set()  # URLs whose ranged GET was judged
+        self.cors_judged = False
+        self.answered = False  # a GET without a login got an answer about a file
+        self.links = (0, 0)  # the link targets with a status, and all of them
         self.denied: dict[str, dict[tuple[int, str], _Denied]] = {}  # host -> (status, who said it)
 
     def deny(self, target: _Target, answer: ProbeResponse, *, ranged: bool = False) -> None:
@@ -1035,6 +1043,8 @@ def _check_heads(
             )
             break
         unanswered = _unanswered(target, response, "HEAD")
+        stopped = unanswered is not None and unanswered.rule_id == LIV_CORS_ORIGIN
+        heads.cors_judged = heads.cors_judged or stopped
         if response.access_denied():
             heads.deny(target, response)
         elif unanswered is None:
@@ -1077,7 +1087,9 @@ def _probe_host(host: str, rep: _Target, prober: Prober, heads: _HeadCache) -> _
         message = f"live probes against host '{host}' failed: {_reason(exc)}"
         return rep.unreachable(message)
     heads.ranged[rep.url] = ranged
+    heads.answered = heads.answered or ranged.settled()
     unanswered = _unranged(rep, ranged)
+    heads.cors_judged = heads.cors_judged or any(f.rule_id == LIV_CORS_ORIGIN for f in unanswered)
     preflighted = _preflight(rep, prober) if rep.partial_read and not unanswered else None
     return _HostProbe(ranged, preflighted, unanswered)
 
@@ -1101,9 +1113,11 @@ def _check_server(
     if ranged.access_denied():
         heads.deny(rep, ranged, ranged=True)
         findings = _check_reads(rep, ranged.redirects)
+        heads.cors_judged = heads.cors_judged or bool(findings)
     else:
         heads.range_judged.update([rep.url] if rep.partial_read else [])
         findings = _check_range(rep, ranged) if rep.partial_read else []
+        heads.cors_judged = True
         cors = _check_cors(rep, ranged)
         if all(finding.rule_id != LIV_CORS_ORIGIN for finding in cors):
             cors.extend(_check_head_cors(rep, prober, heads))
@@ -1111,6 +1125,7 @@ def _check_server(
     if isinstance(probed.preflighted, Finding):
         findings.append(probed.preflighted)
     elif probed.preflighted is not None:
+        heads.cors_judged = True
         findings.extend(
             _check_preflight(rep, probed.preflighted) or _check_hop_preflights(rep, ranged, prober)
         )
@@ -1233,7 +1248,7 @@ def _check_links(
         return []
     heads.prefetch(host, [target.url for target in targets])
     findings: list[Finding] = []
-    for target in targets:
+    for index, target in enumerate(targets, start=1):
         status = heads.status(target.url)
         if status is None:
             findings.append(
@@ -1244,6 +1259,7 @@ def _check_links(
                 )
             )
             break
+        heads.links = (index, len(targets))
         if _store.is_success(status):
             continue
         held = heads.response(target.url)
@@ -1466,7 +1482,7 @@ def _dead_store(node: Node, detail: str, *, strict: bool) -> list[Finding]:
 
 
 def _check_zarr_cors(
-    stores: list[tuple[Node, str, str]], prober: Prober, strict_host: str | None
+    stores: list[tuple[Node, str, str]], heads: _HeadCache, strict_host: str | None
 ) -> list[Finding]:
     """PTL-ZAR-003: each Zarr store's host permits a cross-origin metadata read.
 
@@ -1484,7 +1500,8 @@ def _check_zarr_cors(
         named = containment_href(url)
         _trace.count("live.zarr_probes")
         try:
-            response = prober.get_range(url)
+            response = heads.prober.get_range(url)
+            heads.answered = heads.answered or response.settled()
         except Exception as exc:  # an unreachable host is reported once
             failed[host] = exc
             detail = f"the Zarr metadata {named} did not answer"
@@ -1520,6 +1537,7 @@ def _check_zarr_cors(
                 )
             )
             continue
+        heads.cors_judged = True
         block = block or _cors_block((response,))
         if block is None:
             continue
@@ -1641,9 +1659,15 @@ _NO_BASE_STRICT = Finding(
 )
 
 
+def _answers(url: str, heads: _HeadCache) -> list[ProbeResponse]:
+    """What the host answered about the file itself: to its HEAD and to its ranged GETs."""
+    held = (heads.response(url), heads.ranged.get(url))
+    return [answer for answer in held if answer is not None]
+
+
 def _outcome(url: str, heads: _HeadCache) -> str:
     """The :class:`LiveCoverage` field for a probed URL; a failed request outweighs a served file."""
-    answers = [a for a in (heads.response(url), heads.ranged.get(url)) if a is not None]
+    answers = _answers(url, heads)
     outcomes = [answer.outcome() for answer in answers]
     if url in heads.unanswered or not answers:  # or the host failed before this URL had its turn
         outcomes.append("unreachable")
@@ -1699,7 +1723,41 @@ def validate_live(  # noqa: PLR0913 - one argument for each setting of the live 
         vars(coverage).update(vars(LiveCoverage()))  # the counts of an earlier run go
         coverage.external_links.extend(external)
         _count_assets(graph, by_host, heads, coverage)
+        coverage.base_url = base
+        coverage.checked_at = datetime.now(UTC).isoformat(timespec="seconds")
+        coverage.checks.update(_checks_run(coverage, by_host, heads))
     return findings
+
+
+def _extent(checked: int, eligible: int) -> str | None:
+    """How much of what a check applies to it covered."""
+    if not checked:
+        return None
+    return "run" if checked >= eligible else "sampled"
+
+
+def _checks_run(
+    coverage: LiveCoverage, by_host: dict[str, list[_Target]], heads: _HeadCache
+) -> dict[str, str]:
+    """Each hosting check that judged at least one file: on every such file, or on a sample."""
+    targets = list(chain.from_iterable(by_host.values()))
+    settled = heads.answered or any(heads.denied.values())
+    settled = settled or any(a.settled() for t in targets for a in _answers(t.url, heads))
+    assets = [_answers(t.url, heads) for t in targets if t.is_asset]
+    anonymous = sum(any(a.settled() for a in answers) for answers in assets)
+    sized = sum(t.is_asset and t.partial_read and t.declared_size is not None for t in targets)
+    skipped = sum(group.not_checked for group in coverage.external_links)
+    outcomes = ("served", "absent", "denied", "unreachable", "other")
+    external = sum(getattr(g, name) for g in coverage.external_links for name in outcomes)
+    status = {
+        "anonymous_access": _extent(anonymous, len(assets)) or ("sampled" if settled else None),
+        "range": "sampled" if heads.range_judged else None,
+        "cors": "sampled" if heads.cors_judged else None,
+        "size": _extent(coverage.size_checked, sized),
+        "links": _extent(*heads.links),
+        "external_links": _extent(external, external + skipped),
+    }
+    return {name: value for name, value in status.items() if value is not None}
 
 
 def _probe_all(
@@ -1734,7 +1792,7 @@ def _probe_all(
         f.severity is Severity.WARNING and f.rule_id != LIV_UNAVAILABLE for f in findings
     ):
         findings.append(_NO_BASE_NOTE)
-    findings.extend(_check_zarr_cors(stores, heads.prober, strict_host))
+    findings.extend(_check_zarr_cors(stores, heads, strict_host))
     if base is not None:
         base_host = href_host(base)
         links = _link_targets(graph, base, strict=strict)

@@ -109,6 +109,7 @@ def test_one_run_asks_a_limited_number_of_urls() -> None:
     assert len(web.sent) == _MAX_EXTERNAL_LINKS
     (group,) = coverage.external_links
     assert (group.served, group.not_checked) == (_MAX_EXTERNAL_LINKS, extra)
+    assert coverage.checks["external_links"] == "sampled"
 
 
 def test_a_url_with_two_relations_is_asked_once() -> None:
@@ -118,6 +119,7 @@ def test_a_url_with_two_relations_is_asked_once() -> None:
     assert web.sent == [("HEAD", href), ("GET", href)]
     assert [(g.rel, g.absent) for g in coverage.external_links] == [("license", 1), ("via", 1)]
     assert len(findings) == 2
+    assert coverage.checks["external_links"] == "run"
 
 
 @pytest.mark.parametrize("status", [429, 503, _FAILS])

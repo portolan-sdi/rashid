@@ -101,8 +101,37 @@
     "live": {
       "description": "What the live pass covered, present when that pass ran.",
       "type": "object",
-      "required": ["assets", "external_links"],
+      "required": ["hosting", "assets", "external_links"],
       "properties": {
+        "hosting": {
+          "type": "object",
+          "required": ["base_url", "checked_at", "checks"],
+          "properties": {
+            "base_url": {
+              "description": "The URL the catalog is published under, or null when it is not known.",
+              "type": ["string", "null"]
+            },
+            "checked_at": {
+              "description": "When the pass ended, with its time zone, or null when it is not known.",
+              "type": ["string", "null"],
+              "format": "date-time"
+            },
+            "checks": {
+              "description": "`run` covers every file the check applies to, and `sampled` some of them, such as one on each host. `not_run` means that no file was checked.",
+              "type": "object",
+              "required": [
+                "anonymous_access",
+                "range",
+                "cors",
+                "size",
+                "links",
+                "external_links"
+              ],
+              "additionalProperties": {"enum": ["run", "sampled", "not_run"]}
+            }
+          },
+          "additionalProperties": false
+        },
         "assets": {
           "description": "Counts of assets. `served`, `absent`, `denied`, `unreachable`, `other`, and `not_probed` add up to `declared`.",
           "type": "object",

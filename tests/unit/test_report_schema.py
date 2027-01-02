@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta
 from importlib import resources
 from typing import Any
 
@@ -12,7 +13,14 @@ from jsonschema import Draft202012Validator
 
 from rashid_core import ValidationOptions, _profile, validate
 from rashid_core.cli import main
-from rashid_core.report import REPORT_SCHEMA_URI, REPORT_VERSION, LinkCoverage, LiveCoverage, Report
+from rashid_core.report import (
+    HOSTING_CHECKS,
+    REPORT_SCHEMA_URI,
+    REPORT_VERSION,
+    LinkCoverage,
+    LiveCoverage,
+    Report,
+)
 from tests.conftest import PORTOLAN_URI, CatalogBuilder, default_asset, mutate_json
 
 pytestmark = pytest.mark.unit
@@ -64,6 +72,11 @@ def test_a_live_report_states_its_coverage(catalog: CatalogBuilder) -> None:
     report = _cli_report(["check", "--json", "--no-data", "--live", root])
     Draft202012Validator(_schema()).validate(report)
     assert report["live"]["assets"]["declared"] == report["live"]["assets"]["not_probed"] == 1
+
+    hosting = report["live"]["hosting"]
+    assert datetime.fromisoformat(hosting["checked_at"]).utcoffset() == timedelta(0)
+    assert hosting["base_url"] is None
+    assert hosting["checks"] == dict.fromkeys(HOSTING_CHECKS, "not_run")
 
     text = CliRunner().invoke(main, ["check", "--no-data", "--live", root]).output
     assert "Live: 1 asset(s) declared: 1 not probed." in text

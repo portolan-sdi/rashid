@@ -306,6 +306,9 @@ def test_every_declared_asset_is_counted_once(
         graph = CatalogGraph.load(catalog.write())
         validate_live(graph, _Mortal(files), base_url=_BASE, coverage=coverage)
 
+    checks = coverage.checks
+    assert (checks["size"] != "not_run") is (coverage.size_checked > 0)
+    assert (checks["range"] == "sampled") is (coverage.range_checked > 0)
     assert coverage.declared == len(declared)
     assert coverage.not_probed == elsewhere
     assert coverage.size_checked <= len(declared) - elsewhere
@@ -354,6 +357,25 @@ def test_the_worst_settled_answer_decides_the_count(
     assert (getattr(coverage, outcome), coverage.declared) == (1, 1)
 
 
+def test_each_check_that_judged_a_file_says_so() -> None:
+    url = f"{_BASE}0.bin"
+    served = _Served(partial_read=True, declared=1, status=200, length=1)
+    coverage = LiveCoverage()
+    validate_live(
+        _graph({"a": _declare(served, url)}),
+        _Host({url: served}),
+        base_url=_BASE,
+        coverage=coverage,
+    )
+    assert {name for name, status in coverage.checks.items() if status == "run"} >= {
+        "anonymous_access",
+        "size",
+        "links",
+    }
+    assert (coverage.checks["range"], coverage.checks["cors"]) == ("sampled", "sampled")
+    assert coverage.checks["external_links"] == "not_run"
+
+
 def test_a_denied_head_outweighs_a_get_that_drops() -> None:
     """The denied file stands in for the missing one, so it is asked for a range too."""
 
@@ -387,6 +409,52 @@ def test_one_file_settles_whether_the_host_serves_ranges(second: int) -> None:
     assert coverage.range_checked == 1
 
 
+@pytest.mark.parametrize(("get", "anonymous"), [(206, "run"), (503, "run"), (None, "not_run")])
+def test_one_settled_answer_checks_the_access_without_a_login(
+    get: int | None, anonymous: str
+) -> None:
+    """A HEAD that the host answers settles it, whatever the ranged GET gives."""
+    url = f"{_BASE}0.bin"
+    status = 503 if get is None else 200
+    served = _Served(partial_read=True, declared=1, status=status, length=1, get=get or 503)
+    coverage = LiveCoverage()
+    graph = _graph({"a": _declare(served, url)})
+    validate_live(graph, _Host({url: served}), base_url=_BASE, coverage=coverage)
+    assert coverage.checks["anonymous_access"] == anonymous
+
+
+@pytest.mark.parametrize(
+    ("status", "allowed", "cors"),
+    [(206, True, "sampled"), (206, False, "sampled"), (404, True, "not_run")],
+)
+def test_a_zarr_store_counts_as_a_cors_check_when_it_settles_one(
+    status: int, allowed: bool, cors: str
+) -> None:
+    class _Store(_Host):
+        def get_range(self, url: str) -> ProbeResponse:
+            return ProbeResponse(status, _GOOD if allowed else {})
+
+    store = {"href": f"{_BASE}x.zarr", "type": "application/vnd.zarr; version=3"}
+    coverage = LiveCoverage()
+    validate_live(_graph({"z": {**store, "roles": ["data"]}}), _Store({}), coverage=coverage)
+    assert coverage.checks["cors"] == cors
+
+
+@pytest.mark.parametrize(("allowed", "cors"), [(True, "not_run"), (False, "sampled")])
+def test_a_redirect_that_blocks_a_denied_file_is_a_cors_check(allowed: bool, cors: str) -> None:
+    class _Moved(_Host):
+        def get_range(self, url: str) -> ProbeResponse:
+            hop = ProbeResponse(302, _GOOD if allowed else {}, url=url)
+            return ProbeResponse(403, {}, url=f"{url}2", redirects=(hop,))
+
+    url = f"{_BASE}0.png"
+    served = _Served(partial_read=False, declared=None, status=403, length=1)
+    coverage = LiveCoverage()
+    graph = _graph({"a": _declare(served, url)})
+    validate_live(graph, _Moved({url: served}), base_url=_BASE, coverage=coverage)
+    assert coverage.checks["cors"] == cors
+
+
 def test_a_second_run_leaves_no_count_of_the_first() -> None:
     url = f"{_BASE}x"
     served = _Served(partial_read=True, declared=9, status=200, length=9)
@@ -396,7 +464,52 @@ def test_a_second_run_leaves_no_count_of_the_first() -> None:
     assert (coverage.served, coverage.size_checked, coverage.declared) == (1, 1, 1)
 
     validate_live(_graph({}), _Host({}), coverage=coverage)
-    assert coverage == LiveCoverage()
+    assert replace(coverage, checked_at=None) == LiveCoverage()
+
+
+@pytest.mark.parametrize(
+    ("status", "anonymous"), [(503, "not_run"), (302, "not_run"), (403, "sampled")]
+)
+@pytest.mark.parametrize("store", [False, True])
+def test_only_a_settled_answer_checks_the_access_without_a_login(
+    status: int, anonymous: str, store: bool
+) -> None:
+    """A redirect that blocks a browser says nothing about the file behind it."""
+    url = f"{_BASE}0.zarr" if store else f"{_BASE}0.png"
+
+    class _Moved(_Host):
+        def get_range(self, url: str) -> ProbeResponse:
+            hop = ProbeResponse(302, {}, url=url)
+            away = {"location": "http://pub.example/x"}
+            return ProbeResponse(status, away, url=f"{url}2", redirects=(hop,))
+
+    served = _Served(partial_read=False, declared=None, status=503, length=1)
+    asset = _declare(served, url)
+    if store:
+        asset["type"] = "application/vnd.zarr; version=3"
+    coverage = LiveCoverage()
+    validate_live(_graph({"a": asset}), _Moved({url: served}), coverage=coverage)
+    settled = anonymous if store or status != 403 else "run"
+    assert coverage.checks["anonymous_access"] == settled
+
+
+def test_a_head_of_a_pmtiles_link_settles_the_access_and_a_stopped_one_the_policy() -> None:
+    url = f"{_BASE}x"
+    with TemporaryDirectory() as tmp:
+        catalog = CatalogBuilder(Path(tmp))
+        catalog.collection("roads", assets={}, links=[{"rel": "pmtiles", "href": url}])
+        graph = CatalogGraph.load(catalog.write())
+    served = _Served(partial_read=True, declared=None, status=200, length=1, get=503)
+    coverage = LiveCoverage()
+    validate_live(graph, _Host({url: served}), coverage=coverage)
+    assert coverage.checks["anonymous_access"] == "sampled"
+
+    class _Stopped(_Host):
+        def head(self, url: str) -> ProbeResponse:
+            return ProbeResponse(302, _GOOD, stopped="the redirect names a URL with credentials")
+
+    validate_live(graph, _Stopped({url: served}), coverage=coverage)
+    assert (coverage.checks["cors"], coverage.checks["anonymous_access"]) == ("sampled", "not_run")
 
 
 def test_a_size_of_true_is_no_size_to_compare() -> None:
