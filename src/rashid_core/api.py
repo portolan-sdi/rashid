@@ -76,7 +76,7 @@ from rashid_core.config import RulesConfig
 from rashid_core.data.reader import LocalOnlyReader
 from rashid_core.model import Finding, Severity
 from rashid_core.registry import CHECKS, CheckInfo, describe
-from rashid_core.report import LiveCoverage, Report
+from rashid_core.report import DataCoverage, LiveCoverage, Report
 from rashid_core.runner import ValidationOptions, validate
 
 __all__ = [
@@ -86,6 +86,7 @@ __all__ = [
     "STRUCTURAL_RELS",
     "CatalogGraph",
     "CheckInfo",
+    "DataCoverage",
     "ExpectedLink",
     "Finding",
     "LiveCoverage",

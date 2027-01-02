@@ -18,6 +18,7 @@ from rashid_core.config import RulesConfig
 from rashid_core.data import ReaderFactory as DataReaderFactory
 from rashid_core.data import Validator as DataValidator
 from rashid_core.data import validate_data
+from rashid_core.data.reader import FilesystemHttpReader, LocalOnlyReader
 from rashid_core.extensions import validate_extensions
 from rashid_core.ids import DAT_RASTER_BASE, GEN_MISSING_ROOT, GEN_PARTIAL_TREE, GEN_UNPARSEABLE
 from rashid_core.live import Prober as LiveProber
@@ -31,7 +32,7 @@ from rashid_core.remote import (
     FetchError,
     crawl,
 )
-from rashid_core.report import LiveCoverage, Report
+from rashid_core.report import DataCoverage, LiveCoverage, Report
 from rashid_core.rule import Rule
 from rashid_core.schema import validate_schema
 from rashid_core.structural import validate_structural
@@ -85,6 +86,16 @@ class ValidationOptions:
     fetcher: Fetcher | None = None
     #: The most documents a crawl of a catalog URL fetches.
     max_documents: int = DEFAULT_MAX_DOCUMENTS
+
+
+def _data_coverage(graph: CatalogGraph, options: ValidationOptions) -> DataCoverage:
+    """What the data pass could read; only rashid's own readers and validator make that known."""
+    factory = options.data_reader_factory
+    if options.data_validator is None and factory is LocalOnlyReader:
+        return DataCoverage("local", *LocalOnlyReader(graph).count_unread())
+    if options.data_validator is None and (factory is None or factory is FilesystemHttpReader):
+        return DataCoverage("all", 0)
+    return DataCoverage(None)
 
 
 def _optional_passes(
@@ -435,4 +446,5 @@ def _validate_graph(
         declared_profile=declared[0] if len(declared) == 1 else None,
         passes=("metadata", *ran),
         live=coverage if "live" in ran else None,
+        data=_data_coverage(graph, options) if "data" in ran else DataCoverage(),
     )

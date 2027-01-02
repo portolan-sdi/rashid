@@ -99,6 +99,22 @@ class LiveCoverage:
         }
 
 
+@dataclass
+class DataCoverage:
+    """Which files the data pass could read: ``all``, ``local``, or ``none`` when it did not run.
+
+    With a caller's own reader or validator both fields are None, as rashid does not know.
+    """
+
+    scope: str | None = "none"
+    unread_remote_assets: int | None = None
+    unread_globs: int = 0  # bucket globs, for the text report; their files are not counted
+
+    def to_dict(self) -> dict[str, Any]:
+        """Convert to a JSON-serializable dict."""
+        return {"scope": self.scope, "unread_remote_assets": self.unread_remote_assets}
+
+
 # The JSON Schema of Report.to_dict(), shipped at _schemas/report/<version>/.
 REPORT_VERSION = "1.1.0"
 REPORT_SCHEMA_URI = f"https://schemas.portolan-sdi.org/rashid/report/v{REPORT_VERSION}/schema.json"
@@ -119,6 +135,7 @@ class Report:
     declared_profile: str | None = None
     passes: tuple[str, ...] = ()
     live: LiveCoverage | None = None
+    data: DataCoverage = field(default_factory=DataCoverage)
 
     @property
     def passed(self) -> bool:
@@ -192,6 +209,7 @@ class Report:
                 },
                 "by_rule": [s.to_dict() for s in self.by_rule()],
             },
+            "data": self.data.to_dict(),
             **({} if self.live is None else {"live": self.live.to_dict()}),
             "findings": [f.to_dict() for f in self.findings],
         }

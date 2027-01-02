@@ -5,7 +5,9 @@ In local scope the remote read is a sentinel that fails the test, so zero remote
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -14,13 +16,14 @@ from click.testing import CliRunner
 
 import rashid_core.cli as cli_mod
 import rashid_core.data.reader as reader_mod
-from rashid_core import ValidationOptions, _store
+from rashid_core import DataCoverage, Finding, RulesConfig, Severity, ValidationOptions, _store
 from rashid_core.catalog import CatalogGraph, Node
 from rashid_core.cli import main
 from rashid_core.data import Validator, validate_data
 from rashid_core.data._results import DataDefect
 from rashid_core.data.reader import AssetReader, FilesystemHttpReader, LocalOnlyReader, Locator
-from rashid_core.report import Report
+from rashid_core.registry import check_ids
+from rashid_core.report import LiveCoverage, Report
 from rashid_core.runner import validate
 from tests.conftest import VALID_MULTIHASH, CatalogBuilder
 
@@ -299,3 +302,114 @@ def test_cli_rejects_an_unknown_scope(catalog: CatalogBuilder) -> None:
     result = CliRunner().invoke(main, ["check", "--data-scope", "mirror", str(root)])
 
     assert result.exit_code == 2
+
+
+# --- what the report says about files that were left out --------------------
+
+_UNVERIFIED = "so their sizes, checksums, and formats are not verified"
+_SIZES = "COG, Parquet, PMTiles, and COPC assets on the publish host"
+_ADD_LIVE = f"{_UNVERIFIED}. Add --live to compare the sizes of {_SIZES} without a download."
+_WITH_LIVE = f"{_UNVERIFIED}, except the sizes that --live compares: those of {_SIZES}."
+_NO_DATA = "Not checked: --no-data skipped the files, "
+_LOCAL = "Not checked: 2 remote asset(s) were not read, "
+_GLOBS = "the files of 1 remote partition:glob value(s)"
+
+
+@pytest.mark.parametrize("live", [True, False])
+@pytest.mark.parametrize(
+    ("data", "line"),
+    [
+        (DataCoverage(), _NO_DATA),
+        (DataCoverage("local", 2), _LOCAL),
+        (
+            DataCoverage("local", 2, 1),
+            f"Not checked: 2 remote asset(s) and {_GLOBS} were not read, ",
+        ),
+        (DataCoverage("local", 0, 1), f"Not checked: {_GLOBS} were not read, "),
+        (DataCoverage("local", 0), None),
+        (DataCoverage("all", 0), None),
+    ],
+)
+def test_the_text_report_says_what_was_not_checked(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    data: DataCoverage,
+    line: str | None,
+    live: bool,
+) -> None:
+    coverage = LiveCoverage() if live else None
+    for findings in ([], [Finding("PTL-AST-003", Severity.INFO, "x", "catalog.json")]):
+        report = Report(findings, 2, passes=("metadata",), live=coverage, data=data)
+        monkeypatch.setattr(cli_mod, "validate", lambda *_args, found=report, **_options: found)
+        lines = CliRunner().invoke(main, ["check", str(tmp_path)]).output.splitlines()
+        shown = [text for text in lines if text.startswith("Not checked:")]
+        assert shown == ([] if line is None else [line + (_WITH_LIVE if live else _ADD_LIVE)])
+        if shown:
+            above = lines[lines.index(shown[0]) - 1]
+            assert above.startswith("0 error(s)" if findings else "OK: 2 files checked")
+
+
+def test_a_catalog_that_rashid_cannot_read_gets_no_line(tmp_path: Path) -> None:
+    result = CliRunner().invoke(main, ["check", "--no-data", str(tmp_path)])
+    assert "PTL-GEN-000" in result.output
+    assert "Not checked:" not in result.output
+
+
+def _with_remote_data(catalog: CatalogBuilder) -> Path:
+    """Two remote assets, one of them in a bucket, a local file, and two partition globs."""
+    hosted = {"roles": ["data"], "type": "text/csv"}
+    assets = {
+        "https": {**hosted, "href": "https://example.com/a.csv"},
+        "bucket": {
+            **hosted,
+            "href": "s3://bucket/b.csv",
+            "alternate": {"https": {"href": "https://example.com/b.csv"}},
+        },
+        "local": {**hosted, "href": "./local.csv"},
+    }
+    catalog.collection("roads", assets=assets, **{"partition:glob": "s3://bucket/data/*.parquet"})
+    catalog.collection("rivers", assets={}, **{"partition:glob": "./data/*.parquet"})
+    return catalog.write()
+
+
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ({"data": False}, DataCoverage("none", None)),
+        ({"data_reader_factory": LocalOnlyReader}, DataCoverage("local", 2, 1)),
+        ({"data_validator": lambda _node, _reader: []}, DataCoverage(None, None)),
+        ({"data_reader_factory": partial(LocalOnlyReader)}, DataCoverage(None, None)),
+        (
+            {"data_validator": lambda _n, _r: [], "data_reader_factory": LocalOnlyReader},
+            DataCoverage(None, None),
+        ),
+    ],
+)
+def test_the_report_states_the_scope_that_is_known(
+    catalog: CatalogBuilder, options: dict[str, Any], expected: DataCoverage
+) -> None:
+    report = validate(_with_remote_data(catalog), options=ValidationOptions(**options))
+    assert report.data == expected
+
+
+def test_a_full_run_left_nothing_unread(catalog: CatalogBuilder) -> None:
+    catalog.collection("roads")
+    root = catalog.write()
+    assert validate(root).data == DataCoverage("all", 0)
+    disabled = RulesConfig(disabled=check_ids("data"))
+    assert validate(root, options=ValidationOptions(config=disabled)).data == DataCoverage()
+
+
+def test_what_was_not_checked_does_not_change_the_result(catalog: CatalogBuilder) -> None:
+    root = str(_with_remote_data(catalog))
+    result = CliRunner().invoke(main, ["check", "--json", "--data-scope", "local", root])
+    report = json.loads(result.stdout)
+    assert report["data"] == {"scope": "local", "unread_remote_assets": 2}
+    assert report["passed"] is (report["error_count"] == 0)
+    assert result.exit_code == (0 if report["passed"] else 1)
+
+
+def test_help_gives_the_reason_for_no_partial_check() -> None:
+    text = " ".join(CliRunner().invoke(main, ["check", "--help"]).output.split())
+    assert "There is no partial check, because a checksum needs every byte of the file." in text
+    assert "use local with --live" in text

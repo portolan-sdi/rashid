@@ -7,12 +7,21 @@ from __future__ import annotations
 
 import io
 from collections.abc import Iterator
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
 from rashid_core import _store
-from rashid_core._href import href_suffix, is_absolute_href, is_https_href, request_target, wire_url
+from rashid_core._href import (
+    bucket_glob,
+    href_suffix,
+    is_absolute_href,
+    is_https_href,
+    request_target,
+    wire_url,
+)
+from rashid_core._stac import asset_refers_to_self, assets_of, read_target
 from rashid_core.catalog import CatalogGraph, Node
 
 _CHUNK = 1 << 16  # 64 KiB
@@ -108,6 +117,7 @@ class LocalOnlyReader:
     """
 
     def __init__(self, graph: CatalogGraph) -> None:
+        self._graph = graph
         self._inner = FilesystemHttpReader(graph)
 
     def locate(self, node: Node, href: str) -> Locator | None:
@@ -120,6 +130,21 @@ class LocalOnlyReader:
         if self.locate(node, href) is None:
             return None
         return self._inner.stream(node, href)
+
+    def count_unread(self) -> tuple[int, int]:
+        """The remote assets and the bucket globs that this reader leaves unread, with no request."""
+        assets = globs = 0
+        for node in self._graph.iter("collection", "item"):
+            glob = node.data.get("partition:glob")
+            globs += isinstance(glob, str) and bucket_glob(glob) is not None
+            for _pointer, _key, asset in assets_of(node):
+                href = read_target(asset)
+                if href is None or asset_refers_to_self(node, href, self._graph):
+                    continue
+                with suppress(Exception):  # a URL that cannot be read, which other checks report
+                    located = self._inner.locate(node, href)
+                    assets += located is not None and located.is_remote
+        return assets, globs
 
 
 def _file_stream(path: Path) -> Iterator[bytes]:

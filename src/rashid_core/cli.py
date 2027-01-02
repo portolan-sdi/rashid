@@ -218,14 +218,18 @@ def _publish_base(_ctx: click.Context, _param: click.Parameter, value: str | Non
     "data",
     default=True,
     help="Verify asset bytes: checksum, size, format, extent (reads every asset; "
-    "network for remote hrefs). On by default; --no-data skips.",
+    "network for remote hrefs). On by default; --no-data skips. There is no partial check, "
+    "because a checksum needs every byte of the file. Check files before you upload them.",
 )
 @click.option(
     "--data-scope",
     type=click.Choice(["all", "local"]),
     default="all",
     help="Which assets the byte checks may read: all (default), or local to check only "
-    "the assets inside the catalog tree, leaving assets hosted elsewhere unread.",
+    "the assets inside the catalog tree, leaving assets hosted elsewhere unread. A checksum "
+    "needs every byte of the file, so check files before the upload. For files that are already "
+    "hosted, use local with --live: it compares the sizes of the COG, Parquet, PMTiles, and COPC "
+    "files on the publish host without a download.",
 )
 @click.option(
     "--deep-raster",
@@ -331,6 +335,7 @@ def check(  # noqa: PLR0913, PLR0917 - Click passes one argument per CLI option
         click.echo(json_module.dumps(output, indent=2))
     else:
         _print_human(report, list_all=list_all, force_summary=force_summary)
+        _print_not_checked(report)
         if report.live is not None:
             _print_coverage(report.live)
         if show_timings:
@@ -351,6 +356,27 @@ def _print_human(report: Report, *, list_all: bool = False, force_summary: bool 
         _print_summary(report, note=not force_summary)
     else:
         _print_listing(report)
+
+
+def _print_not_checked(report: Report) -> None:
+    """One line on the files that the options left out, as the totals do not show them."""
+    data = report.data
+    left_out = []
+    if data.unread_remote_assets:
+        left_out.append(f"{data.unread_remote_assets} remote asset(s)")
+    if data.unread_globs:
+        left_out.append(f"the files of {data.unread_globs} remote partition:glob value(s)")
+    # No pass ran when the root catalog could not be read.
+    if not report.passes or (data.scope != "none" and not left_out):
+        return
+    why = f"{' and '.join(left_out)} were not read" if left_out else "--no-data skipped the files"
+    sizes = "COG, Parquet, PMTiles, and COPC assets on the publish host"
+    end = (
+        f", except the sizes that --live compares: those of {sizes}."
+        if report.live is not None
+        else f". Add --live to compare the sizes of {sizes} without a download."
+    )
+    click.echo(f"Not checked: {why}, so their sizes, checksums, and formats are not verified{end}")
 
 
 def _print_coverage(live: LiveCoverage) -> None:

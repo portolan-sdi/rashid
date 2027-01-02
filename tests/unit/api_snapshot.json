@@ -4,6 +4,7 @@
       "CHECKS",
       "CatalogGraph",
       "CheckInfo",
+      "DataCoverage",
       "ExpectedLink",
       "Finding",
       "LiveCoverage",
@@ -43,6 +44,7 @@
     "modules": {
       "CatalogGraph": "rashid_core.catalog",
       "CheckInfo": "rashid_core.registry",
+      "DataCoverage": "rashid_core.report",
       "ExpectedLink": "rashid_core.catalog",
       "Finding": "rashid_core.model",
       "LiveCoverage": "rashid_core.report",
@@ -79,12 +81,13 @@
     "signatures": {
       "CatalogGraph": "(root_path: 'Path', nodes: 'dict[PurePosixPath, Node]' = <factory>, dir_listing: 'dict[PurePosixPath, set[str]]' = <factory>, base_url: 'str | None' = None, _translation_roots: 'list[Node] | None' = None, _by_kinds: 'dict[frozenset[Kind], list[Node]]' = <factory>, _parents: 'dict[tuple[PurePosixPath, Kind], Node | None]' = <factory>, _children: 'dict[PurePosixPath, list[Node]] | None' = None, _items: 'dict[PurePosixPath, list[Node]] | None' = None) -> None",
       "CheckInfo": "(id: 'str', description: 'str', severity: 'Severity', spec_ids: 'tuple[str, ...]' = (), stage: 'PassName' = 'metadata', enables_pass: 'bool' = True, spec_note: 'str | None' = None) -> None",
+      "DataCoverage": "(scope: 'str | None' = 'none', unread_remote_assets: 'int | None' = None, unread_globs: 'int' = 0) -> None",
       "ExpectedLink": "(rel: 'str', target: 'Node', href: 'str', type: 'str') -> None",
       "Finding": "(rule_id: 'str', severity: 'Severity', message: 'str', path: 'str', object_id: 'str | None' = None, json_pointer: 'str | None' = None, fix_hint: 'str | None' = None, expected: 'Any | None' = None, actual: 'Any | None' = None, data: 'dict[str, Any] | None' = None) -> None",
       "LiveCoverage": "(served: 'int' = 0, absent: 'int' = 0, denied: 'int' = 0, unreachable: 'int' = 0, other: 'int' = 0, not_probed: 'int' = 0, size_checked: 'int' = 0, range_checked: 'int' = 0, external_links: 'list[LinkCoverage]' = <factory>, base_url: 'str | None' = None, checked_at: 'str | None' = None, checks: 'dict[str, str]' = <factory>) -> None",
       "LocalOnlyReader": "(graph: 'CatalogGraph') -> 'None'",
       "Node": "(path: 'PurePosixPath', abs_path: 'Path', kind: 'Kind', id: 'str | None', data: 'dict[str, Any]', parse_error: 'str | None' = None) -> None",
-      "Report": "(findings: 'list[Finding]' = <factory>, files_checked: 'int' = 0, declared_profile: 'str | None' = None, passes: 'tuple[str, ...]' = (), live: 'LiveCoverage | None' = None) -> None",
+      "Report": "(findings: 'list[Finding]' = <factory>, files_checked: 'int' = 0, declared_profile: 'str | None' = None, passes: 'tuple[str, ...]' = (), live: 'LiveCoverage | None' = None, data: 'DataCoverage' = <factory>) -> None",
       "RulesConfig": "(disabled: 'frozenset[str]' = frozenset(), severity_overrides: 'dict[str, Severity]' = <factory>) -> None",
       "SidecarLinkGap": "(message: 'str', json_pointer: 'str', fix_hint: 'str', expected: 'str | None' = None, actual: 'object' = None) -> None",
       "ValidationOptions": "(*, config: 'RulesConfig | None' = None, rules: 'Sequence[Rule] | None' = None, structural: 'bool' = True, structural_validator: '_Validator | None' = None, extensions: 'bool' = True, schema: 'bool' = False, schema_validator: '_Validator | None' = None, schema_allow_network: 'bool' = False, schema_map: 'Mapping[str, dict[str, Any]] | None' = None, data: 'bool' = True, data_validator: 'DataValidator | None' = None, data_reader_factory: 'DataReaderFactory | None' = None, deep_raster: 'bool' = False, live: 'bool | None' = None, live_prober: 'LiveProber | None' = None, live_base_url: 'str | None' = None, live_strict: 'bool' = False, fetcher: 'Fetcher | None' = None, max_documents: 'int' = 10000) -> None",
@@ -116,6 +119,7 @@
     "exports": [
       "CHECKS",
       "CheckInfo",
+      "DataCoverage",
       "Finding",
       "LiveCoverage",
       "Report",
@@ -132,6 +136,7 @@
     ],
     "modules": {
       "CheckInfo": "rashid_core.registry",
+      "DataCoverage": "rashid_core.report",
       "Finding": "rashid_core.model",
       "LiveCoverage": "rashid_core.report",
       "Report": "rashid_core.report",
@@ -148,9 +153,10 @@
     },
     "signatures": {
       "CheckInfo": "(id: 'str', description: 'str', severity: 'Severity', spec_ids: 'tuple[str, ...]' = (), stage: 'PassName' = 'metadata', enables_pass: 'bool' = True, spec_note: 'str | None' = None) -> None",
+      "DataCoverage": "(scope: 'str | None' = 'none', unread_remote_assets: 'int | None' = None, unread_globs: 'int' = 0) -> None",
       "Finding": "(rule_id: 'str', severity: 'Severity', message: 'str', path: 'str', object_id: 'str | None' = None, json_pointer: 'str | None' = None, fix_hint: 'str | None' = None, expected: 'Any | None' = None, actual: 'Any | None' = None, data: 'dict[str, Any] | None' = None) -> None",
       "LiveCoverage": "(served: 'int' = 0, absent: 'int' = 0, denied: 'int' = 0, unreachable: 'int' = 0, other: 'int' = 0, not_probed: 'int' = 0, size_checked: 'int' = 0, range_checked: 'int' = 0, external_links: 'list[LinkCoverage]' = <factory>, base_url: 'str | None' = None, checked_at: 'str | None' = None, checks: 'dict[str, str]' = <factory>) -> None",
-      "Report": "(findings: 'list[Finding]' = <factory>, files_checked: 'int' = 0, declared_profile: 'str | None' = None, passes: 'tuple[str, ...]' = (), live: 'LiveCoverage | None' = None) -> None",
+      "Report": "(findings: 'list[Finding]' = <factory>, files_checked: 'int' = 0, declared_profile: 'str | None' = None, passes: 'tuple[str, ...]' = (), live: 'LiveCoverage | None' = None, data: 'DataCoverage' = <factory>) -> None",
       "RuleSummary": "(rule_id: 'str', severity: 'Severity', count: 'int', file_count: 'int', description: 'str' = '') -> None",
       "RulesConfig": "(disabled: 'frozenset[str]' = frozenset(), severity_overrides: 'dict[str, Severity]' = <factory>) -> None",
       "ValidationOptions": "(*, config: 'RulesConfig | None' = None, rules: 'Sequence[Rule] | None' = None, structural: 'bool' = True, structural_validator: '_Validator | None' = None, extensions: 'bool' = True, schema: 'bool' = False, schema_validator: '_Validator | None' = None, schema_allow_network: 'bool' = False, schema_map: 'Mapping[str, dict[str, Any]] | None' = None, data: 'bool' = True, data_validator: 'DataValidator | None' = None, data_reader_factory: 'DataReaderFactory | None' = None, deep_raster: 'bool' = False, live: 'bool | None' = None, live_prober: 'LiveProber | None' = None, live_base_url: 'str | None' = None, live_strict: 'bool' = False, fetcher: 'Fetcher | None' = None, max_documents: 'int' = 10000) -> None",

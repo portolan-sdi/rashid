@@ -17,6 +17,7 @@ from rashid_core.report import (
     HOSTING_CHECKS,
     REPORT_SCHEMA_URI,
     REPORT_VERSION,
+    DataCoverage,
     LinkCoverage,
     LiveCoverage,
     Report,
@@ -81,6 +82,25 @@ def test_a_live_report_states_its_coverage(catalog: CatalogBuilder) -> None:
     text = CliRunner().invoke(main, ["check", "--no-data", "--live", root]).output
     assert "Live: 1 asset(s) declared: 1 not probed." in text
     assert "live" not in _cli_report(["check", "--json", "--no-data", root])
+
+
+@pytest.mark.parametrize(
+    ("scope", "unread", "right"),
+    [
+        ("all", 0, True),
+        ("local", 3, True),
+        ("none", None, True),
+        (None, None, True),
+        ("local", -1, False),
+        ("remote", 0, False),
+    ],
+)
+def test_the_data_block_follows_the_schema(
+    scope: str | None, unread: int | None, right: bool
+) -> None:
+    report = Report(data=DataCoverage(scope, unread)).to_dict()
+    assert report["data"] == {"scope": scope, "unread_remote_assets": unread}
+    assert Draft202012Validator(_schema()).is_valid(report) is right
 
 
 def test_counts_of_external_links_match_the_schema() -> None:

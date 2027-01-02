@@ -14,6 +14,7 @@
     "warning_count",
     "info_count",
     "summary",
+    "data",
     "findings"
   ],
   "properties": {
@@ -94,6 +95,22 @@
             },
             "additionalProperties": false
           }
+        }
+      },
+      "additionalProperties": false
+    },
+    "data": {
+      "description": "Which files the data pass could read.",
+      "type": "object",
+      "required": ["scope", "unread_remote_assets"],
+      "properties": {
+        "scope": {
+          "description": "`all`, `local` for the files in the catalog directory only, or `none` when the pass did not run. Null when the caller gave a reader or a validator of its own, because rashid does not know what it reads.",
+          "enum": ["all", "local", "none", null]
+        },
+        "unread_remote_assets": {
+          "description": "The remote assets that were not read because of the scope. Null when `scope` is `none` or null, because nothing counted them. The files of a remote `partition:glob` are not assets and do not count.",
+          "anyOf": [{"$ref": "#/$defs/count"}, {"type": "null"}]
         }
       },
       "additionalProperties": false
