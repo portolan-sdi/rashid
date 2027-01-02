@@ -6,6 +6,7 @@ import contextlib
 import glob as globmodule
 import math
 import re
+from http import HTTPStatus
 from pathlib import Path
 from typing import Any
 
@@ -75,6 +76,10 @@ class AssetFiles:
                 raise
         return self._raster
 
+    def overview(self, level: int) -> Any:
+        """The dataset of one overview level, for the caller to close."""
+        return _raster_open(self.located.gdal_path(), overview_level=level)
+
     def overview_shapes(self) -> list[tuple[int, int]]:
         """Actual (height, width) of each level; Rasterio's width-based factors are rounded.
 
@@ -86,10 +91,26 @@ class AssetFiles:
             height, width = math.ceil(src.height / factor), math.ceil(src.width / factor)
             if factor == 1 or src.width % factor or src.height * width != src.width * height:
                 # Rounding, a saturated axis, or unequal pixel scales makes the factor ambiguous.
-                with _raster_open(self.located.gdal_path(), overview_level=level) as overview:
+                with self.overview(level) as overview:
                     height, width = overview.height, overview.width
             shapes.append((height, width))
         return shapes
+
+    def reaches(self, position: int) -> bool:
+        """Whether the file has a byte at ``position``. A remote file of unknown size is asked for it.
+
+        The length that a HEAD states can be that of a compressed answer.
+        """
+        size = self.located.size
+        if size is None and self.located.is_remote:
+            try:
+                url = self.located.source
+                return bool(_store.get_range(url, position, position + 1, or_whole=False))
+            except _store.StoreError as exc:
+                if exc.status == HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE:
+                    return False
+                raise
+        return position < (Path(self.located.source).stat().st_size if size is None else size)
 
     def close(self) -> None:
         # One close that raises must not leave the other handles open.
@@ -110,7 +131,8 @@ def partition_files(base: Path, pattern: str) -> list[tuple[str, Path]]:
 
     The caller owns href applicability and containment; this only enumerates files.
     """
-    matches = sorted(globmodule.glob(pattern, root_dir=str(base), recursive=True))
+    # Two `**` can match one path in two ways.
+    matches = sorted(set(globmodule.glob(pattern, root_dir=str(base), recursive=True)))
     return [(Path(match).as_posix(), base / match) for match in matches]
 
 

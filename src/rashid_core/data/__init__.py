@@ -6,17 +6,22 @@ It runs by default (CLI ``--no-data`` skips it); ``reader_factory`` chooses whic
 from __future__ import annotations
 
 import threading
+from collections import Counter
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
+from pathlib import PurePosixPath
+from typing import Any
 
 from rashid_core import _trace
-from rashid_core._href import bucket_glob
-from rashid_core._stac import assets_of, read_target
+from rashid_core._href import bucket_glob, is_absolute_href
+from rashid_core._media import is_zarr_store_asset
+from rashid_core._stac import asset_refers_to_self, assets_of, read_target, roles_of
 from rashid_core.catalog import CatalogGraph, Kind, Node
 from rashid_core.data import checks
 from rashid_core.data._results import DataDefect
 from rashid_core.data.reader import BUCKET_PROBE, AssetReader, FilesystemHttpReader, Locator
+from rashid_core.data.storage import REFRESH_HINT
 from rashid_core.ids import DAT_UNAVAILABLE
 from rashid_core.model import Finding, Severity, json_pointer
 
@@ -30,7 +35,7 @@ _REMOTE_WORKERS = 32
 #: Objects with only local assets checked at once. Footer parsing holds the GIL: the large ``data``
 #: scenario took 36 ms on 4 threads, 43 ms on 8, and 60 ms on 32.
 _LOCAL_WORKERS = 4
-# Unreachable hrefs one finding names before it counts the rest.
+# Unread assets one finding names before it counts the rest.
 _SHOWN = 10
 
 
@@ -43,16 +48,14 @@ Validator = Callable[[Node, AssetReader], list[DataDefect]]
 ReaderFactory = Callable[[CatalogGraph], AssetReader]
 
 
-def default_validator(graph: CatalogGraph | None = None) -> Validator:
+def default_validator(graph: CatalogGraph | None = None, *, deep_raster: bool = False) -> Validator:
     """Build the byte-verifying validator, importing the geospatial deps lazily.
 
     ``graph`` lets ``PTL-DAT-016`` read the collection's items; without it that check is skipped.
     """
     from rashid_core.data.formats import checks
 
-    if graph is None:
-        return checks.check_node
-    return partial(checks.check_node, graph=graph)
+    return partial(checks.check_node, graph=graph, deep_raster=deep_raster)
 
 
 def validate_data(
@@ -60,15 +63,19 @@ def validate_data(
     validator: Validator | None = None,
     *,
     reader_factory: ReaderFactory | None = None,
+    deep_raster: bool = False,
 ) -> list[Finding]:
     """Verify every asset's bytes against its declared metadata, as ``PTL-DAT-*`` findings.
 
     Objects run on threads; findings keep catalog order. Validator and reader must be thread-safe.
     """
     unavailable: list[Finding] = []
+    reader = (reader_factory or FilesystemHttpReader)(graph)
+    nodes = [node for node in graph.iter(*_DATA_KINDS) if node.parse_error is None]
+    default = validator is None
     if validator is None:
         try:
-            validator = default_validator(graph)
+            validator = default_validator(graph, deep_raster=deep_raster)
         except ImportError:
             validator = partial(checks.check_node, graph=graph)
             unavailable = [
@@ -85,8 +92,6 @@ def validate_data(
                 )
             ]
 
-    reader = (reader_factory or FilesystemHttpReader)(graph)
-    nodes = [node for node in graph.iter(*_DATA_KINDS) if node.parse_error is None]
     findings = unavailable + _unreachable_note(nodes)
     ended = threading.Event()
     shared = _EndableReader(reader, ended)
@@ -110,7 +115,9 @@ def validate_data(
                     )
                 )
                 return findings
-            findings.extend(_to_findings(node, defects))
+            findings.extend(_to_findings(node, defects, hosted=graph.base_url is not None))
+        if default:  # a caller's validator reads what it wants
+            findings.extend(_absent_note(nodes, graph, shared))
     finally:
         # Normal path: every future is done. On failure or interrupt, cancel unstarted objects and
         # return without waiting; ending the reader stops running threads at their next chunk.
@@ -120,37 +127,41 @@ def validate_data(
     return findings
 
 
-class _PassEnded(Exception):
-    """A worker read after :func:`validate_data` stopped waiting for it."""
+class _PassEnded(BaseException):
+    """A worker read after :func:`validate_data` stopped waiting; no per-asset handler catches it."""
 
 
 class _EndableReader:
     """``reader``, until ``ended`` is set; then every call and chunk raises.
 
-    GDAL's own ``/vsicurl`` reads bypass it, but they fetch only a header and a few tiles.
+    GDAL's own ``/vsicurl`` reads bypass it. ``--deep-raster``, the long one, asks between blocks.
     """
 
     def __init__(self, reader: AssetReader, ended: threading.Event) -> None:
         self._reader = reader
         self._ended = ended
+        self.refused: set[tuple[PurePosixPath, str]] = set()  # by node path and href
 
-    def _check(self) -> None:
+    def check_ended(self) -> None:
         if self._ended.is_set():
             raise _PassEnded("the data pass ended before this object finished")
 
     def locate(self, node: Node, href: str) -> Locator | None:
-        self._check()
+        self.check_ended()
         return self._reader.locate(node, href)
 
     def stream(self, node: Node, href: str) -> Iterator[bytes] | None:
-        self._check()
+        self.check_ended()
         stream = self._reader.stream(node, href)
-        return None if stream is None else self._chunks(stream)
+        if stream is None:
+            self.refused.add((node.path, href))
+            return None
+        return self._chunks(stream)
 
     def _chunks(self, stream: Iterator[bytes]) -> Iterator[bytes]:
         try:
             for chunk in stream:
-                self._check()
+                self.check_ended()
                 yield chunk
         finally:
             close = getattr(stream, "close", None)
@@ -189,24 +200,64 @@ def _unreachable_note(nodes: list[Node]) -> list[Finding]:
         for pointer, _key, asset in assets_of(node)
         if isinstance(asset.get("href"), str) and asset["href"] and read_target(asset) is None
     ]
-    if not unreachable:
-        return []
-    shown = ", ".join(unreachable[:_SHOWN])
-    more = f", and {len(unreachable) - _SHOWN} more" if len(unreachable) > _SHOWN else ""
-    return [
-        Finding(
-            rule_id=DAT_UNAVAILABLE,
-            severity=Severity.INFO,
-            message=(
-                f"{len(unreachable)} asset(s) not read: the href uses a scheme other than"
-                f" https and the asset has no https alternate: {shown}{more}"
-            ),
-            path=".",
+    why = "the href uses a scheme other than https and the asset has no https alternate"
+    return _unread_note(unreachable, why)
+
+
+def _absent_note(nodes: list[Node], graph: CatalogGraph, reader: _EndableReader) -> list[Finding]:
+    """One ``PTL-DAT-000`` info that counts the assets whose local file is absent, by role.
+
+    A catalog kept in git often leaves out its data files, so an absent file is not an error.
+    """
+    if graph.base_url is not None:
+        return []  # the host has the files; the live pass reports one that it does not serve
+    files = FilesystemHttpReader(graph)
+    absent: list[str] = []
+    roles: Counter[str] = Counter()
+    for node in nodes:
+        for pointer, _key, asset in assets_of(node):
+            if _is_refused(node, asset, graph, reader, files):
+                absent.append(f"{node.path}#{pointer}")
+                roles.update({role.strip() for role in roles_of(asset)} - {""} or {"no role"})
+    counted = ", ".join(f"{role}: {count}" for role, count in sorted(roles.items()))
+    return _unread_note(
+        absent, f"the href names no file in the catalog directory (by role, {counted})"
+    )
+
+
+def _is_refused(
+    node: Node,
+    asset: dict[str, Any],
+    graph: CatalogGraph,
+    reader: _EndableReader,
+    files: FilesystemHttpReader,
+) -> bool:
+    """Whether a relative href, except a store's, names no file and ``reader`` gave no bytes."""
+    href = asset.get("href")
+    if not isinstance(href, str) or not href.strip() or is_absolute_href(href):
+        return False
+    if is_zarr_store_asset(asset) or asset_refers_to_self(node, href, graph):
+        return False
+    try:
+        return (node.path, href) in reader.refused and not (
+            reader.locate(node, href) or files.locate(node, href)
         )
-    ]
+    except Exception:  # the asset's own checks report it
+        return False
 
 
-def _to_findings(node: Node, defects: list[DataDefect]) -> list[Finding]:
+def _unread_note(unread: list[str], why: str) -> list[Finding]:
+    """One info that names the first assets in ``unread`` and counts the rest."""
+    if not unread:
+        return []
+    shown = ", ".join(unread[:_SHOWN])
+    more = f", and {len(unread) - _SHOWN} more" if len(unread) > _SHOWN else ""
+    message = f"{len(unread)} asset(s) not read: {why}: {shown}{more}"
+    return [Finding(rule_id=DAT_UNAVAILABLE, severity=Severity.INFO, message=message, path=".")]
+
+
+def _to_findings(node: Node, defects: list[DataDefect], *, hosted: bool = False) -> list[Finding]:
+    """``defects`` as findings. The refresh hint needs the catalog on disk."""
     findings: list[Finding] = []
     for defect in defects:
         pointer = defect.json_pointer
@@ -224,7 +275,7 @@ def _to_findings(node: Node, defects: list[DataDefect]) -> list[Finding]:
                 json_pointer=pointer,
                 expected=defect.expected,
                 actual=defect.actual,
-                fix_hint=defect.fix_hint,
+                fix_hint=None if hosted and defect.fix_hint == REFRESH_HINT else defect.fix_hint,
             )
         )
     return findings

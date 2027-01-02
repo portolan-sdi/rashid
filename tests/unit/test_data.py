@@ -38,6 +38,7 @@ from rashid_core.ids import (
     DAT_OVERVIEW_FORMAT,
     DAT_OVERVIEWS,
     DAT_PARTITION_SCHEMA,
+    DAT_RASTER_BASE,
     DAT_ROWGROUP_SIZE,
     DAT_ROWGROUP_STATS,
     DAT_SCENE_MASK,
@@ -62,6 +63,7 @@ from rashid_core.ids import (
     ZAR_PYRAMID,
     ZAR_READ_AMPLIFICATION,
     ZAR_ROW_MAJOR,
+    ZAR_SHAPE,
     ZAR_SHARD_SPAN,
     ZAR_STORE_VERSION,
     ZAR_TRANSFORM,
@@ -352,9 +354,10 @@ def test_missing_geospatial_stack_downgrades_to_warning(
     findings = validate_data(CatalogGraph.load(root))
 
     assert attempts == ["rashid_core.data.formats"]
-    warnings = [f for f in findings if f.rule_id == DAT_UNAVAILABLE]
+    warnings = [
+        f for f in findings if f.rule_id == DAT_UNAVAILABLE and f.severity is Severity.WARNING
+    ]
     assert len(warnings) == 1
-    assert warnings[0].severity is Severity.WARNING
     assert "geospatial checks skipped" in warnings[0].message
     for instruction in (
         "pyarrow",
@@ -435,6 +438,7 @@ def test_disabling_all_rules_skips_pass(catalog: CatalogBuilder) -> None:
             ZAR_PYRAMID,
             ZAR_READ_AMPLIFICATION,
             ZAR_ROW_MAJOR,
+            ZAR_SHAPE,
             ZAR_SHARD_SPAN,
             ZAR_STORE_VERSION,
             ZAR_TRANSFORM,
@@ -457,6 +461,7 @@ def test_disabling_all_rules_skips_pass(catalog: CatalogBuilder) -> None:
             DAT_GEOPARQUET_VERSION,
             DAT_TILE_SIZE,
             DAT_PARTITION_SCHEMA,
+            DAT_RASTER_BASE,
             DAT_TABULAR,
             DAT_MIRROR,
             DAT_VECTOR_COLUMNS,

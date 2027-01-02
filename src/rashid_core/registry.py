@@ -402,7 +402,7 @@ _PASS_CHECKS: tuple[CheckInfo, ...] = (
     ),
     CheckInfo(
         ids.DAT_GEOPARQUET_VERSION,
-        "the geo metadata declares GeoParquet 1.1 or 2.x",
+        "the geo metadata declares GeoParquet 1.1 or 2.x and describes columns of the file",
         Severity.ERROR,
         ("PORTO-FMT-004", "PORTO-FMT-045"),
         stage="data",
@@ -475,6 +475,14 @@ _PASS_CHECKS: tuple[CheckInfo, ...] = (
         "a native geometry column gives its CRS as inline PROJJSON or a projjson:<key> reference",
         Severity.WARNING,
         ("PORTO-FMT-081",),
+        stage="data",
+    ),
+    CheckInfo(
+        ids.DAT_RASTER_BASE,
+        "the full-resolution pixels of a COG decode and hold the data that its overviews show"
+        " (--deep-raster)",
+        Severity.ERROR,
+        ("PORTO-FMT-023", "PORTO-FMT-025"),
         stage="data",
     ),
     CheckInfo(
@@ -623,6 +631,15 @@ _PASS_CHECKS: tuple[CheckInfo, ...] = (
         Severity.WARNING,
         ("PORTO-ZARR-026",),
         stage="data",
+    ),
+    CheckInfo(
+        ids.ZAR_SHAPE,
+        "proj:shape is the spatial shape of a data array at some level of the store",
+        Severity.WARNING,
+        (),
+        stage="data",
+        spec_note="The projection extension defines proj:shape; the Zarr profile has no sentence"
+        " that compares it with the store.",
     ),
     CheckInfo(
         ids.LIV_UNAVAILABLE,

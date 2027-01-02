@@ -5,18 +5,22 @@ They read ``zarr.json`` metadata only, through the AssetReader; conventions matc
 
 from __future__ import annotations
 
+import dataclasses
 import itertools
 import logging
 import math
-from collections.abc import Iterator
+import posixpath
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from http import HTTPStatus
+from pathlib import Path
 from typing import Any, TypeGuard
+from urllib.parse import unquote
 
 from rashid_core import _json, _trace
 from rashid_core._href import store_member_href
 from rashid_core._media import ZARR_MEDIA_TYPE, media_base_type, media_parameters
-from rashid_core._stac import read_target
+from rashid_core._stac import is_integer, read_target
 from rashid_core.catalog import Node
 from rashid_core.data._results import DataDefect
 from rashid_core.data.reader import AssetReader
@@ -35,12 +39,13 @@ from rashid_core.ids import (
     ZAR_PYRAMID,
     ZAR_READ_AMPLIFICATION,
     ZAR_ROW_MAJOR,
+    ZAR_SHAPE,
     ZAR_SHARD_SPAN,
     ZAR_STORE_VERSION,
     ZAR_TRANSFORM,
     ZAR_VARIABLES,
 )
-from rashid_core.model import Severity
+from rashid_core.model import Severity, json_pointer
 
 log = logging.getLogger(__name__)
 
@@ -174,17 +179,21 @@ class _Store:
         self._href = href
         self._reader = reader
         self._cache: dict[str, _Meta | None] = {}
+        self._fetched: set[str] = set()
         self._budget = _MAX_DOCUMENTS
         self.unreadable: str | None = None
         self.root_status: int | None = None
         self.exhausted = False
+        self.failed = False  # a read gave no answer, so a node can exist that rashid did not find
 
     def read(self, path: str) -> _Meta | None:
         """The node at ``path``, from consolidated metadata or its own document."""
         if path in self._cache:
             return self._cache[path]
+        budget = self._budget
         meta = self._fetch(path)
-        self._cache[path] = meta
+        if self._budget < budget:  # a path that was not asked for takes memory and says nothing
+            self._cache[path] = meta
         if meta is not None:
             self._absorb(meta, 0)
         return meta
@@ -197,13 +206,27 @@ class _Store:
         return self.exhausted and self._cache.get(path) is None
 
     def _fetch(self, path: str) -> _Meta | None:
+        if not _is_member_path(path):
+            return None
         if self._budget <= 0:
             log.debug("zarr: %s: metadata budget spent before %r", self._href, path)
             self.exhausted = True
             return None
         self._budget -= 1
         member = store_member_href(self._href, f"{path}/zarr.json" if path else "zarr.json")
-        stream = self._reader.stream(self._node, member)
+        data: Any = None
+        try:
+            stream = self._reader.stream(self._node, member)
+            if stream is not None:
+                _trace.count("zarr.metadata_reads")
+                data = _json.loads(_read_capped(stream))
+        except (OSError, ValueError, RecursionError) as exc:
+            # rashid_core._store raises an OSError that carries the HTTP status it
+            # read; a local read raises one that does not.
+            status = getattr(exc, "status", None)
+            self.failed = self.failed or status != HTTPStatus.NOT_FOUND
+            self._note(path, str(exc), status)
+            return None
         if stream is None:
             if not path and self._local_v2():
                 # The local answer a remote host gives as a 404: no zarr.json here.
@@ -211,18 +234,11 @@ class _Store:
             else:
                 self._note(path, "the store is not reachable from this catalog")
             return None
-        _trace.count("zarr.metadata_reads")
-        try:
-            raw = _read_capped(stream)
-            data = _json.loads(raw)
-        except (OSError, ValueError) as exc:
-            # rashid_core._store raises an OSError that carries the HTTP status it
-            # read; a local read raises one that does not.
-            self._note(path, str(exc), getattr(exc, "status", None))
-            return None
         if not isinstance(data, dict):
+            self.failed = True
             self._note(path, "zarr.json is not a JSON object")
             return None
+        self._fetched.add(path)
         return _Meta(path, data)
 
     def _local_v2(self) -> bool:
@@ -241,22 +257,88 @@ class _Store:
 
     def _absorb(self, meta: _Meta, depth: int) -> None:
         """Cache every descendant that ``meta``'s consolidated metadata names."""
-        consolidated = meta.data.get("consolidated_metadata")
-        members = consolidated.get("metadata") if isinstance(consolidated, dict) else None
-        if not isinstance(members, dict) or depth >= _MAX_DEPTH:
+        if depth >= _MAX_DEPTH:
             return
-        for name, child in members.items():
-            if not isinstance(name, str) or not isinstance(child, dict):
+        for child in _listed_members(meta):
+            if child.path in self._cache:
                 continue
-            path = f"{meta.path}/{name}" if meta.path else name
-            if path in self._cache:
-                continue
-            self._cache[path] = child_meta = _Meta(path, child)
-            self._absorb(child_meta, depth + 1)
+            self._cache[child.path] = child
+            self._absorb(child, depth + 1)
+
+    def confirms(self, paths: Iterable[str]) -> bool:
+        """Whether the own documents of these nodes, and of the groups above, give what rashid read.
+
+        False without a read when the document budget does not cover them all.
+        """
+        needed: set[str] = set()
+        for path in paths:
+            needed.update((path, *_ancestors(path)))
+            if len(needed) > _MAX_DOCUMENTS:
+                return False
+        listed = sorted(needed - self._fetched)
+        return len(listed) <= self._budget and all(map(self._is_current, listed))
+
+    def _is_current(self, path: str) -> bool:
+        if path in self._cache and self._cache[path] is None:
+            return False  # already tried
+        own = self._fetch(path)
+        if own is not None and own.is_array and path not in self._cache:
+            return False  # its shape was not compared
+        listed = self._cache.setdefault(path, own)
+        if listed is None or own is None or (own.is_array and _rank(own) is None):
+            return False
+        if len(_listing(own)) > len(self._cache):
+            return (
+                False  # it lists a node that rashid does not know; the paths can take much memory
+            )
+        fields = ("node_type", "shape", "dimension_names", "attributes")
+        members = {child.path for child in _listed_members(own)}
+        return (
+            all(own.data.get(field) == listed.data.get(field) for field in fields)
+            and len(members) == len(_listing(own))
+            and members <= self._cache.keys()
+        )
+
+    def holds_unlisted(self, path: str) -> bool:
+        """Whether a local group holds an array that rashid did not find. A host lists nothing."""
+        if not _is_member_path(path):
+            return True
+        marker = store_member_href(self._href, f"{path}/zarr.json" if path else "zarr.json")
+        try:
+            located = self._reader.locate(self._node, marker)
+        except OSError:
+            return True
+        if located is None or located.is_remote:
+            return False
+        prefix = unquote(f"{path}/" if path else "")
+        found = {unquote(meta.path) for meta in self.known()}  # an href encodes the name on disk
+        members = Path(located.source).parent.glob("*/zarr.json")
+        return any(f"{prefix}{member.parent.name}" not in found for member in members)
 
     def known(self) -> list[_Meta]:
         """Every node read so far, in path order."""
         return [meta for _path, meta in sorted(self._cache.items()) if meta is not None]
+
+
+def _is_member_path(path: str) -> bool:
+    """Whether an href with ``path`` stays in the store; the names come from the store itself."""
+    decoded = unquote(path)  # an encoded delimiter is part of a name
+    return not ({"?", "#"} & set(path) or "\\" in decoded or ".." in decoded.split("/"))
+
+
+def _listing(meta: _Meta) -> dict[str, Any]:
+    consolidated = meta.data.get("consolidated_metadata")
+    members = consolidated.get("metadata") if isinstance(consolidated, dict) else None
+    return members if isinstance(members, dict) else {}
+
+
+def _listed_members(meta: _Meta) -> list[_Meta]:
+    """The nodes that ``meta``'s own consolidated metadata lists."""
+    return [
+        _Meta(f"{meta.path}/{name}" if meta.path else name, child)
+        for name, child in _listing(meta).items()
+        if isinstance(child, dict)
+    ]
 
 
 def _read_capped(stream: Iterator[bytes]) -> bytes:
@@ -309,11 +391,11 @@ def _layout(root: _Meta) -> list[dict[str, Any]]:
 
 
 def _layout_path(entry: dict[str, Any]) -> str | None:
-    """The group an entry names, or None when it names none."""
+    """The group an entry names, as consolidated metadata spells it; None when it names none."""
     asset = entry.get("asset")
     if not isinstance(asset, str) or not asset.strip("/"):
         return None
-    return asset.strip("/")
+    return posixpath.normpath(asset.strip("/"))
 
 
 def _variable_names(asset: dict[str, Any], declarations: list[dict[str, Any]]) -> list[str]:
@@ -365,12 +447,17 @@ def _discover(
 
 
 def _arrays_under(known: list[_Meta], path: str) -> Iterator[_Meta]:
+    return (meta for meta in _members(known, path) if meta.is_array)
+
+
+def _members(known: list[_Meta], path: str) -> Iterator[_Meta]:
+    """The nodes directly under the group ``path``, or every node for the root."""
     prefix = f"{path}/" if path else ""
     for meta in known:
-        if not meta.is_array or not meta.path.startswith(prefix):
+        if not meta.path.startswith(prefix):
             continue
         if path and "/" in meta.path[len(prefix) :]:
-            continue  # a deeper level's array, not this one's
+            continue  # a deeper level's node, not this one's
         yield meta
 
 
@@ -413,9 +500,9 @@ def _int_pair(value: object) -> tuple[int, int] | None:
 
 
 def _ancestors(path: str) -> Iterator[str]:
-    """Every ancestor group path of ``path``, nearest first, ending at the root."""
+    """The nearest ancestor group paths of ``path``, then the root."""
     remaining = path
-    while "/" in remaining:
+    for _ in range(min(path.count("/"), _MAX_DOCUMENTS)):  # no more can be read
         remaining = remaining.rpartition("/")[0]
         yield remaining
     yield ""
@@ -483,6 +570,18 @@ def _guessed_axes(array: _Meta) -> tuple[str, str] | None:
     y = next((name for name in dimensions if name.lower() in _Y_NAMES), None)
     x = next((name for name in dimensions if name.lower() in _X_NAMES), None)
     return (y, x) if y is not None and x is not None and y != x else None
+
+
+def _is_ambiguous(
+    store: _Store, array: _Meta, entry: dict[str, Any], axes: tuple[str, str]
+) -> bool:
+    """Whether another dimension can also be the Y axis, or the X axis, by its name."""
+    if any(array.dimensions.count(axis) != 1 for axis in axes):
+        return True
+    if _declared_axes(store, array, entry) is not None:
+        return False
+    names = [name.lower() for name in array.dimensions]
+    return any(sum(name in known for name in names) > 1 for known in (_Y_NAMES, _X_NAMES))
 
 
 def _is_coordinate(store: _Store, array: _Meta) -> bool:
@@ -570,6 +669,13 @@ def _shape(array: _Meta) -> list[int]:
     if not isinstance(raw, list):
         return []
     return [int(item) for item in raw if isinstance(item, int) and not isinstance(item, bool)]
+
+
+def _rank(array: _Meta) -> int | None:
+    """How many axes ``shape`` states; None when it is missing or malformed."""
+    raw, sides = array.data.get("shape"), _shape(array)
+    usable = isinstance(raw, list) and len(sides) == len(raw) and min(sides, default=0) >= 0
+    return len(sides) if usable else None
 
 
 def _shard_shape(array: _Meta) -> list[int]:
@@ -1056,6 +1162,77 @@ def _check_variables(
     ]
 
 
+def _knows_every_shape(store: _Store, levels: list[_Level], names: list[str]) -> bool:
+    """Whether every array was found, with the shape and the axes that its own document gives.
+
+    The listing in the root document goes stale when a writer does not consolidate it again.
+    """
+    if not all(set(names) <= {array.name for array in level.arrays} for level in levels):
+        return False
+    groups = {level.path for level in levels}
+    known = store.known()
+    members = {meta.path: meta for path in groups for meta in _members(known, path)}
+    # A read for the axes can find another array, and a listed group can now be an array.
+    if {array.path for level in levels for array in level.arrays} != {
+        path for path, meta in members.items() if meta.is_array
+    }:
+        return False
+    if not all(isinstance(child, dict) for meta in known for child in _listing(meta).values()):
+        return False  # a listed member that is no object can be an array
+    if store.failed or not store.confirms(members):
+        return False
+    if groups == {""}:  # no layout: the arrays of every group count, also of one read just now
+        groups = {meta.path for meta in store.known() if not meta.is_array}
+    return not any(map(store.holds_unlisted, groups))
+
+
+def _check_shape(
+    key: str,
+    store: _Store,
+    levels: list[_Level],
+    declarations: list[dict[str, Any]],
+    names: list[str],
+) -> list[DataDefect]:
+    """PTL-ZAR-020: ``proj:shape``, as [Y, X], is the shape of a data array at some level.
+
+    Judged only when rashid knows the shape and the spatial axes of every array of every level.
+    """
+    pointers = (None, json_pointer("proj:shape"), json_pointer("properties", "proj:shape"))
+    declared, pointer = next(
+        (
+            (holder["proj:shape"], pointer)
+            for holder, pointer in zip(declarations, pointers, strict=False)
+            if "proj:shape" in holder
+        ),
+        (None, None),
+    )
+    if not isinstance(declared, list) or [is_integer(side) for side in declared] != [True, True]:
+        return []  # the projection extension's schema reports it
+    expected = (int(declared[0]), int(declared[1]))
+    if not all(level.variables for level in levels):
+        return []
+    shapes = []
+    for level in levels:
+        variables = {array.path for array in level.variables}
+        for array in level.arrays:
+            axes, rank = _axes(store, array, level.entry), _rank(array)
+            if rank is None or (axes is None and rank > 1):
+                return []
+            if array.path in variables and axes is not None:
+                if _is_ambiguous(store, array, level.entry, axes):
+                    return []
+                shapes.append(_spatial_shape(array, axes))
+    if None in shapes or expected in shapes or not _knows_every_shape(store, levels, names):
+        return []
+    found = ", ".join(dict.fromkeys(str(list(shape)) for shape in shapes if shape is not None))
+    message = (
+        f"proj:shape {list(expected)} is the height and width of no data array that rashid"
+        f" found in the store, which are {found}"
+    )
+    defect = _defect(ZAR_SHAPE, Severity.WARNING, key, message, "proj:shape")
+    return [dataclasses.replace(defect, json_pointer=pointer)]
+
+
 # --- per-array checks ------------------------------------------------------
 
 
@@ -1278,8 +1455,8 @@ def _array_faults(
 # --- entry point -----------------------------------------------------------
 
 
-#: What untrusted store metadata can make the checks raise. A validator exception ends the data pass
-#: with PTL-DAT-000, so one odd store would hide the catalog's other errors; the net prevents that.
+#: What untrusted store metadata can make the checks raise. The media-type finding is kept, and
+#: one PTL-ZAR-001 info says that the checks of the store itself did not run.
 _METADATA_FAULTS = (
     ValueError,
     TypeError,
@@ -1330,7 +1507,8 @@ def _check_store(key: str, store: _Store, *, node: Node, asset: dict[str, Any]) 
     if root is None:
         return [_check_missing_root(key, store)]
     declarations = _declarations(node, asset)
-    levels = _discover(store, root, _variable_names(asset, declarations), declarations)
+    names = _variable_names(asset, declarations)
+    levels = _discover(store, root, names, declarations)
     defects = _check_root(key, root)
     defects.extend(_check_pyramid(key, store, levels))
     pyramid = len(levels) > 1 or any(d.rule_id == ZAR_PYRAMID for d in defects)
@@ -1338,6 +1516,7 @@ def _check_store(key: str, store: _Store, *, node: Node, asset: dict[str, Any]) 
     defects.extend(_check_crs(key, store, levels))
     defects.extend(_check_layout(key, levels))
     defects.extend(_check_variables(key, levels, declarations))
+    defects.extend(_check_shape(key, store, levels, declarations, names))
     defects.extend(_collapse(key, _array_faults(store, levels, asset, declarations)))
     if not store.exhausted and not any(level.variables for level in levels):
         defects.append(

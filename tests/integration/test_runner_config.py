@@ -44,7 +44,7 @@ def test_config_from_dict() -> None:
 def test_cli_clean_catalog_exits_zero(catalog: CatalogBuilder) -> None:
     catalog.collection("roads")
     root = catalog.write()
-    result = CliRunner().invoke(main, ["check", "--no-structural", str(root)])
+    result = CliRunner().invoke(main, ["check", "--no-data", "--no-structural", str(root)])
     assert result.exit_code == 0
     assert "no findings" in result.output
 
@@ -60,7 +60,9 @@ def test_cli_broken_catalog_exits_one(catalog: CatalogBuilder) -> None:
 def test_cli_json_output(catalog: CatalogBuilder) -> None:
     catalog.collection("roads", license="proprietary")
     root = catalog.write()
-    result = CliRunner().invoke(main, ["check", "--no-structural", "--json", str(root)])
+    result = CliRunner().invoke(
+        main, ["check", "--no-data", "--no-structural", "--json", str(root)]
+    )
     assert result.exit_code == 1
     payload = json.loads(result.output)
     assert payload["passed"] is False
@@ -112,7 +114,7 @@ def _noisy(catalog: CatalogBuilder, count: int) -> Path:
 
 def test_cli_lists_findings_below_the_threshold(catalog: CatalogBuilder) -> None:
     root = _noisy(catalog, 3)
-    result = CliRunner().invoke(main, ["check", str(root)])
+    result = CliRunner().invoke(main, ["check", "--no-data", str(root)])
     assert "Too many to list" not in result.output
     assert result.output.count("PTL-TTL-002") == 3
     assert "3 error(s)" not in result.output  # they are warnings
@@ -145,7 +147,7 @@ def test_cli_prints_a_finding_about_a_lone_surrogate(catalog: CatalogBuilder, mo
 
 def test_cli_summary_keeps_the_counts_line(catalog: CatalogBuilder) -> None:
     root = _noisy(catalog, 60)
-    result = CliRunner().invoke(main, ["check", str(root)])
+    result = CliRunner().invoke(main, ["check", "--no-data", str(root)])
     # Sixty title warnings, plus the root's own fan-out warning.
     assert "0 error(s), 61 warning(s), 0 info(s) across" in result.output
     assert result.exit_code == 0  # warnings alone still pass
@@ -191,7 +193,9 @@ def test_cli_summary_mode_keeps_the_failing_exit_code(catalog: CatalogBuilder) -
 
 def test_cli_json_carries_the_summary_and_every_finding(catalog: CatalogBuilder) -> None:
     root = _noisy(catalog, 60)
-    payload = json.loads(CliRunner().invoke(main, ["check", str(root), "--json"]).output)
+    payload = json.loads(
+        CliRunner().invoke(main, ["check", "--no-data", str(root), "--json"]).output
+    )
     assert len(payload["findings"]) == 61  # JSON never truncates
     assert payload["summary"]["by_severity"] == {"error": 0, "warning": 61, "info": 0}
     rows = {row["rule_id"]: row for row in payload["summary"]["by_rule"]}

@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import pytest
 
-from rashid_core import validate
+from rashid_core import ValidationOptions, validate
 from tests.conftest import CatalogBuilder, mirror_providers
+
+# These trees describe files that they do not hold.
+_METADATA = ValidationOptions(data=False)
 
 
 @pytest.mark.integration
 def test_minimal_catalog_is_clean(catalog: CatalogBuilder) -> None:
     catalog.collection("roads", title="Road Centerlines")
     root = catalog.write()
-    report = validate(root)
+    report = validate(root, options=_METADATA)
     assert report.findings == []
     assert report.passed
     assert report.files_checked == 2
@@ -25,7 +28,7 @@ def test_catalog_with_items_and_subcatalog_is_clean(catalog: CatalogBuilder) -> 
     env = catalog.subcatalog("environment", title="Environment")
     env.collection("air-quality", title="Air Quality Measurements")
     root = catalog.write()
-    report = validate(root)
+    report = validate(root, options=_METADATA)
     assert report.findings == []
     assert report.files_checked == 5
 
@@ -52,5 +55,5 @@ def test_mirror_collection_is_clean(catalog: CatalogBuilder) -> None:
         root / "census" / "collection.json",
         lambda data: data["links"].extend(mirror_links),
     )
-    report = validate(root)
+    report = validate(root, options=_METADATA)
     assert report.findings == []

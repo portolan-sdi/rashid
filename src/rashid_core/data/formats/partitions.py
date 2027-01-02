@@ -15,11 +15,12 @@ from rashid_core._href import bucket_glob, is_absolute_href, is_https_href, spli
 from rashid_core._stac import assets_of
 from rashid_core.catalog import CatalogGraph, Node
 from rashid_core.data._results import DataDefect
+from rashid_core.data.checks import unchecked
 from rashid_core.data.formats import _files
 from rashid_core.data.formats._files import AssetFiles
 from rashid_core.data.formats.columns import partition_columns
 from rashid_core.data.formats.geoparquet import check_geoparquet, partitioned_vector_columns
-from rashid_core.data.reader import BUCKET_PROBE, AssetReader, Locator
+from rashid_core.data.reader import BUCKET_PROBE, AssetReader, Locator, check_ended
 from rashid_core.ids import DAT_ORDERING, DAT_PARTITION_SCHEMA, DAT_STORAGE_SCHEME, DAT_UNAVAILABLE
 from rashid_core.model import Severity, json_pointer
 
@@ -64,12 +65,16 @@ def check_partitions(
         (match, Locator(is_remote=False, source=str(path)), str(path) in already_read)
         for match, path in files
     ]
-    collection, found = _read_partitions(node, sources, rows=None)
+    collection, found = _read_partitions(node, sources, rows=None, reader=reader)
     return collection, [(found, len(files))]
 
 
 def _read_partitions(
-    node: Node, sources: list[tuple[str, Locator, bool]], *, rows: set[str] | None
+    node: Node,
+    sources: list[tuple[str, Locator, bool]],
+    *,
+    rows: set[str] | None,
+    reader: AssetReader,
 ) -> tuple[list[DataDefect], list[DataDefect]]:
     """Collection-level findings and per-file findings for ``sources``.
 
@@ -77,34 +82,32 @@ def _read_partitions(
     """
     schemas: list[tuple[str, dict[str, str]]] = []
     found: list[DataDefect] = []
-    collection: list[DataDefect] = []
+    documented: list[DataDefect] | None = None  # None until one file says whether it is vector
+    declared_columns: list[DataDefect] | None = None
     for match, located, declared in sources:
-        with AssetFiles(located) as opened:
-            try:
+        check_ended(reader)
+        try:
+            with AssetFiles(located) as opened:
                 parquet = opened.parquet()
-            except Exception as exc:
-                found.append(
-                    DataDefect(
-                        DAT_UNAVAILABLE,
-                        Severity.WARNING,
-                        f"partition file '{match}' data validation could not run: {exc}",
-                        match,
-                    )
+                schemas.append(
+                    (match, {field.name: str(field.type) for field in parquet.schema_arrow})
                 )
-                continue
-            if not schemas:
-                collection.extend(partitioned_vector_columns(node, parquet))
-                collection.extend(partition_columns(node, parquet, match))
-            schemas.append((match, {field.name: str(field.type) for field in parquet.schema_arrow}))
-            if not declared:
-                found.extend(
-                    check_geoparquet(
-                        match,
-                        opened,
-                        subject=f"partition file '{match}'",
-                        rows=rows is None or match in rows,
+                if declared_columns is None:
+                    declared_columns = partition_columns(node, parquet, match)
+                if documented is None:
+                    documented = partitioned_vector_columns(node, parquet)
+                if not declared:
+                    found.extend(
+                        check_geoparquet(
+                            match,
+                            opened,
+                            subject=f"partition file '{match}'",
+                            rows=rows is None or match in rows,
+                        )
                     )
-                )
+        except Exception as exc:  # one odd file must not hide the others' findings
+            found.append(unchecked(f"partition file '{match}'", match, exc))
+    collection = (documented or []) + (declared_columns or [])
     return collection + _partition_schema_defects(schemas), found
 
 
@@ -156,7 +159,7 @@ def _check_bucket_glob(
                 + (", and the listing stopped there" if truncated else ""),
             )
         ], []
-    return _check_sample(node, access, matched, listed if truncated else None)
+    return _check_sample(node, reader, access, matched, listed if truncated else None)
 
 
 def _listing_failed(
@@ -170,7 +173,11 @@ def _listing_failed(
 
 
 def _check_sample(
-    node: Node, access: _Bucket, matched: list[tuple[str, int]], stopped_at: int | None
+    node: Node,
+    reader: AssetReader,
+    access: _Bucket,
+    matched: list[tuple[str, int]],
+    stopped_at: int | None,
 ) -> tuple[list[DataDefect], list[tuple[list[DataDefect], int]]]:
     """Read the sampled footers and rows; one info says how much was read.
 
@@ -192,7 +199,7 @@ def _check_sample(
         (key, Locator(is_remote=True, source=access.base + quote(key, safe="/"), size=size), False)
         for key, size in footers
     ]
-    collection, found = _read_partitions(node, sources, rows=rows)
+    collection, found = _read_partitions(node, sources, rows=rows, reader=reader)
     ordering = [d for d in found if d.rule_id == DAT_ORDERING]
     footer = [d for d in found if d.rule_id != DAT_ORDERING]
     return notes + collection, [(footer, len(footers)), (ordering, len(rows))]
@@ -373,10 +380,17 @@ def _asset_paths(node: Node, reader: AssetReader) -> set[str]:
         href = asset.get("href")
         if not isinstance(href, str) or not href:
             continue
-        located = reader.locate(node, href)
+        located = _located(node, href, reader)
         if located is not None and not located.is_remote:
             paths.add(located.source)
     return paths
+
+
+def _located(node: Node, href: str, reader: AssetReader) -> Locator | None:
+    try:
+        return reader.locate(node, href)
+    except Exception:  # the asset's own checks report it
+        return None
 
 
 def _schema_difference(reference: dict[str, str], other: dict[str, str]) -> str | None:

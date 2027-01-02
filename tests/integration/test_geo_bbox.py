@@ -13,6 +13,8 @@ import pytest
 pytest.importorskip("pyarrow")
 pytest.importorskip("rasterio")
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 from pyproj import CRS
 
 from rashid_core import validate
@@ -150,6 +152,11 @@ def test_empty_rows_with_infinite_boxes_are_left_out(
     boxes = [(x, y, x, y) for x, y in points[:4]] + [(_INF, _INF, -_INF, -_INF)] * 2
     right = [*points[0], *points[3]]
     root = parquet_item(tmp_path, points=points, bboxes=boxes, geo_column={"bbox": stated or right})
+    path = root / "roads" / "part" / "data.parquet"
+    table = pq.read_table(path)
+    empty = pa.array([*table.column("geometry").to_pylist()[:4], None, None], pa.binary())
+    table = table.set_column(table.schema.get_field_index("geometry"), "geometry", empty)
+    pq.write_table(table, path, row_group_size=2)
     assert [finding.expected for finding in _findings(root)] == ([right] if stated else [])
 
 

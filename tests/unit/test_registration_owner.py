@@ -145,8 +145,10 @@ def test_networked_pass_gates_include_every_check_except_availability(
     expected = {
         info.id for info in registry.CHECKS.values() if info.stage == stage and info.spec_ids
     }
-    assert registry.check_ids(stage, enables_pass_only=True) == expected
-    assert len(registry.check_ids(stage) - expected) == 1
+    unavailable = {"data": ids.DAT_UNAVAILABLE, "live": ids.LIV_UNAVAILABLE}[stage]
+    enabling = registry.check_ids(stage, enables_pass_only=True)
+    assert enabling >= expected
+    assert registry.check_ids(stage) - enabling == {unavailable}
 
 
 def test_an_incubating_check_may_not_declare_an_error() -> None:

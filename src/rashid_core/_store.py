@@ -443,10 +443,13 @@ def head_size(url: str) -> int:
         return length
 
 
-def get_range(url: str, start: int, end: int) -> bytes:
+_RANGE_IGNORED = "GET {} returned the whole object, or another part, in place of a range"
+
+
+def get_range(url: str, start: int, end: int, *, or_whole: bool = True) -> bytes:
     """Bytes ``start`` up to, not including, ``end``.
 
-    A server that ignores ``Range`` answers 200, which obstore refuses; then read whole and slice.
+    A server that ignores ``Range`` answers 200; then read whole and slice, or raise a StoreError.
     """
     _trace.count("http.ranges")
     with _trace.span("http.range"):
@@ -458,6 +461,8 @@ def get_range(url: str, start: int, end: int) -> bytes:
             try:
                 return obstore.get_range(*located, start=start, end=end).to_bytes()
             except NotSupportedError:
+                if not or_whole:
+                    raise StoreError(_RANGE_IGNORED.format(url)) from None
                 log.debug("GET %s: range ignored; reading the whole object", url)
                 return get(url)[start:end]
             except Exception as exc:  # obstore raises several types; the text has the status
@@ -467,9 +472,21 @@ def get_range(url: str, start: int, end: int) -> bytes:
         else:
             _fallback("GET", url, "obstore cannot request this path")
         with _urlopen(url, "GET", {"Range": f"bytes={start}-{end - 1}"}) as response:
+            ignored = response.status == HTTPStatus.OK
+            if not or_whole:
+                served = response.headers.get("Content-Range") or ""
+                total = re.fullmatch(rf"bytes {start}-{end - 1}/(\*|[0-9]+)", served)
+                part: bytes = b"" if ignored else response.read(end - start)
+                right = total is not None and (total[1] == "*" or int(total[1]) >= end)
+                if (
+                    response.status != HTTPStatus.PARTIAL_CONTENT
+                    or not right
+                    or len(part) < end - start
+                ):
+                    raise StoreError(_RANGE_IGNORED.format(url))
+                return part
             data: bytes = response.read()
-            status = response.status
-        return data[start:end] if status == HTTPStatus.OK else data
+        return data[start:end] if ignored else data
 
 
 def stream(url: str, chunk_size: int) -> Iterator[bytes]:

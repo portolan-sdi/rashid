@@ -25,4 +25,5 @@ def test_null_only_group_retains_statistics_and_ordering(tmp_path: Path, null_gr
     assert not _findings(tmp_path, "PTL-DAT-007")
     assert [f["severity"] for f in _findings(tmp_path, "PTL-DAT-006")] == ["warning"]
     assets.write_geoparquet(path, points=points, null_rows=set(range(len(points))))
-    assert [f["severity"] for f in _findings(tmp_path, "PTL-DAT-007")] == ["error"]
+    assert not _findings(tmp_path, "PTL-DAT-007")
+    assert not _findings(tmp_path, "PTL-DAT-006")

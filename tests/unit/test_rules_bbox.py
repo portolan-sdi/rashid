@@ -5,10 +5,13 @@ from typing import Any
 
 import pytest
 
-from rashid_core import validate
+from rashid_core import ValidationOptions, validate
 from tests.conftest import CatalogBuilder, findings_for, mutate_json
 
 pytestmark = pytest.mark.unit
+
+# These trees describe files that they do not hold.
+_METADATA = ValidationOptions(data=False)
 
 
 def _set_collection_bbox(root: Path, bbox: list[Any]) -> None:
@@ -52,7 +55,7 @@ def test_an_integer_past_the_largest_float_is_a_sentinel(
     catalog.collection("roads")
     root = catalog.write()
     _set_collection_bbox(root, [4.0, 50.0, value, 52.0])
-    findings = validate(root).findings
+    findings = validate(root, options=_METADATA).findings
     assert [(f.rule_id, f.json_pointer, f.actual) for f in findings] == [
         ("PTL-BBX-001", "/extent/spatial/bbox/0", value)
     ]

@@ -209,6 +209,12 @@ def main(
     "the assets inside the catalog tree, leaving assets hosted elsewhere unread.",
 )
 @click.option(
+    "--deep-raster",
+    is_flag=True,
+    help="Also decode every full-resolution block of each COG, to find a raster that lost its "
+    "pixels but kept its overviews. Slow: reads each raster in full, also over the network.",
+)
+@click.option(
     "--live/--no-live",
     "live",
     default=None,
@@ -245,6 +251,7 @@ def check(  # noqa: PLR0913, PLR0917 - Click passes one argument per CLI option
     schema_map: tuple[tuple[str, dict[str, Any]], ...],
     data: bool,
     data_scope: str,
+    deep_raster: bool,
     live: bool | None,
     live_base_url: str | None,
     list_all: bool,
@@ -264,6 +271,8 @@ def check(  # noqa: PLR0913, PLR0917 - Click passes one argument per CLI option
         raise click.UsageError("--all and --summary ask for opposite things.")
     if data_scope != "all" and not data:
         raise click.UsageError("--data-scope and --no-data ask for opposite things.")
+    if deep_raster and not data:
+        raise click.UsageError("--deep-raster and --no-data ask for opposite things.")
     if data_scope != "all" and isinstance(catalog, str):
         raise click.UsageError("--data-scope local reads the tree on disk; a catalog URL has none.")
     if live_base_url is not None and isinstance(catalog, str):
@@ -281,6 +290,7 @@ def check(  # noqa: PLR0913, PLR0917 - Click passes one argument per CLI option
                 schema_map=dict(schema_map),
                 data=data,
                 data_reader_factory=LocalOnlyReader if data_scope == "local" else None,
+                deep_raster=deep_raster,
                 live=live,
                 live_base_url=live_base_url,
             ),
