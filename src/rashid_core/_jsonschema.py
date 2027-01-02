@@ -408,10 +408,6 @@ def describe(error: Any) -> SchemaError:
     # RFC 6901 JSON pointer: "" at the document root, "/links/0/type" below.
     pointer = json_pointer(*error.absolute_path)
     message = error.message
-    if error.validator == "pattern":  # as the schema spells it
-        message = message.replace(
-            repr(error.validator_value), repr(error.validator_value.replace(r"\Z", "$"))
-        )
     if error.validator == "contains":
         requirement = _contains_requirement(error.validator_value)
         if requirement is not None:

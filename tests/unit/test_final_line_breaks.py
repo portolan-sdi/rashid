@@ -109,6 +109,21 @@ def test_both_engines_reject_a_last_line_break(schema: dict[str, Any], text: str
     assert "Z" not in error.message  # the message has the pattern as the schema spells it
 
 
+@pytest.mark.parametrize(
+    ("schema", "value"),
+    [
+        ({"pattern": "^a$"}, "b"),
+        ({"not": {"pattern": "^a$"}}, "a"),
+        ({"patternProperties": {"^a$": {}}, "additionalProperties": False}, {"b": 1}),
+    ],
+)
+def test_a_message_has_the_pattern_as_the_schema_spells_it(
+    schema: dict[str, Any], value: object
+) -> None:
+    (error,) = screened(compile_python(schema, draft7=True), None)(value)  # type: ignore[arg-type]
+    assert "'^a$'" in error.message
+
+
 def test_a_pattern_key_rejects_a_last_line_break() -> None:
     schema = {"patternProperties": {"^a$": {}}, "additionalProperties": False}
     python = compile_python(schema, draft7=True)

@@ -36,7 +36,21 @@ def loads_document(raw: bytes | str) -> tuple[Any, str | None]:
 _PATTERN_TOKEN = re.compile(r"\\.|\[(?:\\.|[^\]\\])*\]|\$", re.DOTALL)
 
 
+class _EcmaPattern(str):
+    """A translated pattern that an error message prints as the schema spells it."""
+
+    __slots__ = ("spelling",)
+    spelling: str
+
+    def __repr__(self) -> str:
+        return repr(self.spelling)
+
+
 @lru_cache(maxsize=256)
 def ecma_pattern(pattern: str) -> str:
     """A JSON Schema pattern for ``re``: in ECMA 262, ``$`` does not match before a last line break."""
-    return _PATTERN_TOKEN.sub(lambda token: r"\Z" if token[0] == "$" else token[0], pattern)
+    translated = _EcmaPattern(
+        _PATTERN_TOKEN.sub(lambda token: r"\Z" if token[0] == "$" else token[0], pattern)
+    )
+    translated.spelling = pattern
+    return translated
