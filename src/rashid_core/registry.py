@@ -23,6 +23,7 @@ from rashid_core.rules.assets import (
     CogMediaTypeRule,
     CollectionDataRule,
     DataAssetSingleFileRule,
+    DeclaredTypeRule,
     ItemDataRule,
     PMTilesDataRule,
 )
@@ -168,6 +169,7 @@ DEFAULT_RULES: tuple[Rule, ...] = (
     DataAssetSingleFileRule(),
     AssetTitleDescriptionRule(),
     CogMediaTypeRule(),
+    DeclaredTypeRule(),
     AssetFileFieldsRule(),
     ChecksumMultihashRule(),
     CatalogAssetsRule(),

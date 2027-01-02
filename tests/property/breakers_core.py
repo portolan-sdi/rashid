@@ -380,6 +380,20 @@ breaks("PTL-AST-002")(_data_asset(href="s3://bucket/data.parquet"))
 breaks("PTL-AST-012")(_data_asset(href="./data-*.parquet"))
 breaks("PTL-AST-010")(_data_asset(title=""))
 breaks("PTL-AST-006")(_data_asset(href="./data.tif", type="image/tiff; application=geotiff"))
+breaks("PTL-AST-014")(
+    _edit_collection(
+        lambda data: data["assets"].update(
+            {
+                "notes": {
+                    "href": "./notes.md",
+                    "type": "application/json",
+                    "roles": ["metadata"],
+                    "title": "Notes",
+                }
+            }
+        )
+    )
+)
 breaks("PTL-AST-004")(
     _data_asset(
         **{"file:checksum": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b8"}

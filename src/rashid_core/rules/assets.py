@@ -6,15 +6,23 @@ Field presence and form only; the data pass checks sizes and checksums against t
 from __future__ import annotations
 
 from collections.abc import Iterable
+from pathlib import PurePosixPath
 from typing import Any
+from urllib.parse import unquote
 
 from rashid_core._href import split_href
 from rashid_core._media import (
     COG_MEDIA_TYPE,
+    STYLE_MEDIA_TYPE,
     is_cog_media_type,
     is_pmtiles_asset,
     is_raster_data_asset,
+    is_tiff_media_type,
     is_zarr_store_asset,
+    media_base_type,
+    names_a_format,
+    serves_declared_type,
+    suffix_media_type,
 )
 from rashid_core._multihash import is_well_formed_multihash
 from rashid_core._stac import (
@@ -22,8 +30,10 @@ from rashid_core._stac import (
     assets_of,
     declares_geometry,
     https_alternate,
+    indexed_links_of,
     is_on_another_host,
     is_source_asset,
+    read_target,
     roles_of,
 )
 from rashid_core.catalog import CatalogGraph, Node
@@ -192,6 +202,97 @@ class AssetTitleDescriptionRule(Rule):
                         json_pointer=json_pointer(field, prefix=pointer),
                         fix_hint=f"add a '{field}' that tells a reader what this file holds",
                     )
+
+
+# Each Source Cooperative page shows the file that the data host serves at the same path.
+_SOURCE_COOP_PAGES = ("source.coop", "www.source.coop")
+_SOURCE_COOP_DATA = "data.source.coop"
+
+
+class DeclaredTypeRule(Rule):
+    """A declared type names the format that the href leads to.
+
+    A page typed ``text/html`` can show any file, so it is not judged by its suffix.
+    """
+
+    id = "PTL-AST-014"
+    spec_ids = ("PORTO-CORE-025", "PORTO-CORE-026", "PORTO-CORE-035")
+    default_severity = Severity.WARNING
+    description = "a declared type should name the format that the href leads to"
+    kinds = ("catalog", "collection", "item")
+
+    def check(self, node: Node, graph: CatalogGraph) -> Iterable[Finding]:
+        for pointer, key, asset in assets_of(node):
+            yield from self._check_page(node, pointer, f"asset '{key}'", asset)
+            yield from self._check_alternate(node, pointer, key, asset)
+            yield from self._check_suffix(node, pointer, key, asset)
+        for index, link in indexed_links_of(node):
+            pointer = json_pointer("links", index)
+            yield from self._check_page(node, pointer, f"link rel:{link.get('rel')!r}", link)
+
+    def _check_suffix(
+        self, node: Node, pointer: str, key: str, asset: dict[str, Any]
+    ) -> Iterable[Finding]:
+        href, declared = asset.get("href"), str(asset.get("type"))
+        if not isinstance(href, str) or media_base_type(asset.get("type")) in ("", "text/html"):
+            return
+        expected = suffix_media_type(href)
+        primary = "data" in roles_of(asset) and not is_source_asset(asset)
+        if (primary and is_tiff_media_type(expected)) or is_zarr_store_asset(asset):
+            return  # their own rules judge the type
+        if expected is None or serves_declared_type(declared, expected):
+            return  # a general type such as application/octet-stream makes no claim
+        if not serves_declared_type(expected, declared):
+            style = expected == "application/json" and "style" in roles_of(asset)
+            wanted = STYLE_MEDIA_TYPE if style else expected
+            yield self.finding(
+                node,
+                f"asset '{key}' declares type '{declared}', but the suffix of its"
+                f" href '{href}' stands for '{expected}'",
+                json_pointer=json_pointer("type", prefix=pointer),
+                fix_hint=f"set type to '{wanted}', or correct the href",
+                expected=wanted,
+                actual=declared,
+            )
+
+    def _check_alternate(
+        self, node: Node, pointer: str, key: str, asset: dict[str, Any]
+    ) -> Iterable[Finding]:
+        """The page check for the alternate that a client reads in place of the href."""
+        target, alternates = read_target(asset), asset.get("alternate")
+        if target is None or target == asset.get("href") or not isinstance(alternates, dict):
+            return
+        name, alternate = next(
+            (name, alternate)
+            for name, alternate in alternates.items()
+            if isinstance(alternate, dict) and alternate.get("href") == target
+        )
+        subject = f"the alternate '{name}' of asset '{key}'"
+        pointer = json_pointer("alternate", name, prefix=pointer)
+        yield from self._check_page(node, pointer, subject, {**asset, **alternate})
+
+    def _check_page(
+        self, node: Node, pointer: str, subject: str, entry: dict[str, Any]
+    ) -> Iterable[Finding]:
+        href, declared = entry.get("href"), media_base_type(entry.get("type"))
+        parsed = split_href(href) if isinstance(href, str) else None
+        web = parsed is not None and parsed.scheme.lower() in ("http", "https", "")
+        if parsed is None or not web or parsed.hostname not in _SOURCE_COOP_PAGES:
+            return
+        if (
+            names_a_format(declared)
+            and declared != "text/html"
+            and not parsed.path.startswith("/api/")
+        ):
+            yield self.finding(
+                node,
+                f"{subject} declares type '{declared}', but source.coop answers with a web page",
+                json_pointer=json_pointer("href", prefix=pointer),
+                fix_hint=f"use https://{_SOURCE_COOP_DATA}{parsed.path}, which serves the file"
+                if PurePosixPath(path := unquote(parsed.path)).suffix and not path.endswith("/")
+                else "link to the file itself, or set type to 'text/html'",
+                actual=href,
+            )
 
 
 class CogMediaTypeRule(Rule):

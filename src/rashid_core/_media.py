@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from pathlib import PurePosixPath
 from typing import Any, Literal
+from urllib.parse import unquote
 
 from rashid_core._href import split_href
 from rashid_core._stac import assets_of, is_source_asset, roles_of
@@ -10,6 +12,7 @@ from rashid_core.catalog import Node
 
 PMTILES_MEDIA_TYPE = "application/vnd.pmtiles"
 PARQUET_MEDIA_TYPE = "application/vnd.apache.parquet"
+STYLE_MEDIA_TYPE = "application/vnd.mapbox.style+json"
 COPC_MEDIA_TYPE = "application/vnd.laszip+copc"
 # incubating/zarr.md, Access: a Zarr store asset has this media type with a version parameter,
 # and MAY add more such as `profile=multiscales`. PTL-ZAR-004 judges the whole declaration.
@@ -113,6 +116,36 @@ def serves_declared_type(declared: object, served: str) -> bool:
     return any({wanted, given} <= names for names in _SAME_FORMAT)
 
 
+# The type of each filename suffix that stands for one format.
+_SUFFIX_TYPES = {
+    ".md": "text/markdown",
+    ".json": "application/json",
+    ".geojson": "application/geo+json",
+    ".csv": "text/csv",
+    ".parquet": PARQUET_MEDIA_TYPE,
+    ".pmtiles": PMTILES_MEDIA_TYPE,
+    ".tif": _TIFF_MEDIA_TYPE,
+    ".tiff": _TIFF_MEDIA_TYPE,
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+}
+
+
+def suffix_media_type(href: str) -> str | None:
+    """The type that the filename suffix of ``href`` stands for; None when it stands for none.
+
+    A query can choose what the server sends, so its href has no suffix.
+    """
+    parsed = split_href(href)
+    if parsed is None or parsed.scheme == "data" or "?" in href.partition("#")[0]:
+        return None
+    name = unquote(parsed.path.rpartition("/")[2])
+    # An escaped slash at the end names a directory, as a plain one does.
+    return None if name.endswith("/") else _SUFFIX_TYPES.get(PurePosixPath(name).suffix.lower())
+
+
 def names_a_zarr_store(value: object) -> bool:
     """Whether a media type names a Zarr store, however it is spelled (Icechunk excluded).
 
@@ -175,7 +208,9 @@ def is_raster_data_asset(asset: dict[str, Any]) -> bool:
     if not isinstance(href, str):
         return False
     parsed = split_href(href)
-    return parsed is not None and parsed.path.lower().endswith(TIFF_SUFFIXES)
+    if parsed is None or parsed.scheme == "data":  # a data URL holds the file, and no name
+        return False
+    return unquote(parsed.path).lower().endswith(TIFF_SUFFIXES)
 
 
 def is_overview_asset(asset: dict[str, Any]) -> bool:
