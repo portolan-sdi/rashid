@@ -89,6 +89,11 @@ def default_validator(*, allow_network: bool = False) -> ExtensionValidator:
     return _validate
 
 
+def declared_extensions(graph: CatalogGraph) -> set[str]:
+    """The URI of each extension version that an object declares."""
+    return {uri for node in schema_nodes(graph) for uri in _declared(node)}
+
+
 def _declared(node: Node) -> list[str]:
     """The extension URIs an object declares, minus the Portolan profile URI.
 

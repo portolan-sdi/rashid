@@ -19,6 +19,7 @@ from rashid_core._href import (
     split_catalog_url,
 )
 from rashid_core._jsonschema import SchemaError
+from rashid_core._not_checked import disabled_rules, files_not_read, schemas_not_used
 from rashid_core._profile import declared_schema_uris
 from rashid_core.catalog import ROOT_CATALOG, UNREADABLE, CatalogGraph
 from rashid_core.config import RulesConfig
@@ -95,14 +96,14 @@ class ValidationOptions:
     max_documents: int = DEFAULT_MAX_DOCUMENTS
 
 
-def _data_coverage(graph: CatalogGraph, options: ValidationOptions) -> DataCoverage:
+def _data_scope(options: ValidationOptions) -> str | None:
     """What the data pass could read; only rashid's own readers and validator make that known."""
     factory = options.data_reader_factory
     if options.data_validator is None and factory is LocalOnlyReader:
-        return DataCoverage("local", *LocalOnlyReader(graph).count_unread())
+        return "local"
     if options.data_validator is None and (factory is None or factory is FilesystemHttpReader):
-        return DataCoverage("all", 0)
-    return DataCoverage(None)
+        return "all"
+    return None
 
 
 def _runs_live(config: RulesConfig, options: ValidationOptions) -> bool:
@@ -468,11 +469,17 @@ def _validate_graph(
     findings = cap_incubating(findings)
     findings.sort(key=lambda f: (f.path, f.rule_id, f.message))
     declared = declared_schema_uris(graph.root)
+    scope = _data_scope(options) if "data" in ran else "none"
     return Report(
         findings=findings,
         files_checked=len(graph.nodes),
         declared_profile=declared[0] if len(declared) == 1 else None,
         passes=("metadata", *ran),
         live=coverage if "live" in ran else None,
-        data=_data_coverage(graph, options) if "data" in ran else DataCoverage(),
+        data=DataCoverage(scope),
+        not_checked=[
+            *files_not_read(graph, scope, disabled=options.data),
+            *schemas_not_used(graph, structural=options.structural, extensions=options.extensions),
+            *disabled_rules(config, rules),
+        ],
     )

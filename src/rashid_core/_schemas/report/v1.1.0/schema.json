@@ -15,6 +15,7 @@
     "info_count",
     "summary",
     "data",
+    "not_checked",
     "findings"
   ],
   "properties": {
@@ -102,18 +103,39 @@
     "data": {
       "description": "Which files the data pass could read.",
       "type": "object",
-      "required": ["scope", "unread_remote_assets"],
+      "required": ["scope"],
       "properties": {
         "scope": {
           "description": "`all`, `local` for the files in the catalog directory only, or `none` when the pass did not run. Null when the caller gave a reader or a validator of its own, because rashid does not know what it reads.",
           "enum": ["all", "local", "none", null]
-        },
-        "unread_remote_assets": {
-          "description": "The remote assets that were not read because of the scope. Null when `scope` is `none` or null, because nothing counted them. The files of a remote `partition:glob` are not assets and do not count.",
-          "anyOf": [{"$ref": "#/$defs/count"}, {"type": "null"}]
         }
       },
       "additionalProperties": false
+    },
+    "not_checked": {
+      "description": "What the run left out because of an option, the configuration, or an absent file. Empty when it left out nothing of these. `passes` says which passes ran, and the findings name each file that a pass could not read.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["what", "count", "reason", "names"],
+        "properties": {
+          "what": {
+            "description": "`assets` and `partition_globs`: their files were not read. `remote_assets` and `remote_partition_globs`: the same, for files on a host. `files`: local files that assets name. `objects`: the STAC objects, which the STAC core schemas did not check. `extension_schemas`: the schemas of the extension versions that objects declare. `rules`: check ids.",
+            "enum": ["assets", "partition_globs", "remote_assets", "remote_partition_globs", "files", "objects", "extension_schemas", "rules"]
+          },
+          "count": {"type": "integer", "minimum": 1},
+          "reason": {
+            "description": "`no_data` and `local_scope`: the options `--no-data` and `--data-scope local`. `no_structural` and `no_extensions`: the options of these names. `absent`: the catalog directory does not have the files. `disabled`: the configuration disables the rules, or each rule that reads files.",
+            "enum": ["no_data", "local_scope", "no_structural", "no_extensions", "absent", "disabled"]
+          },
+          "names": {
+            "description": "Each rule id for `rules`; empty for the others.",
+            "type": "array",
+            "items": {"type": "string"}
+          }
+        },
+        "additionalProperties": false
+      }
     },
     "live": {
       "description": "What the live pass covered, present when that pass ran.",

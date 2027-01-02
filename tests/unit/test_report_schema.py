@@ -12,7 +12,7 @@ from click.testing import CliRunner
 from jsonschema import Draft202012Validator
 
 from rashid_core import ValidationOptions, _profile, validate
-from rashid_core.cli import main
+from rashid_core.cli import _LEFT_OUT, _REASONS, main
 from rashid_core.report import (
     HOSTING_CHECKS,
     REPORT_SCHEMA_URI,
@@ -20,6 +20,7 @@ from rashid_core.report import (
     DataCoverage,
     LinkCoverage,
     LiveCoverage,
+    NotChecked,
     Report,
 )
 from tests.conftest import PORTOLAN_URI, CatalogBuilder, default_asset, mutate_json
@@ -85,21 +86,37 @@ def test_a_live_report_states_its_coverage(catalog: CatalogBuilder) -> None:
 
 
 @pytest.mark.parametrize(
-    ("scope", "unread", "right"),
+    ("scope", "right"),
+    [("all", True), ("local", True), ("none", True), (None, True), ("remote", False)],
+)
+def test_the_data_block_follows_the_schema(scope: str | None, right: bool) -> None:
+    report = Report(data=DataCoverage(scope)).to_dict()
+    assert report["data"] == {"scope": scope}
+    assert Draft202012Validator(_schema()).is_valid(report) is right
+
+
+def _values(name: str) -> set[str]:
+    values: list[str] = _schema()["properties"]["not_checked"]["items"]["properties"][name]["enum"]
+    return set(values)
+
+
+def test_the_schema_and_the_text_report_know_the_same_values() -> None:
+    assert set(_LEFT_OUT) == _values("what")
+    assert set(_REASONS) == _values("reason")
+
+
+@pytest.mark.parametrize(
+    ("left_out", "right"),
     [
-        ("all", 0, True),
-        ("local", 3, True),
-        ("none", None, True),
-        (None, None, True),
-        ("local", -1, False),
-        ("remote", 0, False),
+        (NotChecked("rules", 2, "disabled", ("PTL-AST-010", "PTL-TTL-002")), True),
+        (NotChecked("files", 1, "absent"), True),
+        (NotChecked("files", 0, "absent"), False),
+        (NotChecked("files", 1, "bored"), False),
+        (NotChecked("moods", 1, "absent"), False),
     ],
 )
-def test_the_data_block_follows_the_schema(
-    scope: str | None, unread: int | None, right: bool
-) -> None:
-    report = Report(data=DataCoverage(scope, unread)).to_dict()
-    assert report["data"] == {"scope": scope, "unread_remote_assets": unread}
+def test_what_was_not_checked_follows_the_schema(left_out: NotChecked, right: bool) -> None:
+    report = json.loads(json.dumps(Report(not_checked=[left_out]).to_dict()))
     assert Draft202012Validator(_schema()).is_valid(report) is right
 
 

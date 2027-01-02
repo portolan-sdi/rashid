@@ -33,6 +33,36 @@ _SUMMARY_THRESHOLD = 50
 _EXAMPLES_PER_RULE = 3
 
 
+# One and many of each ``NotChecked.what``, then the end of the sentence for each reason.
+_LEFT_OUT = {
+    "assets": ("the file of 1 asset", "the files of {} assets"),
+    "partition_globs": ("the files of 1 partition:glob", "the files of {} partition:glob values"),
+    "remote_assets": ("1 remote asset", "{} remote assets"),
+    "remote_partition_globs": (
+        "the files of 1 remote partition:glob",
+        "the files of {} remote partition:glob values",
+    ),
+    "files": ("1 file", "{} files"),
+    "objects": ("the STAC schema of 1 object", "the STAC schemas of {} objects"),
+    "extension_schemas": ("1 extension schema", "{} extension schemas"),
+    "rules": ("1 rule", "{} rules"),
+}
+_REASONS = {
+    "no_data": ", because --no-data skips them",
+    "local_scope": ", because --data-scope local reads only local files",
+    "no_structural": ", because --no-structural skips them",
+    "no_extensions": ", because --no-extensions skips them",
+    "absent": " that the catalog directory does not have",
+    "disabled": ", because the configuration disables the checks",
+}
+_SIZES = "the sizes of the COG, Parquet, PMTiles, and COPC assets on the publish host"
+# Without and with the live pass.
+_ON_HOST = (
+    f" Add --live to compare {_SIZES} without a download.",
+    f" --live compares only {_SIZES}.",
+)
+
+
 class CatalogLocation(click.ParamType[Path | str]):
     """An existing local path, or the https URL a catalog is published under.
 
@@ -359,24 +389,18 @@ def _print_human(report: Report, *, list_all: bool = False, force_summary: bool 
 
 
 def _print_not_checked(report: Report) -> None:
-    """One line on the files that the options left out, as the totals do not show them."""
-    data = report.data
-    left_out = []
-    if data.unread_remote_assets:
-        left_out.append(f"{data.unread_remote_assets} remote asset(s)")
-    if data.unread_globs:
-        left_out.append(f"the files of {data.unread_globs} remote partition:glob value(s)")
-    # No pass ran when the root catalog could not be read.
-    if not report.passes or (data.scope != "none" and not left_out):
-        return
-    why = f"{' and '.join(left_out)} were not read" if left_out else "--no-data skipped the files"
-    sizes = "COG, Parquet, PMTiles, and COPC assets on the publish host"
-    end = (
-        f", except the sizes that --live compares: those of {sizes}."
-        if report.live is not None
-        else f". Add --live to compare the sizes of {sizes} without a download."
-    )
-    click.echo(f"Not checked: {why}, so their sizes, checksums, and formats are not verified{end}")
+    """One line for each reason that a run left something out, as the totals do not show it."""
+    groups: dict[str, list[str]] = {}
+    for left_out in report.not_checked:
+        one, many = _LEFT_OUT[left_out.what]
+        phrase = one if left_out.count == 1 else many.format(left_out.count)
+        names = f" ({', '.join(left_out.names)})" if left_out.names else ""
+        groups.setdefault(left_out.reason, []).append(phrase + names)
+    for reason, phrases in groups.items():
+        *most, last = phrases
+        listed = f"{', '.join(most)} and {last}" if most else last
+        end = _ON_HOST[report.live is not None] if reason in ("no_data", "local_scope") else ""
+        click.echo(f"Not checked: {listed}{_REASONS[reason]}.{end}")
 
 
 def _print_coverage(live: LiveCoverage) -> None:
