@@ -454,3 +454,12 @@ def test_head_keeps_the_content_type(https_server: HttpsServer, path: str) -> No
         "content-length": "3",
         "content-type": "image/png",
     }
+
+
+def test_urllib_refuses_a_redirect_to_a_url_with_a_password(https_server: HttpsServer) -> None:
+    target = https_server.url("new.json").replace("https://", "https://user:secret@")
+    https_server.routes["/old.json?v=1"] = Route(status=302, headers={"Location": target})
+    with pytest.raises(_store.StoreError, match="user name or a password refused") as raised:
+        _store.get(https_server.url("old.json?v=1"))
+    assert "secret" not in str(raised.value)
+    assert len(https_server.seen) == 1

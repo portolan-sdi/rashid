@@ -430,12 +430,13 @@ def test_a_relative_redirect_differs_from_its_location_by_dots_alone(
 def test_one_port_has_one_authority(port: int, zeros: int, host: str) -> None:
     spelled = f"https://{host}:{'0' * zeros}{port}/x"
     plain = host.lower()
-    assert href_host(spelled) == (plain if port == 443 else f"{plain}:{port}")
+    bare = plain.rpartition("@")[2]  # a host has no user
+    assert href_host(spelled) == (bare if port == 443 else f"{bare}:{port}")
 
 
 @pytest.mark.parametrize("host", ["h.org", "[::1]", "u:1@h.org"])
 def test_an_empty_port_is_the_default_port(host: str) -> None:
-    assert href_host(f"https://{host}:/x") == host
+    assert href_host(f"https://{host}:/x") == host.rpartition("@")[2]
 
 
 @pytest.mark.parametrize("authority", ["h:99999", "h:port"])

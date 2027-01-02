@@ -14,6 +14,7 @@ import pyarrow.parquet as pq
 import rasterio
 
 from rashid_core import _store, _trace
+from rashid_core._href import shown_text
 from rashid_core.data.reader import Locator
 
 
@@ -189,3 +190,9 @@ def remote_partition_files(
     )
     matched = sorted((key, size) for key, size in listed if regex.fullmatch(key))
     return matched, len(listed), truncated
+
+
+def error_text(exc: BaseException, files: AssetFiles) -> str:
+    """What ``exc`` or its cause says, without the query of the asset's URL, which can be secret."""
+    url = files.located.source if files.located.is_remote else None
+    return shown_text(str(exc.__cause__ or exc), url)

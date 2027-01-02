@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from rashid_core import _store, _trace
-from rashid_core._href import is_catalog_url, normalize_live_base, split_catalog_url
+from rashid_core._href import is_catalog_url, normalize_live_base, shown_url, split_catalog_url
 from rashid_core._jsonschema import SchemaError
 from rashid_core._profile import declared_schema_uris
 from rashid_core.catalog import ROOT_CATALOG, CatalogGraph
@@ -253,10 +253,12 @@ def _validate_url(
             return _missing_root(f"root catalog.json cannot be fetched: {exc}")
         status = crawled.statuses.get(root_url)
         if status is None:  # pragma: no cover - crawl raises FetchError for the root
-            return _missing_root(f"root catalog.json cannot be fetched: GET {root_url} failed")
+            return _missing_root(
+                f"root catalog.json cannot be fetched: GET {shown_url(root_url)} failed"
+            )
         if not _store.is_success(status):
             return _missing_root(
-                f"root catalog.json cannot be fetched: GET {root_url} returned {status}"
+                f"root catalog.json cannot be fetched: GET {shown_url(root_url)} returned {status}"
             )
         graph = _load(Path(tmp))
         graph.base_url = base
@@ -292,7 +294,7 @@ def _partial_tree_findings(crawled: Crawl, root_url: str) -> list[Finding]:
             rule_id=GEN_PARTIAL_TREE,
             severity=Severity.INFO,
             message=(
-                f"catalog read by following links from {root_url}: {crawled.documents}"
+                f"catalog read by following links from {shown_url(root_url)}: {crawled.documents}"
                 " document(s); a file no link names is invisible, so PTL-LNK-002 cannot"
                 " report an unlinked object and PTL-COL-005 cannot see undeclared scene files"
             ),
@@ -318,9 +320,9 @@ def _partial_tree_findings(crawled: Crawl, root_url: str) -> list[Finding]:
             Finding(
                 rule_id=GEN_PARTIAL_TREE,
                 severity=Severity.WARNING,
-                message=f"document could not be read: {failed_url}: {error}",
+                message=f"document could not be read: {shown_url(failed_url)}: {error}",
                 path=str(ROOT_CATALOG),
-                fix_hint=f"check that the host serves {failed_url} as a plain https document",
+                fix_hint=f"check that the host serves {shown_url(failed_url)} as a plain https document",
             )
         )
     return findings

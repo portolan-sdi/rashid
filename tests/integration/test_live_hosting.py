@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import socket
 from collections.abc import Iterator
 from http import HTTPStatus
@@ -13,9 +14,9 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from rashid_core import _store, validate_live
+from rashid_core import LiveCoverage, _store, validate_live
 from rashid_core._href import containment_href, href_host
-from rashid_core._media import PARQUET_MEDIA_TYPE
+from rashid_core._media import PARQUET_MEDIA_TYPE, PMTILES_MEDIA_TYPE
 from rashid_core.catalog import CatalogGraph
 from rashid_core.ids import (
     LIV_CORS_ORIGIN,
@@ -29,7 +30,7 @@ from rashid_core.ids import (
     LIV_UNAVAILABLE,
     ZAR_CORS,
 )
-from rashid_core.live import ProbeResponse, _DefaultProber
+from rashid_core.live import ProbeResponse, _DefaultProber, _unprobeable_assets
 from rashid_core.model import Severity
 from tests._https import HttpsServer, Route, serving
 from tests.conftest import CatalogBuilder
@@ -598,6 +599,59 @@ def test_a_host_that_speaks_only_http_1_0_is_reported_once(
     assert {f.severity for f in found} <= {Severity.WARNING}  # no publish base
 
 
+# --- an href that no client can send --------------------------------------------------
+
+
+def _with_password(url: str) -> str:
+    return url.replace("https://", "https://user:secret@")
+
+
+def test_an_asset_with_credentials_is_not_probed_and_hides_no_error(
+    host: HttpsServer, catalog: CatalogBuilder
+) -> None:
+    """The asset and the link come first in every order that the pass uses."""
+    asset = {"type": PARQUET_MEDIA_TYPE, "roles": ["data"]}
+    store = {"type": "application/vnd.zarr; version=3", "roles": ["data"]}
+    catalog.collection(
+        "roads",
+        assets={
+            "a": {**asset, "href": _with_password(host.url("a"))},
+            "b": {**asset, "href": host.url("x"), "file:size": 1},
+            "c": {**asset, "href": host.url("missing")},
+            "d": {**store, "href": _with_password(host.url("d.zarr"))},
+        },
+        links=[
+            {"rel": "about", "href": _with_password(host.url("a.md"))},
+            {"rel": "about", "href": host.url("gone.md")},
+        ],
+    )
+    coverage = LiveCoverage()
+    graph = CatalogGraph.load(catalog.write())
+    findings = validate_live(graph, base_url=_with_password(host.base), coverage=coverage)
+
+    rules = [f.rule_id for f in findings]
+    assert rules.count(LIV_HEAD_LENGTH) == rules.count(LIV_NOT_SERVED) == 1
+    assert any(f.rule_id == LIV_LINK_TARGET and "gone.md" in f.message for f in findings)
+    (note,) = [f for f in findings if "user name or password" in f.message]
+    assert "2 asset(s) or link(s) not probed" in note.message
+    assert ZAR_CORS not in rules  # a failed request gives one
+    assert coverage.not_probed == 2
+    assert not any(s.path.startswith(("/a", "/d")) and s.path != "/AGENTS.md" for s in host.seen)
+
+
+@pytest.mark.parametrize(
+    ("name", "path"), [("a b", "/a%20b"), ("a\tb", "/ab"), ("a\x01b", "/a%01b")]
+)
+def test_a_space_or_a_control_character_goes_out_as_a_browser_sends_it(
+    host: HttpsServer, name: str, path: str
+) -> None:
+    host.routes[f"{path}?sig=1%202"] = host.routes["/x"]
+    host.routes[f"OPTIONS {path}?sig=1%202"] = host.routes["OPTIONS /x"]
+
+    assert _check(host.url(f"{name}?sig=1 2"), host.url("x")) == []
+    assert {s.path for s in host.seen if s.method == "HEAD"} == {"/x", f"{path}?sig=1%202"}
+
+
 @pytest.mark.parametrize("status", [503, None])
 def test_a_file_that_is_busy_once_is_served_also_on_a_host_with_a_dead_redirect(
     host: HttpsServer, dead_url: str, status: int | None
@@ -642,3 +696,31 @@ def test_a_file_that_is_replaced_before_its_head_is_no_fault(
     host.routes[f"HEAD /{path}"] = Route(body=_BODY[:90], headers={**_POLICY, "ETag": etag})
     host.routes[f"OPTIONS /{path}"] = Route(status=204, headers=dict(_POLICY))
     assert [f.rule_id for f in _check(host.url(path))] == found
+
+
+def test_a_source_store_on_another_host_is_listed_as_not_probed(
+    host: HttpsServer, catalog: CatalogBuilder
+) -> None:
+    store = {
+        "href": "s3://bucket/x.zarr",
+        "type": "application/vnd.zarr; version=3",
+        "alternate": {"https": {"href": "https://up.example/x.zarr"}},
+    }
+    assets = {role: {**store, "roles": [role]} for role in ("data", "source")}
+    catalog.collection("roads", assets=assets)
+    graph = CatalogGraph.load(catalog.write())
+    assert _unprobeable_assets(graph, host.base) == ["roads/collection.json#/assets/source"]
+
+
+def test_a_pmtiles_link_with_credentials_is_listed_as_not_probed(
+    host: HttpsServer, catalog: CatalogBuilder
+) -> None:
+    hrefs = [_with_password(host.url("a.pmtiles")), host.url("x")]
+    links = [{"rel": "pmtiles", "href": href, "type": PMTILES_MEDIA_TYPE} for href in hrefs]
+    catalog.collection("roads", links=links)
+    document = next(catalog.write().glob("*/collection.json"))
+    at = [link["href"] for link in json.loads(document.read_text("utf-8"))["links"]].index(hrefs[0])
+    findings = validate_live(CatalogGraph.load(document.parent.parent), base_url=host.base)
+    (note,) = [f for f in findings if "user name or password" in f.message]
+    assert note.message.startswith("1 asset(s) or link(s) not probed")
+    assert note.message.endswith(f": roads/collection.json#/links/{at}")

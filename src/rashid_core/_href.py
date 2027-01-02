@@ -45,9 +45,9 @@ def relative_href(source: str, target: str) -> str:
 
 
 def href_host(href: str) -> str:
-    """Live authority key, using the shared authority normalization."""
+    """The host and port of ``href`` in one spelling, without a user name or a password."""
     parsed = split_href(href)
-    return url_authority(parsed) if parsed is not None else ""
+    return url_authority(parsed).rpartition("@")[2] if parsed is not None else ""
 
 
 def off_https_reference(href: str) -> bool:
@@ -128,7 +128,8 @@ def redirect_url(url: str, location: str) -> str | None:
 def has_credentials(url: str) -> bool:
     """Whether a URL names a user or a password."""
     parsed = split_href(url)
-    return parsed is not None and bool(parsed.username or parsed.password)
+    named = parsed is not None and bool(parsed.username or parsed.password)
+    return named or _USER_INFO.match(url.strip(_CONTROLS_AND_SPACE)) is not None
 
 
 def same_origin(first: str, second: str) -> bool:
@@ -169,7 +170,7 @@ def split_catalog_url(url: str) -> tuple[str, str]:
     """
     parsed = split_href(url)
     if parsed is None or not is_https_href(url) or not parsed.netloc:
-        raise ValueError(f"catalog URL must be https, got: {url!r}")
+        raise ValueError(f"catalog URL must be https, got: {shown_url(url)!r}")
     parsed = parsed._replace(query="", fragment="")
     parsed = parsed._replace(scheme=parsed.scheme.lower(), netloc=parsed.netloc.lower())
     path = parsed.path
@@ -189,6 +190,60 @@ def is_https_href(href: str) -> bool:
 def containment_href(href: str) -> str:
     """Href spelling used for containment, without query or fragment."""
     return href.split("#", 1)[0].split("?", 1)[0]
+
+
+_CONTROLS_AND_SPACE = "".join(map(chr, range(33)))
+# A browser reads any number of slashes, and backslashes, before the host.
+_USER_INFO = re.compile(
+    r"^((?i:https?):[/\\]*|[A-Za-z][A-Za-z0-9+.-]*:[/\\]+|[/\\]{2,})(?:[^/\\?#][^/?#]*)?@"
+)
+# The bound keeps a long text without a URL from a search in quadratic time.
+_URL_IN_TEXT = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.-]{0,30}:|(?<![A-Za-z0-9+.:/-]))//[^\s\"<>]+")
+# The rest of a longer query, without the punctuation of the sentence.
+_QUERY_REST = r"(?:[^\s\"<>]*[^\s\"<>,.:;)\]'])?"
+_QUERY_IN_TEXT = re.compile(r"\?[^\s\"<>]*[^\s\"<>,.:;)\]']")
+_NEXT_URL = re.compile(r",(?=(?:[A-Za-z][A-Za-z0-9+.-]{0,30}:)?//)")
+
+
+def shown_url(href: str) -> str:
+    """Href spelling for a message: no query or fragment, and no user name or password.
+
+    Each of those can hold a secret, and a report can be public.
+    """
+    # A URL parser drops these characters too.
+    plain = containment_href(href).strip(_CONTROLS_AND_SPACE)
+    return _USER_INFO.sub(r"\1", re.sub(r"[\t\r\n]", "", plain))
+
+
+def _shown_urls(found: re.Match[str]) -> str:
+    """One URL of a text, or several with a comma between them, as a repeated header has."""
+    return ",".join(map(shown_url, _NEXT_URL.split(containment_href(found[0]))))
+
+
+def shown_value(value: object) -> object:
+    """A header or a field without the secrets of a URL, or of several URLs, in it."""
+    return shown_text(shown_url(value)) if isinstance(value, str) else value
+
+
+def shown_text(text: str, url: str | None = None) -> str:
+    """``text``, such as the message of a transport error, with each URL as :func:`shown_url`.
+
+    Pass the ``url`` of the request when it can hold a space, which ends a URL in a text.
+    """
+    if url:
+        suffix = href_suffix(url)
+        rest = _QUERY_REST if suffix else ""
+        text = re.sub(re.escape(url) + rest, lambda _: shown_url(url), text)
+        # An error can name the path alone.
+        query, _, fragment = suffix.partition("#")
+        # GDAL can name only what follows the last slash, also when the query has that slash.
+        tails = {part.rpartition("/")[2] for part in (suffix, query) if "/" in part}
+        # A short part can stand inside a longer one.
+        for part in sorted({suffix, query, f"#{fragment}", *tails}, key=len, reverse=True):
+            whole = rf"(?<!\w){re.escape(part)}(?!\w)" if part in tails else re.escape(part) + rest
+            text = re.sub(whole, "", text) if part.strip("?#") else text
+    # A space ends a URL in a text, so the query of an unknown one can stand apart from it.
+    return _QUERY_IN_TEXT.sub("", _URL_IN_TEXT.sub(_shown_urls, text))
 
 
 def href_suffix(href: str) -> str:
@@ -316,22 +371,19 @@ def crawl_mirror_path(href: str) -> str | None:
     return path if path is not None and not _ENCODED_SLASH.search(path) else None
 
 
-_CONTROLS_AND_SPACE = "".join(map(chr, range(33)))
-
-
 def normalize_live_base(base_url: str) -> str:
     """Validate and normalize a publish base URL to https with one trailing slash.
 
-    Security: https only, because a hostile tree's hrefs join onto the base to form probe URLs.
+    Security: https only, because hostile hrefs join onto it. Probes are anonymous: no credentials.
     """
     parsed = split_href(base_url)
     plain = _has_url_form(base_url) and not (set("?#") & set(base_url)) and is_https_href(base_url)
     hosted = parsed is not None and is_iri_reference(f"https://{parsed.netloc}/")
     if parsed is None or not (plain and hosted and parsed.hostname and location_key(base_url)):
         raise ValueError(
-            f"live base_url must be an https URL without a query or fragment, got: {base_url!r}"
+            f"live base_url must be an https URL without a query or fragment, got: {shown_url(base_url)!r}"
         )
-    return base_url.rstrip("/") + "/"
+    return shown_url(base_url).rstrip("/") + "/"
 
 
 def canonical_url(url: str) -> str:
@@ -343,7 +395,7 @@ def canonical_url(url: str) -> str:
 
 
 def live_host_href(directory: str, href: str, base: str | None) -> str | None:
-    """Live policy: HTTPS on the publish authority, at any path on that host.
+    """Live policy: HTTPS on the publish authority, at any path on that host, without credentials.
 
     wire_url encodes the resulting candidate's path for probing.
     """
@@ -351,8 +403,10 @@ def live_host_href(directory: str, href: str, base: str | None) -> str | None:
     publish = split_href(base) if base is not None else None
     if parsed is None or not _has_url_form(href) or (base is not None and publish is None):
         return None
+    if has_credentials(href):  # urllib cannot send it, which says nothing about the host
+        return None
     if is_https_href(href) and parsed.netloc:
-        if publish is not None and url_authority(parsed) != url_authority(publish):
+        if publish is not None and href_host(href) != href_host(str(base)):
             return None
         return href
     if base is None:
@@ -472,6 +526,15 @@ def _escape_unsendable(text: str) -> str:
 
 def _escape_non_ascii(text: str) -> str:
     return _NON_ASCII.sub(lambda run: quote(run[0], safe=""), text)
+
+
+def sendable_url(url: str) -> str:
+    """``url`` as a browser sends it: no tab or line break, and each space or control escaped.
+
+    http.client refuses them, and that error would count against the host.
+    """
+    plain = re.sub(r"[\t\r\n]", "", iri_to_uri(url).strip(_CONTROLS_AND_SPACE))
+    return re.sub(r"[\x00-\x20\x7f]", lambda char: quote(char[0]), plain)
 
 
 _PORT = re.compile(r":[0-9]*$")

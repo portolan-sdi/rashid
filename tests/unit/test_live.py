@@ -2487,7 +2487,7 @@ def test_an_s3_href_without_an_https_alternate_is_listed_once(catalog: CatalogBu
     notes = [f for f in findings if f.severity is Severity.INFO]
     assert len(notes) == 1
     assert notes[0].rule_id == LIV_UNAVAILABLE
-    assert "2 asset(s) not probed" in notes[0].message
+    assert "2 asset(s) or link(s) not probed" in notes[0].message
     assert "#/assets/data" in notes[0].message
     assert "#/assets/copy" in notes[0].message
 
@@ -2644,6 +2644,25 @@ def test_strict_covers_the_metadata_of_a_zarr_store_on_the_publish_host(
     assert [f.severity for f in findings if f.rule_id == ZAR_CORS] == [
         Severity.WARNING if answer == "blocked" else Severity.INFO
     ]
+
+
+def test_a_store_with_an_https_alternate_on_another_host_is_not_listed_as_unprobed(
+    catalog: CatalogBuilder,
+) -> None:
+    other = {"https": {"href": "https://cdn.example/x.zarr"}}
+    asset = {"href": "s3://b/x.zarr", "type": "application/vnd.zarr; version=3", "alternate": other}
+    catalog.collection("roads", assets={"z": asset})
+    graph = CatalogGraph.load(catalog.write())
+    findings = validate_live(graph, FakeProber(), base_url=_BASE)
+    assert not [f for f in findings if "not probed" in f.message]
+
+
+def test_a_self_link_that_differs_by_its_credentials_says_so(catalog: CatalogBuilder) -> None:
+    root = _self_linked_tree(catalog, "https://user:secret@data.example.org/cat/catalog.json")
+    findings = validate_live(CatalogGraph.load(root), FakeProber(), base_url=_BASE)
+    (finding,) = [f for f in findings if f.rule_id == LIV_SELF_BASE]
+    assert "the link has a user name or a password" in finding.message
+    assert "secret" not in f"{finding.message} {finding.actual}"
 
 
 def test_two_spellings_of_one_zarr_store_are_asked_once(catalog: CatalogBuilder) -> None:

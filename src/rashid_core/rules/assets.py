@@ -10,7 +10,7 @@ from pathlib import PurePosixPath
 from typing import Any
 from urllib.parse import unquote
 
-from rashid_core._href import split_href
+from rashid_core._href import shown_url, shown_value, split_href
 from rashid_core._media import (
     COG_MEDIA_TYPE,
     STYLE_MEDIA_TYPE,
@@ -228,7 +228,9 @@ class DeclaredTypeRule(Rule):
             yield from self._check_suffix(node, pointer, key, asset)
         for index, link in indexed_links_of(node):
             pointer = json_pointer("links", index)
-            yield from self._check_page(node, pointer, f"link rel:{link.get('rel')!r}", link)
+            yield from self._check_page(
+                node, pointer, f"link rel:{shown_value(link.get('rel'))!r}", link
+            )
 
     def _check_suffix(
         self, node: Node, pointer: str, key: str, asset: dict[str, Any]
@@ -248,7 +250,7 @@ class DeclaredTypeRule(Rule):
             yield self.finding(
                 node,
                 f"asset '{key}' declares type '{declared}', but the suffix of its"
-                f" href '{href}' stands for '{expected}'",
+                f" href '{shown_url(href)}' stands for '{expected}'",
                 json_pointer=json_pointer("type", prefix=pointer),
                 fix_hint=f"set type to '{wanted}', or correct the href",
                 expected=wanted,
@@ -291,7 +293,7 @@ class DeclaredTypeRule(Rule):
                 fix_hint=f"use https://{_SOURCE_COOP_DATA}{parsed.path}, which serves the file"
                 if PurePosixPath(path := unquote(parsed.path)).suffix and not path.endswith("/")
                 else "link to the file itself, or set type to 'text/html'",
-                actual=href,
+                actual=shown_url(str(href)),
             )
 
 

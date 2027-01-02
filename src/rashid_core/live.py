@@ -19,7 +19,6 @@ from typing import Any, NamedTuple, Protocol
 from rashid_core import _store, _trace
 from rashid_core._href import (
     canonical_url,
-    containment_href,
     has_credentials,
     href_host,
     iri_to_uri,
@@ -31,6 +30,9 @@ from rashid_core._href import (
     off_https_reference,
     redirect_url,
     resolve_live_base,
+    shown_text,
+    shown_url,
+    shown_value,
     store_member_href,
     wire_url,
 )
@@ -139,6 +141,12 @@ class ProbeResponse:
     stopped: str | None = None  # why a browser gives up at this redirect
     failed: str | None = None  # the target of this redirect that did not answer, and why
     version: int | None = None  # the HTTP version as http.client gives it, 10 for HTTP/1.0
+
+    def __post_init__(self) -> None:
+        for name in ("stopped", "failed"):
+            text = getattr(self, name)
+            shown = None if text is None else shown_text(text, self.header("location"))
+            object.__setattr__(self, name, shown)
 
     def header(self, name: str) -> str | None:
         return self.headers.get(name.lower())
@@ -501,7 +509,7 @@ def _targets_by_host(
             partial_read=True,
             media_type=declared,
             pointer=json_pointer("links", index, "href"),
-            subject=f"link rel:'pmtiles' href '{containment_href(href)}'",
+            subject=f"link rel:'pmtiles' href '{shown_url(href)}'",
         )
     return by_host
 
@@ -526,9 +534,9 @@ def _pmtiles_types(graph: CatalogGraph) -> Iterator[_LinkTarget]:
 
 
 def _unprobeable_assets(graph: CatalogGraph, base: str | None) -> list[str]:
-    """``<path>#/assets/<key>`` for assets with a non-https href and no https alternate probed.
+    """``<path>#/assets/<key>`` for assets with a secret or non-https href and no alternate probed.
 
-    An alternate on another host than the base is skipped as upstream, so it is listed too.
+    An alternate on another host than the base is skipped too. PMTiles links with a secret follow.
     """
     unprobeable = []
     for node in graph.iter(*_LIVE_KINDS):
@@ -539,11 +547,19 @@ def _unprobeable_assets(graph: CatalogGraph, base: str | None) -> list[str]:
             href = asset.get("href")
             if not isinstance(href, str) or not href:
                 continue
+            store = is_zarr_store_asset(asset) and not is_source_asset(asset)
+            if store and _store_url(graph, node, asset, base) is not None:
+                continue  # its metadata is read on any host
             target = read_target(asset)
-            if target is None or (
-                target != href and live_host_href(directory, target, base) is None
+            if (
+                target is None
+                or has_credentials(target)
+                or (target != href and live_host_href(directory, target, base) is None)
             ):
                 unprobeable.append(f"{node.path}#{pointer}")
+    for node, index, href, _type in _pmtiles_links(graph):
+        if has_credentials(href):
+            unprobeable.append(f"{node.path}#{json_pointer('links', index)}")
     return unprobeable
 
 
@@ -603,16 +619,17 @@ def _off_https_finding(
     result: _ProbeRedirect,
     severity: Severity = Severity.ERROR,
 ) -> Finding:
+    location = shown_value(result.location)
     return Finding(
         rule_id=LIV_OFF_HTTPS,
         severity=severity,
-        message=f"{subject}: {result.probe} {containment_href(result.url)} redirected off https to {containment_href(result.location)}",
+        message=f"{subject}: {result.probe} {shown_url(result.url)} redirected off https to {location}",
         path=str(node.path),
         object_id=node.id,
         json_pointer=pointer,
         fix_hint="serve the object over https, and redirect only to https URLs",
         expected="https",
-        actual=containment_href(result.location),
+        actual=location,
     )
 
 
@@ -633,7 +650,7 @@ def _unanswered(target: _Target, response: ProbeResponse, probe: str) -> Finding
     if response.stopped is not None:
         return _check_reads(target, response.chain())[0]
     # A query can hold a signature, so the message leaves it out.
-    url = containment_href(target.url)
+    url = shown_url(target.url)
     if response.failed is not None:
         detour = f"{target.subject}: {probe} {url} redirects to {response.failed}"
         return target.unreachable(f"{detour}; unreachable")
@@ -949,9 +966,9 @@ def _cors_block(hops: tuple[ProbeResponse, ...]) -> tuple[ProbeResponse, str] | 
     """
     for hop in hops:
         # A redirect can carry a signature in its query, so only the path is named.
-        named = containment_href(hop.url or "")
+        named = shown_url(hop.url or "")
         at = f" from {named}" if named else ""
-        allowed = hop.header("access-control-allow-origin")
+        allowed = shown_value(hop.header("access-control-allow-origin"))
         if allowed is None and hop.origin is not None:
             return (
                 hop,
@@ -988,7 +1005,7 @@ def _check_reads(rep: _Target, hops: tuple[ProbeResponse, ...], request: str = "
                 else "redirect once, to a plain https URL"
             ),
             expected="*" if followed else None,
-            actual=hop.header("access-control-allow-origin"),
+            actual=shown_value(hop.header("access-control-allow-origin")),
         )
     ]
 
@@ -1034,8 +1051,8 @@ def _ask(
     try:
         answer: ProbeResponse = request(method, rep.url, headers)
     except Exception as exc:  # the host answered before, so its other checks go on
-        named = containment_href(rep.url)
-        reason = _reason(exc)
+        named = shown_url(rep.url)
+        reason = shown_text(str(exc), rep.url)
         return rep.unreachable(f"{what} of {named} failed: {reason}")
     return answer
 
@@ -1088,15 +1105,15 @@ def _check_hop_preflights(rep: _Target, ranged: ProbeResponse, heads: _HeadCache
         return []
     for hop in ranged.chain()[1:]:
         url = hop.url or rep.url
-        named = containment_href(url)
+        named = shown_url(url)
         _trace.count("live.preflights")
         try:
             response = preflight_hop(url, hop.origin)
         except Exception as exc:  # the redirect target is down, not the host that redirects
             heads.busy.add(href_host(url))
-            reason = _reason(exc)
+            reason = shown_text(str(exc), url)
             message = (
-                f"{containment_href(rep.url)}: CORS preflight of the redirect target {named}"
+                f"{shown_url(rep.url)}: CORS preflight of the redirect target {named}"
                 f" failed: {reason}"
             )
             return [rep.unreachable(message)]
@@ -1113,7 +1130,7 @@ def _check_preflight(rep: _Target, response: ProbeResponse, at: str = "") -> lis
     if not _store.is_success(response.status):
         problems.append(f"preflight returned {response.status}, expected 2xx")
     if not _allows_origin(response):
-        origin = response.header("access-control-allow-origin")
+        origin = shown_value(response.header("access-control-allow-origin"))
         problems.append(
             "no Access-Control-Allow-Origin"
             if origin is None
@@ -1209,7 +1226,7 @@ def _denied_findings(host: str, heads: _HeadCache) -> list[Finding]:
     for (status, by), denied in sorted(heads.denied.get(host, {}).items()):
         targets = list(denied.targets.values())
         shown = [
-            f"{containment_href(same_url[0].url)} ({'; '.join(map(_declared_as, same_url[:_SHOWN]))})"
+            f"{shown_url(same_url[0].url)} ({'; '.join(map(_declared_as, same_url[:_SHOWN]))})"
             for same_url in targets[:_SHOWN]
         ]
         more = f", and {len(targets) - _SHOWN} more" if len(targets) > _SHOWN else ""
@@ -1232,9 +1249,11 @@ class _HeadCache:
     def __init__(self, prober: Prober, known: Mapping[str, int] | None = None) -> None:
         self.prober = prober
         self._responses: dict[str, ProbeResponse] = {}
-        self._known: dict[str, int] = {canonical_url(u): s for u, s in (known or {}).items()}
-        self.failed: dict[str, Exception] = {}  # host -> the first transport error
-        self._errors: dict[str, Exception] = {}  # url -> its prefetch's transport error
+        self._known: dict[str, int] = {
+            canonical_url(u): s for u, s in (known or {}).items() if not has_credentials(u)
+        }
+        self.failed: dict[str, str] = {}  # host -> the first transport error
+        self._errors: dict[str, str] = {}  # url -> its prefetch's transport error
         self.ranged: dict[str, ProbeResponse] = {}  # url -> the answer to its ranged GET
         self.middle: dict[str, ProbeResponse] = {}  # url -> a failed answer from its middle
         self.unanswered: set[str] = set()  # URLs of which one request got no answer
@@ -1313,13 +1332,13 @@ class _HeadCache:
             else:
                 self._errors[url] = outcome
 
-    def _try_head(self, url: str) -> ProbeResponse | Exception:
+    def _try_head(self, url: str) -> ProbeResponse | str:
         _trace.count("live.heads")
         try:
             answer = self.prober.head(url)
         except Exception as exc:  # kept for head() to report in order
             self.unanswered.add(url)
-            return exc
+            return shown_text(str(exc), url)
         self.note_chain(url, answer)
         return answer
 
@@ -1366,15 +1385,6 @@ class _HeadCache:
         return None if response is None else response.status
 
 
-# The query or fragment of a URL inside an error message.
-_URL_SUFFIX = re.compile(r"(https?://[^\s?#'\"<>()]*)[?#][^\s'\"<>()]*")
-
-
-def _reason(exc: Exception) -> str:
-    """The message of a transport error without the query of a URL, which can hold a signature."""
-    return _URL_SUFFIX.sub(r"\1", str(exc))
-
-
 def _unreachable(message: str, node: Node, *, strict: bool) -> Finding:
     found = _unavailable(message, str(node.path))
     return replace(found, severity=Severity.ERROR) if strict else found
@@ -1401,7 +1411,7 @@ def _check_heads(
         if response is None:
             findings.append(
                 target.unreachable(
-                    f"HEAD probes against host '{host}' failed: {_reason(heads.failed[host])}"
+                    f"HEAD probes against host '{host}' failed: {heads.failed[host]}"
                 )
             )
             break
@@ -1439,15 +1449,16 @@ def _probe_host(host: str, rep: _Target, prober: Prober, heads: _HeadCache) -> _
 
     A file read whole needs no preflight, and a GET the file did not answer leaves none to judge.
     """
-    log.debug("probing host %s: range and CORS via %s", host, rep.url)
+    log.debug("probing host %s: range and CORS via %s", host, shown_url(rep.url))
     _trace.count("live.range_probes")
     try:
         ranged = prober.get_range(rep.url)
     except Exception as exc:  # an unreachable host is reported once
-        log.debug("host %s failed: %s", host, exc)
-        heads.failed.setdefault(host, exc)
+        reason = shown_text(str(exc), rep.url)
+        log.debug("host %s failed: %s", host, reason)
+        heads.failed.setdefault(host, reason)
         heads.unanswered.add(rep.url)
-        message = f"live probes against host '{host}' failed: {_reason(exc)}"
+        message = f"live probes against host '{host}' failed: {reason}"
         return rep.unreachable(message)
     heads.ranged[rep.url] = ranged
     heads.answered = heads.answered or ranged.settled()
@@ -1464,8 +1475,8 @@ def _preflight(rep: _Target, prober: Prober) -> ProbeResponse | Finding:
     try:
         return prober.preflight(rep.url)
     except Exception as exc:  # the answers to the other requests still count
-        named = containment_href(rep.url)
-        reason = _reason(exc)
+        named = shown_url(rep.url)
+        reason = shown_text(str(exc), rep.url)
         return rep.unreachable(f"CORS preflight of {named} failed: {reason}")
 
 
@@ -1657,7 +1668,7 @@ def _check_links(
         if status is None:
             findings.append(
                 _unreachable(
-                    f"HEAD probes for link targets on host '{host}' failed: {_reason(heads.failed[host])}",
+                    f"HEAD probes for link targets on host '{host}' failed: {heads.failed[host]}",
                     target.node,
                     strict=target.strict,
                 )
@@ -1667,7 +1678,7 @@ def _check_links(
         if _store.is_success(status):
             continue
         held = heads.response(target.url)
-        subject = f"link rel:{target.rel!r} href '{containment_href(target.href)}'"
+        subject = f"link rel:{shown_value(target.rel)!r} href '{shown_url(target.href)}'"
         if held is not None and held.failed is not None and status == held.status:
             if target.url not in probed:
                 message = f"{subject}: HEAD redirects to {held.failed}; unreachable"
@@ -1694,7 +1705,7 @@ def _check_links(
                 rule_id=LIV_LINK_TARGET,
                 severity=Severity.ERROR,
                 message=(
-                    f"{subject}: HEAD {containment_href(target.url)} returned {status}, expected 2xx"
+                    f"{subject}: HEAD {shown_url(target.url)} returned {status}, expected 2xx"
                 ),
                 path=str(target.node.path),
                 object_id=target.node.id,
@@ -1732,10 +1743,10 @@ def _check_served_types(
     heads.types = (compared, len(named))
     findings = []
     for (host, declared), files in sorted(wrong.items()):
-        names = [containment_href(url) for url in islice(files, _SHOWN)]
+        names = [shown_url(url) for url in islice(files, _SHOWN)]
         more = f", and {len(files) - _SHOWN} more" if len(files) > _SHOWN else ""
         sent = ", ".join(
-            sorted({repr(media_base_type(served)) for _node, served in files.values()})
+            sorted({repr(shown_value(media_base_type(served))) for _node, served in files.values()})
         )
         first, _served = next(iter(files.values()))
         findings.append(
@@ -1767,7 +1778,7 @@ def _external_links(graph: CatalogGraph, base: str) -> dict[str, list[_LinkTarge
                 continue
             located = f"https:{href}" if href.startswith("//") else href
             url = live_host_href("", located, None)  # None for a URL that no request can carry
-            if url is None or has_credentials(url) or href_host(url) == href_host(base):
+            if url is None or href_host(url) == href_host(base):
                 continue
             url = canonical_url(iri_to_uri(url))
             target = _LinkTarget(node=node, index=index, rel=rel, href=href, url=url)
@@ -1794,7 +1805,7 @@ def _external_outcomes(urls: list[str], prober: Prober) -> dict[str, str]:
             log.debug("external link not followed: %s is on a private network", href_host(url))
             continue
         except Exception as exc:  # somebody else's host, so this is no finding
-            log.debug("external link failed: %s", exc)
+            log.debug("external link failed: %s", shown_text(str(exc), url))
             outcomes[url] = "unreachable"
             break
         outcomes[url] = answer.outcome()
@@ -1834,7 +1845,7 @@ def _check_external_links(
                     rule_id=LIV_LINK_TARGET,
                     severity=Severity.INFO,
                     message=(
-                        f"link rel:{target.rel!r} href '{containment_href(target.href)}':"
+                        f"link rel:{shown_value(target.rel)!r} href '{shown_url(target.href)}':"
                         " the other host has no such page"
                     ),
                     path=str(target.node.path),
@@ -1863,7 +1874,7 @@ def _check_metadata_host(
             partial_read=False,
             strict=link.strict,
             pointer=json_pointer("links", link.index, "href"),
-            subject=f"link rel:{link.rel!r} href '{containment_href(link.href)}'",
+            subject=f"link rel:{shown_value(link.rel)!r} href '{shown_url(link.href)}'",
         )
         probed = _probe_host(host, rep, prober, heads)
         if isinstance(probed, Finding):
@@ -1889,7 +1900,8 @@ def _store_url(
     href = str(asset["href"])
     if is_absolute_href(href):
         url = href if is_https_href(href) else https_alternate(asset)
-        return canonical_url(url) if url is not None and href_host(url).partition(":")[0] else None
+        named = url is not None and href_host(url).partition(":")[0] and not has_credentials(url)
+        return canonical_url(url) if url is not None and named else None
     return _probe_url(graph, node, href, base)
 
 
@@ -1973,7 +1985,7 @@ def _check_zarr_cors(
         host = href_host(url)
         if host in failed:
             continue  # the host is dead; it was reported at its first store
-        named = containment_href(url)
+        named = shown_url(url)
         _trace.count("live.zarr_probes")
         try:
             response = heads.prober.get_range(url)
@@ -1984,7 +1996,9 @@ def _check_zarr_cors(
             detail = f"the Zarr metadata {named} did not answer"
             findings.extend(_dead_store(node, detail, strict=host == strict_host))
             findings.append(
-                _zarr_unjudged(node, key, f"the Zarr CORS probe of {named} failed: {_reason(exc)}")
+                _zarr_unjudged(
+                    node, key, f"the Zarr CORS probe of {named} failed: {shown_text(str(exc), url)}"
+                )
             )
             continue
         _note_store_version((node, key, url), response, heads, base)
@@ -2069,18 +2083,20 @@ def _check_self_base(graph: CatalogGraph, base: str) -> list[Finding]:
             rule_id=LIV_SELF_BASE,
             severity=Severity.WARNING,
             message=(
-                f"root self link places the catalog under {claimed} but it is"
-                f" published under {base}"
+                f"root self link places the catalog under {shown_url(claimed)} but it is"
+                f" published under {shown_url(base)}"
+                + "; the link has a user name or a password"
+                * has_credentials(claimed)
             ),
             path=str(root.path),
             object_id=root.id,
             json_pointer=json_pointer("links", index, "href"),
             fix_hint=(
-                f"set the root self link to {base}{root.path.name}, or publish"
+                f"set the root self link to {shown_url(base)}{root.path.name}, or publish"
                 " the catalog at the location the self link names"
             ),
-            expected=base,
-            actual=claimed,
+            expected=shown_url(base),
+            actual=shown_url(claimed),
         )
     ]
 
@@ -2097,14 +2113,14 @@ def _unprobeable_note(graph: CatalogGraph, base: str | None) -> list[Finding]:
             rule_id=LIV_UNAVAILABLE,
             severity=Severity.INFO,
             message=(
-                f"{len(unprobeable)} asset(s) not probed: the href uses a scheme other"
-                f" than https and the asset has no https alternate on a probed host:"
+                f"{len(unprobeable)} asset(s) or link(s) not probed: the href has a user name or password, or uses a"
+                f" scheme other than https and the asset has no https alternate on a probed host:"
                 f" {shown}{more}"
             ),
             path=".",
             fix_hint=(
-                "add the https URL that serves each file from the publish host"
-                " to the asset's alternate field"
+                "remove the user name and the password from an https href, and give any other"
+                " asset the https URL on the publish host in its alternate field"
             ),
         )
     ]

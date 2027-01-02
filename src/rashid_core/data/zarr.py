@@ -18,7 +18,7 @@ from typing import Any, TypeGuard
 from urllib.parse import unquote
 
 from rashid_core import _json, _trace
-from rashid_core._href import store_member_href
+from rashid_core._href import shown_text, shown_url, store_member_href
 from rashid_core._media import ZARR_MEDIA_TYPE, media_base_type, media_parameters
 from rashid_core._stac import is_integer, read_target
 from rashid_core.catalog import Node
@@ -209,7 +209,7 @@ class _Store:
         if not _is_member_path(path):
             return None
         if self._budget <= 0:
-            log.debug("zarr: %s: metadata budget spent before %r", self._href, path)
+            log.debug("zarr: %s: metadata budget spent before %r", shown_url(self._href), path)
             self.exhausted = True
             return None
         self._budget -= 1
@@ -225,7 +225,7 @@ class _Store:
             # read; a local read raises one that does not.
             status = getattr(exc, "status", None)
             self.failed = self.failed or status != HTTPStatus.NOT_FOUND
-            self._note(path, str(exc), status)
+            self._note(path, shown_text(str(exc), member), status)
             return None
         if stream is None:
             if not path and self._local_v2():
@@ -1487,13 +1487,14 @@ def check_zarr(
         try:
             defects.extend(_check_store(key, store, node=node, asset=asset))
         except _METADATA_FAULTS as exc:
-            log.debug("zarr: %s asset %r: %s", node.path, key, exc)
+            reason = shown_text(str(exc), href)
+            log.debug("zarr: %s asset %r: %s", node.path, key, reason)
             defects.append(
                 _defect(
                     ZAR_STORE_VERSION,
                     Severity.INFO,
                     key,
-                    f"the profile's checks could not read this store's metadata ({exc});"
+                    f"the profile's checks could not read this store's metadata ({reason});"
                     " they did not run",
                 )
             )

@@ -22,15 +22,16 @@ from urllib.parse import quote
 
 from rashid_core import _trace
 from rashid_core._href import (
-    containment_href,
     has_credentials,
     href_host,
-    iri_to_uri,
     is_https_href,
     object_location,
     off_https_reference,
     redirect_url,
     same_origin,
+    sendable_url,
+    shown_text,
+    shown_url,
 )
 from rashid_core._http import user_agent
 
@@ -80,11 +81,11 @@ def is_success(status: int) -> bool:
 class StoreError(OSError):
     """A failed request; ``status`` is its HTTP status, if any. An OSError: the data pass reads it as unread.
 
-    ``refused``: the server answered, but with an off-https redirect or a HEAD lacking a length.
+    The text shows no secret. ``refused``: an off-https redirect, or a HEAD lacking a length.
     """
 
     def __init__(self, message: str, status: int | None = None, *, refused: bool = False) -> None:
-        super().__init__(message)
+        super().__init__(shown_text(message))
         self.status = status
         self.refused = refused
 
@@ -111,7 +112,7 @@ def _locate(url: str) -> tuple[HTTPStore, str] | None:
     """The store and path from the shared object identity; None for urllib-only paths."""
     location = object_location(url)
     if location is None or location[0] != "https" or not location[1]:
-        raise ValueError(f"refusing to fetch non-https URL: {url!r}")
+        raise ValueError(f"refusing to fetch non-https URL: {shown_url(url)!r}")
     scheme, authority, path, query = location
     if not path or path.startswith("/") or query:
         return None
@@ -120,7 +121,7 @@ def _locate(url: str) -> tuple[HTTPStore, str] | None:
 
 def _error(method: str, url: str, exc: Exception) -> StoreError:
     """``exc`` as a :class:`StoreError`, with the status its text names."""
-    text = str(exc)
+    text, url = str(exc), shown_url(url)
     match = _STATUS.search(text)
     if match is not None:
         return StoreError(f"{method} {url} returned {match[1]}", int(match[1]))
@@ -223,8 +224,14 @@ def _build_opener(*, follow: bool, public: bool = False) -> OpenerDirector:
         def redirect_request(  # noqa: PLR0913, PLR0917 - stdlib HTTPRedirectHandler override keeps its signature
             self, req: Request, fp: Any, code: int, msg: str, headers: Any, newurl: str
         ) -> Request | None:
+            if has_credentials(newurl):
+                raise StoreError(
+                    f"redirect to a URL with a user name or a password refused: {shown_url(newurl)}"
+                )
             if not is_https_href(newurl):
-                raise StoreError(f"redirect to a non-https URL refused: {newurl}", refused=True)
+                raise StoreError(
+                    f"redirect to a non-https URL refused: {shown_url(newurl)}", refused=True
+                )
             return super().redirect_request(req, fp, code, msg, headers, newurl)
 
     class _NoRedirects(HTTPRedirectHandler):
@@ -262,6 +269,8 @@ def _request(
     """
     from urllib.request import Request
 
+    if has_credentials(url):  # http.client reads a password as a port, and its error shows it
+        raise StoreError(f"{method} {shown_url(url)}: urllib cannot send a user name or password")
     located = None if exact else _locate(url)
     if located is not None:
         store, path = located
@@ -269,7 +278,7 @@ def _request(
         url = store.url + quote(path, safe="/!$&'()*+,-.:;=@_~[]^|")
     else:
         # An IRI goes out as its URI (RFC 3987 section 3.1), as obstore sends it.
-        url = iri_to_uri(url)
+        url = sendable_url(url)
     return Request(url, method=method, headers={"User-Agent": user_agent(), **(headers or {})})
 
 
@@ -310,7 +319,7 @@ def _next_url(url: str, location: str, followed: int) -> tuple[str | None, str |
     target = redirect_url(url, location)
     if target is None:
         return None, "the redirect names no valid https URL"
-    if has_credentials(target):
+    if has_credentials(location) or has_credentials(target):
         return None, "the redirect names a URL with credentials"
     if followed >= _MAX_REDIRECTS:
         return None, f"the chain has more than {_MAX_REDIRECTS} redirects"
@@ -337,12 +346,12 @@ def _send_hop(
         except PrivateAddressError:
             raise
         except Exception as exc:  # urllib raises many types; the message is what matters
-            reason = str(exc)
+            reason = shown_text(str(exc), request.full_url)
             # A URLError means that no answer came; a reset or any other error can concern one file.
             down = isinstance(exc, URLError) and not isinstance(exc.reason, ConnectionResetError)
             if down and host not in answered:
                 dead[host] = reason
-    failed = f"{containment_href(request.full_url)}, which failed: {reason}"
+    failed = f"{shown_url(request.full_url)}, which failed: {reason}"
     hops[-1] = replace(hops[-1], failed=failed)
     return None
 
@@ -444,6 +453,7 @@ def list_objects(
 def _send(url: str, method: str, headers: dict[str, str] | None) -> Any:
     """Open ``url`` over urllib, retrying a 5xx or a failed connection as obstore does."""
     request = _request(url, method, headers)
+    url = shown_url(url)
     idle = CLIENT_OPTIONS["read_timeout"].total_seconds()
     deadline = time.monotonic() + _RETRY["retry_timeout"].total_seconds()
     attempt = 0
@@ -458,7 +468,7 @@ def _send(url: str, method: str, headers: dict[str, str] | None) -> Any:
         except StoreError:
             raise
         except Exception as exc:  # urllib raises many types; the message is what matters
-            error = StoreError(f"{method} {url}: {exc}")
+            error = StoreError(f"{method} {url}: {shown_text(str(exc), request.full_url)}")
             retry, cause = True, exc
         delay = _BACKOFF * 2**attempt
         if not retry or attempt >= _RETRY["max_retries"] or time.monotonic() + delay > deadline:
@@ -479,14 +489,14 @@ def _urlopen(url: str, method: str, headers: dict[str, str] | None = None) -> It
     except StoreError:
         raise
     except Exception as exc:  # urllib raises many types; the message is what matters
-        raise StoreError(f"{method} {url}: {exc}") from exc
+        raise StoreError(f"{method} {shown_url(url)}: {shown_text(str(exc), url)}") from exc
 
 
 def _urllib_get(url: str, max_bytes: int | None) -> bytes:
     with _urlopen(url, "GET") as response:
         body: bytes = response.read() if max_bytes is None else response.read(max_bytes + 1)
     if max_bytes is not None and len(body) > max_bytes:
-        raise StoreError(f"GET {url}: body exceeds {max_bytes} bytes")
+        raise StoreError(f"GET {shown_url(url)}: body exceeds {max_bytes} bytes")
     return body
 
 
@@ -506,9 +516,9 @@ def get(url: str, *, max_bytes: int | None = None) -> bytes:
         try:
             result = obstore.get(*located)
             if max_bytes is not None and result.meta["size"] > max_bytes:
-                raise StoreError(f"GET {url}: body exceeds {max_bytes} bytes")
+                raise StoreError(f"GET {shown_url(url)}: body exceeds {max_bytes} bytes")
             body = result.bytes().to_bytes()
-            log.debug("GET %s: %d bytes", url, len(body))
+            log.debug("GET %s: %d bytes", shown_url(url), len(body))
             return body
         except StoreError:
             raise
@@ -524,7 +534,8 @@ def get(url: str, *, max_bytes: int | None = None) -> bytes:
 def _fallback(method: str, url: str, reason: object) -> None:
     """Record that ``url`` goes out over urllib instead of obstore, and why."""
     _trace.count("http.urllib_fallbacks")
-    log.debug("%s %s: over urllib: %s", method, url, str(reason).splitlines()[0])
+    named = shown_url(url)
+    log.debug("%s %s: over urllib: %s", method, named, shown_text(str(reason).splitlines()[0], url))
 
 
 def content_length(header: str | None) -> int | None:
@@ -562,7 +573,7 @@ def head(url: str) -> dict[str, str]:
                 # obstore.head has no attributes, and a get with this option sends the same HEAD.
                 answer = obstore.get(*located, options={"head": True})
                 size = int(answer.meta["size"])
-                log.debug("HEAD %s: %d bytes", url, size)
+                log.debug("HEAD %s: %d bytes", shown_url(url), size)
                 media_type, etag = answer.attributes.get("Content-Type"), answer.meta["e_tag"]
                 return _stated(size, {"content-type": media_type, "etag": etag})
             except Exception as exc:  # obstore raises several types; the text has the status
@@ -575,7 +586,7 @@ def head(url: str) -> dict[str, str]:
             length = content_length(response.headers.get("Content-Length"))
             served = {name: response.headers.get(name) for name in ("content-type", "etag")}
         if length is None:
-            raise StoreError(f"HEAD {url} returned no Content-Length", refused=True)
+            raise StoreError(f"HEAD {shown_url(url)} returned no Content-Length", refused=True)
         return _stated(length, served)
 
 
@@ -598,8 +609,8 @@ def get_range(url: str, start: int, end: int, *, or_whole: bool = True) -> bytes
                 return obstore.get_range(*located, start=start, end=end).to_bytes()
             except NotSupportedError:
                 if not or_whole:
-                    raise StoreError(_RANGE_IGNORED.format(url)) from None
-                log.debug("GET %s: range ignored; reading the whole object", url)
+                    raise StoreError(_RANGE_IGNORED.format(shown_url(url))) from None
+                log.debug("GET %s: range ignored; reading the whole object", shown_url(url))
                 return get(url)[start:end]
             except Exception as exc:  # obstore raises several types; the text has the status
                 if not _urllib_can_read(exc):
@@ -619,7 +630,7 @@ def get_range(url: str, start: int, end: int, *, or_whole: bool = True) -> bytes
                     or not right
                     or len(part) < end - start
                 ):
-                    raise StoreError(_RANGE_IGNORED.format(url))
+                    raise StoreError(_RANGE_IGNORED.format(shown_url(url)))
                 return part
             data: bytes = response.read()
         return data[start:end] if ignored else data
@@ -628,7 +639,7 @@ def get_range(url: str, start: int, end: int, *, or_whole: bool = True) -> bytes
 def stream(url: str, chunk_size: int) -> Iterator[bytes]:
     """The body of ``url`` in chunks. No request leaves until iteration starts."""
     _trace.count("http.streams")
-    log.debug("GET %s: streaming", url)
+    log.debug("GET %s: streaming", shown_url(url))
     located = _locate(url)
     if located is not None:
         import obstore
