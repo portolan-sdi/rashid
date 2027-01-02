@@ -8,6 +8,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 
+from rashid_core._href import decoded_path
 from rashid_core._media import TIFF_SUFFIXES, is_raster_data_asset
 from rashid_core._stac import assets_of, is_partitioned, mirror_assets, roles_of
 from rashid_core.catalog import CatalogGraph, Node
@@ -20,7 +21,7 @@ _UNKNOWN = "unknown"
 
 # core.md, Collections: IDs SHOULD use lowercase letters, digits, hyphens, and underscores, and
 # start with a letter. A nested collection's ID is a POSIX path, so each segment is checked.
-_ID_SEGMENT = re.compile(r"^[a-z][a-z0-9_-]*$")
+_ID_SEGMENT = re.compile(r"[a-z][a-z0-9_-]*")
 
 # PORTO-CORE-071 binds a collection "holding multiple raster scenes": one stray file is a
 # leftover, and a lone COG is a collection-level asset by PORTO-CORE-072.
@@ -200,7 +201,7 @@ class CollectionIdRule(Rule):
         for node in graph.iter("collection"):
             if node.id is None:
                 continue  # the structural pass reports a missing id
-            if not all(_ID_SEGMENT.match(segment) for segment in node.id.split("/")):
+            if not all(_ID_SEGMENT.fullmatch(segment) for segment in node.id.split("/")):
                 yield self.finding(
                     node,
                     f"collection id '{node.id}' does not follow the naming convention"
@@ -231,16 +232,14 @@ def _name_some(names: list[str], limit: int = 3) -> str:
 
 
 def _declared_filenames(node: Node) -> set[str]:
-    """Basenames of every href the collection's own assets declare.
+    """Decoded basenames of every href the collection's own assets declare.
 
     Role is ignored: a kept GeoTIFF (PORTO-FMT-035) or an alternate (PORTO-CORE-031) is declared too.
     """
-    declared: set[str] = set()
-    for _pointer, _key, asset in assets_of(node):
-        href = asset.get("href")
-        if isinstance(href, str) and href:
-            declared.add(href.rsplit("/", 1)[-1])
-    return declared
+    return {
+        decoded_path(asset.get("href")).rpartition("/")[2]
+        for _pointer, _key, asset in assets_of(node)
+    }
 
 
 def _undeclared_scene_files(node: Node, graph: CatalogGraph) -> list[str]:

@@ -19,7 +19,7 @@ from rasterio.errors import RasterioError
 from rasterio.windows import Window
 from rio_cogeo.cogeo import cog_validate
 
-from rashid_core import _trace
+from rashid_core import _store, _trace
 from rashid_core._media import is_overview_asset
 from rashid_core._stac import (
     SENTINEL_MAGNITUDE,
@@ -33,6 +33,7 @@ from rashid_core.data._results import DataDefect
 from rashid_core.data.formats._files import ALONE, AssetFiles, ForeignOverviewsError, error_text
 from rashid_core.data.formats.spatial import Geo
 from rashid_core.data.reader import Locator
+from rashid_core.data.storage import LFS_POINTER, TIFF_SIGNATURES, read_head
 from rashid_core.ids import (
     DAT_CLASS_COLORS,
     DAT_COG,
@@ -64,17 +65,25 @@ _MASK_ROLES = {"data-mask", "date", "snow-ice", "land-water", "water-mask", "clo
 
 # What GDAL says of a file that no allowed driver knows, and of a remote one that it could not read.
 _NOT_A_TIFF = "not recognized as being in a supported file format"
-_TIFF_SIGNATURES = (b"II*\0", b"MM\0*", b"II+\0", b"MM\0+")
-_LFS_POINTER = b"version https://git-lfs.github.com/"
+_START_CHUNK = 1 << 12
 
 
 def _first_bytes(located: Locator) -> bytes | None:
     """The start of the file, or None when the host did not send it."""
     try:
         with located.open_binary() as handle:
-            return handle.read(len(_LFS_POINTER)) or b""
+            return handle.read(len(LFS_POINTER)) or b""
+    except Exception:
+        return _streamed_start(located.source) if located.is_remote else None
+
+
+def _streamed_start(url: str) -> bytes | None:
+    """The first bytes that a host sends, for one that gives no length. A compressed answer is None."""
+    try:
+        read = read_head(_store.stream(url, _START_CHUNK))
     except Exception:
         return None
+    return None if read.doubt else read.head
 
 
 def _invalid_cog(key: str, reason: str) -> DataDefect:
@@ -101,9 +110,9 @@ def check_raster(
         reason = error_text(exc, files)
         if _NOT_A_TIFF in str(exc):
             start = _first_bytes(located)
-            if start == _LFS_POINTER:
+            if start is not None and start.startswith(LFS_POINTER):
                 reason = "the file is a Git LFS pointer; run `git lfs pull`"
-            elif start is not None and not start.startswith(_TIFF_SIGNATURES):
+            elif start is not None and not start.startswith(TIFF_SIGNATURES):
                 return [_invalid_cog(key, "The file is not a GeoTIFF")]
         return [
             DataDefect(
@@ -241,7 +250,7 @@ def _length_defect(key: str, severity: Severity, detail: str) -> DataDefect:
     return DataDefect(DAT_COG, severity, f"asset '{key}' {detail}", key)
 
 
-_COLOR_HINT = re.compile(r"^[0-9A-Fa-f]{6}$")
+_COLOR_HINT = re.compile(r"[0-9A-Fa-f]{6}\Z")
 
 
 def _hinted_classes(key: str, asset: dict[str, Any]) -> Iterator[tuple[int | None, int, str, str]]:
@@ -395,8 +404,11 @@ def _check_overviews(key: str, files: AssetFiles) -> list[DataDefect]:
         for previous, shape in zip([(src.height, src.width), *shapes[:-1]], shapes, strict=True)
     ):
         reason = f"overview levels {_sizes(shapes)} must reduce each preceding level by 2–10"
-    elif shapes[-1][1] > tile_width or shapes[-1][0] > tile_height:
-        reason = f"overview levels {_sizes(shapes)} stop before the coarsest level fits one {tile}px internal tile"
+    elif shapes[-1][1] > tile_width and shapes[-1][0] > tile_height:
+        reason = (
+            f"overview levels {_sizes(shapes)} stop before the coarsest level spans"
+            f" one {tile}px internal tile across or down"
+        )
     else:
         return []
     return [DataDefect(DAT_OVERVIEWS, Severity.ERROR, f"asset '{key}' {reason}", key)]
@@ -468,35 +480,52 @@ def _never_computed(tags: dict[str, str]) -> bool:
     return any(bound >= SENTINEL_MAGNITUDE for bound in bounds)
 
 
-def _check_cog_stats(key: str, files: AssetFiles) -> list[DataDefect]:
-    """Every COG band MUST embed min/max/mean/stddev and SHOULD embed valid percent (formats.md:95, formats.md:121).
+# How far rounding in single precision can move a mean, as a part of the largest value.
+_MEAN_ROUNDING = 1e-5
 
-    Valid percent is a MUST with nodata. Only GDAL_METADATA stats count, so read with PAM off.
-    """
-    try:
-        src = files.raster()
-        missing: list[int] = []
-        placeholders: list[int] = []
-        vp_should: list[int] = []  # valid percent absent, no nodata: SHOULD
-        vp_must: list[int] = []  # valid percent absent with nodata: MUST
-        for bidx in range(1, src.count + 1):
-            tags = src.tags(bidx)
-            if not all(stat in tags for stat in _COG_STAT_KEYS):
-                missing.append(bidx)
-            elif _never_computed(tags):
-                placeholders.append(bidx)
-            if _VALID_PERCENT_KEY not in tags:
-                has_nodata = src.nodatavals[bidx - 1] is not None
-                (vp_must if has_nodata else vp_should).append(bidx)
-    except Exception as exc:  # unreadable raster is advisory here
-        return [
-            DataDefect(
-                DAT_COG_STATS,
-                Severity.INFO,
-                f"asset '{key}' band statistics could not be read ({error_text(exc, files)})",
-                key,
-            )
-        ]
+
+def _impossible(tags: dict[str, str]) -> str | None:
+    """Why no pixels can have these statistics. NaN and text that is no number are left alone."""
+    values: dict[str, float] = {}
+    for key in _COG_STAT_KEYS:
+        with contextlib.suppress(ValueError):
+            values[key.removeprefix("STATISTICS_").lower()] = float(tags[key])
+    low, high = values.get("minimum", -math.inf), values.get("maximum", math.inf)
+    mean, stddev = values.get("mean"), values.get("stddev")
+    if low > high:
+        return f"its minimum {low} is above its maximum {high}"
+    if stddev is not None and stddev < 0:
+        return f"its standard deviation {stddev} is negative"
+    largest = max((abs(side) for side in (low, high) if math.isfinite(side)), default=0)
+    if mean is not None:
+        slack = _MEAN_ROUNDING * largest + _half_unit(tags["STATISTICS_MEAN"])
+        if mean < low - slack or mean > high + slack:
+            return f"its mean {mean} is outside its range from {low} to {high}"
+    return None
+
+
+def _half_unit(text: str) -> float:
+    """How far a number can be from its text: 0.12 can stand for 0.123."""
+    if math.isinf(float(text)):
+        return 0.0
+    _, _, decimals = text.lower().partition("e")[0].partition(".")
+    exponent = int(text.lower().partition("e")[2] or 0) - len(decimals.strip().replace("_", ""))
+    return float(f"5e{exponent - 1}")
+
+
+def _stat_value_defects(key: str, src: Any) -> list[DataDefect]:
+    """The bands that lack a statistic, hold start values, or hold values that no pixels have."""
+    missing: list[int] = []
+    placeholders: list[int] = []
+    impossible: dict[int, str] = {}
+    for bidx in range(1, src.count + 1):
+        tags = src.tags(bidx)
+        if not all(stat in tags for stat in _COG_STAT_KEYS):
+            missing.append(bidx)
+        elif _never_computed(tags):
+            placeholders.append(bidx)
+        elif reason := _impossible(tags):
+            impossible[bidx] = reason
     defects: list[DataDefect] = []
     if missing:
         defects.append(
@@ -517,6 +546,44 @@ def _check_cog_stats(key: str, files: AssetFiles) -> list[DataDefect]:
                 key,
             )
         )
+    if impossible:
+        band, reason = next(iter(impossible.items()))
+        defects.append(
+            DataDefect(
+                DAT_COG_STATS,
+                Severity.ERROR,
+                f"asset '{key}' band(s) {[*impossible]} embed impossible statistics:"
+                f" for band {band}, {reason}",
+                key,
+            )
+        )
+    return defects
+
+
+def _check_cog_stats(key: str, files: AssetFiles) -> list[DataDefect]:
+    """Every COG band MUST embed min/max/mean/stddev and SHOULD embed valid percent (formats.md:95, formats.md:121).
+
+    Valid percent is a MUST with nodata. Only GDAL_METADATA stats count, so read with PAM off.
+    """
+    try:
+        src = files.raster()
+        defects = _stat_value_defects(key, src)
+        vp_should: list[int] = []  # valid percent absent, no nodata: SHOULD
+        vp_must: list[int] = []  # valid percent absent with nodata: MUST
+        for bidx in range(1, src.count + 1):
+            tags = src.tags(bidx)
+            if _VALID_PERCENT_KEY not in tags:
+                has_nodata = src.nodatavals[bidx - 1] is not None
+                (vp_must if has_nodata else vp_should).append(bidx)
+    except Exception as exc:  # unreadable raster is advisory here
+        return [
+            DataDefect(
+                DAT_COG_STATS,
+                Severity.INFO,
+                f"asset '{key}' band statistics could not be read ({error_text(exc, files)})",
+                key,
+            )
+        ]
     if vp_must:
         defects.append(
             DataDefect(

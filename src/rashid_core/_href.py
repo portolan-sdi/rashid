@@ -193,6 +193,12 @@ def containment_href(href: str) -> str:
     return href.split("#", 1)[0].split("?", 1)[0]
 
 
+def decoded_path(href: object) -> str:
+    """The path of an href without its query, decoded (RFC 3986); empty when it does not parse."""
+    parsed = split_href(href) if isinstance(href, str) else None
+    return unquote(parsed.path) if parsed is not None else ""
+
+
 _CONTROLS_AND_SPACE = "".join(map(chr, range(33)))
 # A browser reads any number of slashes, and backslashes, before the host.
 _USER_INFO = re.compile(

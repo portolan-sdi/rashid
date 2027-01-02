@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from collections.abc import Iterator
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import pyarrow as pa
+import pyarrow.types as pt
 import shapely
 from shapely.errors import ShapelyError
 from shapely.geometry import shape
@@ -14,7 +17,8 @@ from shapely.geometry.base import BaseGeometry
 
 from rashid_core.catalog import CatalogGraph, Node
 from rashid_core.data._results import DataDefect
-from rashid_core.data.formats._files import AssetFiles
+from rashid_core.data.checks import unchecked
+from rashid_core.data.formats._files import AssetFiles, error_text
 from rashid_core.data.formats._footer import UnsafeFooterError
 from rashid_core.data.formats._wkb import from_wkb
 from rashid_core.data.formats.geoparquet import bbox_column_values, bbox_struct, geo_metadata
@@ -32,6 +36,12 @@ _MIRROR_COORD_TOL = 1e-6
 # Timestamp tolerance: a Parquet column stores one fixed unit, so a conformant mirror rounds the
 # fraction away, while a mirror left behind by an edited item is off by minutes.
 _MIRROR_TIME_TOL = timedelta(seconds=1)
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_TICKS = {"s": 1, "ms": 10**3, "us": 10**6, "ns": 10**9}
+
+# A value in the file that has no Python form. No item has it, and it is not a null.
+_UNREADABLE = object()
 
 # RFC 3339: fromisoformat on Python 3.10 rejects the 'Z' suffix and any
 # fraction that is not three or six digits, both of which the grammar allows.
@@ -54,46 +64,55 @@ class _MirrorRows:
     bboxes: list[Any] | None
 
 
-def check_mirror(  # noqa: PLR0911 - one guard per skip condition
+def check_mirror(
     node: Node, key: str, files: AssetFiles, graph: CatalogGraph | None
 ) -> list[DataDefect]:
     """A mirror MUST reproduce the collection's items (PORTO-FMT-042).
 
     Compares row count, ids, geometry, datetime, and bbox; stac-geoparquet loses other fields.
     """
+    defects: list[DataDefect] = []
+    try:
+        defects.extend(_compare_mirror(node, key, files, graph))
+    except UnsafeFooterError:
+        raise  # the file opens, so no other check reports it
+    except Exception as exc:  # keep the findings before it, and the storage checks after it
+        defects.append(unchecked(f"item mirror '{key}'", key, error_text(exc, files)))
+    return defects
+
+
+def _compare_mirror(
+    node: Node, key: str, files: AssetFiles, graph: CatalogGraph | None
+) -> Iterator[DataDefect]:
     if graph is None or node.kind != "collection":
-        return []
+        return
     items = graph.items_of(node)
-    if not items:
-        return []  # PTL-COL-005 owns the item-less collection
     identified = {item.id: item for item in items if isinstance(item.id, str) and item.id}
     if not identified:
-        return []  # unidentified items; PTL-STR/PTL-GEN own that gap
+        return  # PTL-COL-005 owns no items; PTL-STR/PTL-GEN own items without an id
 
     try:
         parquet = files.parquet()
     except UnsafeFooterError:
-        raise  # the file opens, so no other check reports it
+        raise
     except Exception:  # unreadable Parquet: format/checksum checks own it
-        return []
+        return
 
     if "id" not in parquet.schema_arrow.names:
-        return [
-            DataDefect(
-                DAT_MIRROR,
-                Severity.ERROR,
-                f"mirror asset '{key}' has no 'id' column, so its rows cannot be matched"
-                " to the collection's items",
-                key,
-            )
-        ]
+        yield DataDefect(
+            DAT_MIRROR,
+            Severity.ERROR,
+            f"mirror asset '{key}' has no 'id' column, so its rows cannot be matched"
+            " to the collection's items",
+            key,
+        )
+        return
 
     rows = _read_mirror_rows(parquet)
-    if rows is None:
-        return []
-    defects = _mirror_membership_defects(key, identified, rows, partial=graph.is_incomplete(node))
-    defects.extend(_mirror_field_defects(key, identified, rows))
-    return defects
+    if rows is not None:
+        partial = graph.is_incomplete(node)
+        yield from _mirror_membership_defects(key, identified, rows, partial=partial)
+        yield from _mirror_field_defects(key, identified, rows)
 
 
 def _mirror_membership_defects(
@@ -194,17 +213,64 @@ def _read_mirror_rows(parquet: Any) -> _MirrorRows | None:
         geometry_name = "geometry"
     datetime_name = "datetime" if "datetime" in names else None
     bbox = bbox_struct(parquet, geo)
-    wanted = [geometry_name, datetime_name, bbox[0] if bbox is not None else None]
+    # Only the corners of the box: its other fields can hold anything.
+    corners = [f"{bbox[0]}.{corner}" for corner in bbox[1]] if bbox is not None else []
+    wanted = ["id", *(name for name in (geometry_name, datetime_name) if name), *corners]
     try:
-        table = parquet.read(columns=["id", *(name for name in wanted if name is not None)])
+        table = parquet.read(columns=wanted)
     except Exception:  # unreadable Parquet: format/checksum checks own it
         return None
-    return _MirrorRows(
-        ids=table.column("id").to_pylist(),
-        geometry=table.column(geometry_name).to_pylist() if geometry_name else None,
-        datetimes=table.column(datetime_name).to_pylist() if datetime_name else None,
-        bboxes=bbox_column_values(table, bbox) if bbox is not None else None,
+    rows = _MirrorRows(
+        ids=_values(table.column("id")),
+        geometry=_values(table.column(geometry_name)) if geometry_name else None,
+        datetimes=_values(table.column(datetime_name)) if datetime_name else None,
+        bboxes=None,
     )
+    if bbox is None:
+        return rows
+    kinds = _corner_types(table, bbox)
+    if not all(pt.is_floating(kind) or pt.is_integer(kind) for kind in kinds):
+        return replace(rows, bboxes=[None] * table.num_rows)
+    return replace(rows, bboxes=bbox_column_values(table, bbox))
+
+
+def _values(column: Any) -> list[Any]:
+    """The Python values of a column; one that has no Python form is ``_UNREADABLE``.
+
+    A timestamp is read from its count: ``datetime`` has no nanoseconds, and ends with year 9999.
+    """
+    if pt.is_timestamp(column.type):
+        per_second = _TICKS[column.type.unit]
+        return [_instant(ticks, per_second) for ticks in column.cast(pa.int64()).to_pylist()]
+    try:
+        values: list[Any] = column.to_pylist()
+    except Exception:  # one odd value must not hide the other rows
+        values = [_value(scalar) for scalar in column]
+    return values
+
+
+def _value(scalar: Any) -> Any:
+    try:
+        return scalar.as_py()
+    except Exception:  # such as text that is not UTF-8
+        return _UNREADABLE
+
+
+def _instant(ticks: int | None, per_second: int) -> Any:
+    if ticks is None:
+        return None
+    try:
+        return _EPOCH + timedelta(microseconds=ticks * 10**6 // per_second)
+    except OverflowError:
+        return _UNREADABLE
+
+
+def _corner_types(table: Any, bbox: tuple[str, list[str]]) -> list[Any]:
+    """The stored type of each corner; null for one that the file lacks."""
+    root, corners = bbox
+    kind = table.schema.field(root).type if root in table.column_names else pa.null()
+    types = {field.name: field.type for field in kind} if pt.is_struct(kind) else {}
+    return [types.get(corner, pa.null()) for corner in corners]
 
 
 def _geometry_agrees(item: Node, blob: Any) -> bool:
@@ -231,7 +297,7 @@ def _shape(geometry: Any) -> BaseGeometry | None:
         return None
     try:
         built = shape(geometry)
-    except (ShapelyError, AttributeError, KeyError, TypeError, ValueError):
+    except (ShapelyError, AttributeError, LookupError, OverflowError, TypeError, ValueError):
         return None
     return None if built.is_empty else built
 
@@ -287,7 +353,7 @@ def _parse_timestamp(value: str) -> datetime | None:
         offset = f"{offset[:3]}:{offset[3:]}"
     try:
         return _as_utc(datetime.fromisoformat(f"{match['stamp']}.{fraction}{offset}"))
-    except ValueError:
+    except (OverflowError, ValueError):  # an offset can move year 1 or 9999 out of range
         return None
 
 

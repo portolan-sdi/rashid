@@ -33,11 +33,10 @@ def default_validator() -> Validator:
 
     Each object meets the core schema its ``type`` selects; a bad ``type`` is the structural error.
     """
-    from jsonschema import Draft7Validator
-
     from rashid_core._jsonschema import (
         STAC_BASE,
         STAC_VERSION,
+        compile_python,
         compile_rust,
         screened,
         stac_rust_registry,
@@ -49,7 +48,7 @@ def default_validator() -> Validator:
     for stac_type, path in _ROOT_SCHEMAS.items():
         root = {"$ref": f"{STAC_BASE}{path}"}
         validators[stac_type] = screened(
-            Draft7Validator(root, registry=registry),
+            compile_python(root, registry, draft7=True),
             compile_rust(root, rust_registry, draft7=True),
         )
 

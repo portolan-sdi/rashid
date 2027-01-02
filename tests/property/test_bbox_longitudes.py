@@ -271,3 +271,41 @@ def test_a_bbox_with_an_edge_that_is_no_coordinate_never_matches(value: float, e
     for file in (_box(200, 100), _box(160, 40), _box(-180, 360)):
         assert not bbox_within(declared, _bounds(file, tight=False))
         assert not bbox_within(declared, _bounds(file, tight=True))
+
+
+@st.composite
+def _spread(draw: st.DrawFn) -> list[list[float]]:
+    """One to four boxes that together span at most 160 degrees, counted from longitude 0."""
+    boxes = []
+    for _ in range(draw(st.integers(1, 4))):
+        west, south = draw(st.floats(0, 120)), draw(st.floats(-85, 70))
+        width, height = draw(st.floats(0, 40)), draw(st.floats(0, 15))
+        boxes.append([west, south, west + width, south + height])
+    return boxes
+
+
+def _turned(box: list[float], angle: float) -> list[float]:
+    """The box further east, as a writer states it: west > east when it then crosses."""
+    west, south, east, north = box[0] + angle, box[1], box[2] + angle, box[3]
+    return [west - 360 * (west > 180), south, east - 360 * (east > 180), north]
+
+
+@given(
+    boxes=_spread(),
+    angle=st.floats(-180, 180),
+    side=st.integers(0, 3),
+    error=st.floats(0.05, 4),
+    outward=st.booleans(),
+)
+@example([[0, 0, 10, 10], [15, 0, 20, 10]], 168.0, 2, 1.0, True)
+@example([[0, 0, 10, 10]], 175.0, 1, 1.0, False)
+@example([[0, 0, 10, 10]], 180.0, 0, 1.0, False)
+def test_an_extent_is_right_or_wrong_at_every_longitude(
+    boxes: list[list[float]], angle: float, side: int, error: float, outward: bool
+) -> None:
+    bounds = [_bounds(_turned(box, angle), tight=True) for box in boxes]
+    union = [f(box[i] for box in boxes) for i, f in enumerate((min, min, max, max))]
+    assert _collection_matches(_turned(union, angle), bounds)
+    union[side] += error if outward is (side >= 2) else -error
+    if union[0] <= union[2] and union[1] <= union[3]:
+        assert not _collection_matches(_turned(union, angle), bounds)

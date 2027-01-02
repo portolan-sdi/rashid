@@ -1,10 +1,12 @@
 """Every data and live check fires on a valid catalog broken to violate it.
 
-The finding must be new to the valid base, so an INFO the base already carries does not count.
+Only findings that the valid base lacks count, and each must be where the breaker broke the catalog.
 """
 
 from __future__ import annotations
 
+from collections import Counter
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -15,20 +17,22 @@ pytest.importorskip("rasterio")
 pytest.importorskip("rio_cogeo")
 
 from hypothesis import HealthCheck, given, settings
+from hypothesis import strategies as st
 
 from rashid_core import validate
 from rashid_core.model import Severity
 from rashid_core.registry import CHECKS
 from rashid_core.report import Report
-from tests.conftest import rule_ids
+from tests.conftest import resolve_pointer
 from tests.property.data_live import (
     Spec,
     TreeProber,
     catalog_specs,
     live_options,
+    load,
     write_catalog,
 )
-from tests.property.registry import BREAKERS, Target
+from tests.property.registry import BREAKERS, SITES, Target, new_sites
 
 pytestmark = pytest.mark.integration
 
@@ -43,21 +47,18 @@ _EXAMPLES = settings(
 )
 
 
-def _findings(report: Report) -> set[tuple[str, str, str | None, str]]:
-    return {(f.rule_id, f.path, f.json_pointer, f.message) for f in report.findings}
-
-
-def _valid_report(root: Path) -> Report:
+def _valid_report(root: Path, full_scan: bool = False) -> Report:
     """The data pass, and the live pass against a host that serves the tree correctly."""
-    return validate(root, options=live_options(TreeProber(root), data=True))
+    options = live_options(TreeProber(root), data=True)
+    return validate(root, options=replace(options, full_scan=full_scan))
 
 
 @_EXAMPLES
-@given(specs=catalog_specs())
-def test_base_catalogs_are_valid(specs: list[Spec]) -> None:
+@given(specs=catalog_specs(), full_scan=st.booleans())
+def test_base_catalogs_are_valid(specs: list[Spec], full_scan: bool) -> None:
     """No data or live check finds more than a note in a base catalog."""
     with TemporaryDirectory() as tmp:
-        report = _valid_report(write_catalog(Path(tmp) / "catalog", specs))
+        report = _valid_report(write_catalog(Path(tmp) / "catalog", specs), full_scan)
     faults = [
         f"{f.rule_id} {f.path} {f.message}"
         for f in report.findings
@@ -70,12 +71,18 @@ def test_base_catalogs_are_valid(specs: list[Spec]) -> None:
 @_EXAMPLES
 @given(specs=catalog_specs())
 def test_rule_fires(check_id: str, specs: list[Spec]) -> None:
+    where = SITES[check_id]
     with TemporaryDirectory() as tmp:
         root = write_catalog(Path(tmp) / "catalog", specs)
-        before = _findings(_valid_report(root))
+        # Naming the sites adds a collection of the kind the breaker needs, so it comes first.
+        expected = Counter(where(root)) if where is not None else None
+        before = _valid_report(root)
         options = BREAKERS[check_id](root)
         assert not isinstance(options, Target), "data and live breakers validate the root"
-        report = validate(root, options=options)
-    assert check_id in rule_ids(report)
-    new = {finding for finding in _findings(report) - before if finding[0] == check_id}
-    assert new, f"{check_id} reports nothing the valid catalog did not already have"
+        found = new_sites(check_id, before, validate(root, options=options))
+        if expected is not None:
+            assert found == expected
+            return
+        assert found, f"{check_id} reports nothing the valid catalog did not already have"
+        for site in found:
+            resolve_pointer(load(root / site.path), site.pointer or "")

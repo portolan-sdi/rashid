@@ -9,6 +9,7 @@ import shutil
 import struct
 import tempfile
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -21,10 +22,11 @@ from hypothesis import strategies as st
 
 from rashid_core import data as data_pass
 from rashid_core import validate
+from rashid_core._media import PARQUET_MEDIA_TYPE
 from rashid_core.catalog import CatalogGraph, Node
 from rashid_core.data import checks as plain_checks
 from rashid_core.data import validate_data
-from rashid_core.data.formats import checks, geoparquet, partitions
+from rashid_core.data.formats import checks, geoparquet, mirror, partitions
 from rashid_core.data.formats._files import AssetFiles
 from rashid_core.data.formats.geoparquet import (
     check_geoparquet,
@@ -34,7 +36,9 @@ from rashid_core.data.formats.geoparquet import (
 from rashid_core.data.reader import FilesystemHttpReader, Locator
 from rashid_core.ids import (
     DAT_COLUMN_SCHEMA,
+    DAT_COMPRESSION,
     DAT_GEOPARQUET_VERSION,
+    DAT_MIRROR,
     DAT_ORDERING,
     DAT_PARTITION_SCHEMA,
     DAT_ROWGROUP_STATS,
@@ -43,7 +47,7 @@ from rashid_core.ids import (
     DAT_VECTOR_COLUMNS,
 )
 from rashid_core.model import Finding, Severity
-from tests.conftest import mutate_json
+from tests.conftest import CatalogBuilder, mutate_json
 from tests.integration import _data_assets as assets
 from tests.property.data_live import Spec, write_catalog
 from tests.property.test_any_json_value import _HUGE, _JSON
@@ -229,8 +233,24 @@ def test_a_covering_column_that_holds_no_numbers_gives_no_statistics(
     ]
 
 
+def _put(geo: dict[str, Any], slot: str, value: Any) -> None:
+    """Replace one part of the ``geo`` metadata."""
+    columns = geo["columns"]
+    holder, key = {
+        "primary_column": (geo, "primary_column"),
+        "columns": (geo, "columns"),
+        "column": (columns, "geometry"),
+        "covering": (columns["geometry"], "covering"),
+        "bbox": (columns["geometry"]["covering"], "bbox"),
+    }.get(slot, (_bbox(geo), slot))
+    holder[key] = value
+
+
+_SLOTS = ["primary_column", "columns", "column", "covering", "bbox", *_CORNERS]
+
+
 @given(
-    slot=st.sampled_from(["primary_column", "columns", "column", "covering", "bbox", *_CORNERS]),
+    slot=st.sampled_from(_SLOTS),
     value=_JSON | _HUGE,
     depth=st.integers(0, 2),
 )
@@ -242,20 +262,9 @@ def test_any_geo_metadata_value_leaves_the_other_object_checked(
     for _ in range(depth):
         value = [value, "xmin"]
 
-    def edit(geo: dict[str, Any]) -> None:
-        columns = geo["columns"]
-        holder, key = {
-            "primary_column": (geo, "primary_column"),
-            "columns": (geo, "columns"),
-            "column": (columns, "geometry"),
-            "covering": (columns["geometry"], "covering"),
-            "bbox": (columns["geometry"]["covering"], "bbox"),
-        }.get(slot, (_bbox(geo), slot))
-        holder[key] = value
-
     with tempfile.TemporaryDirectory() as tmp:
         root = _two_collections(tmp)
-        _write(root / "vector-a" / "data.parquet", edit)
+        _write(root / "vector-a" / "data.parquet", lambda geo: _put(geo, slot, value))
         _assert_the_other_object_was_checked(_data_findings(root))
 
 
@@ -710,3 +719,136 @@ def test_a_file_that_a_glob_matches_twice_counts_once(tmp_path: Path) -> None:
     )
     (found,) = [f for f in _data_findings(root) if f.rule_id == DAT_GEOPARQUET_VERSION]
     assert found.message.startswith("2 of 2 partition files fail this check")
+
+
+# --- two faults in one file ---------------------------------------------------
+
+
+def _with_mirror(root: Path, edit: Callable[[pa.Table], pa.Table]) -> Path:
+    """Collection ``mirrored``: a mirror of two items, in a file that an old writer made."""
+    catalog = CatalogBuilder(root / "mirrored")
+    asset = {"href": "./items.parquet", "type": PARQUET_MEDIA_TYPE, "roles": ["collection-mirror"]}
+    collection = catalog.collection("scenes", assets={"items": asset})
+    for name, (x, y) in zip("ab", assets.ordered_points(2), strict=True):
+        point = {"type": "Point", "coordinates": [x, y]}
+        when = {"datetime": "2024-01-01T00:00:00Z"}
+        collection.item(name, geometry=point, bbox=[x, y, x, y], properties=when)
+    path = catalog.write() / "scenes" / "items.parquet"
+    assets.write_item_mirror(path, ["a", "b"], datetimes=["2024-01-01T00:00:00Z"] * 2)
+    assets.edit_geo(path, lambda geo: geo.update(version="1.0.0"))
+    pq.write_table(edit(pq.read_table(path)), path, compression="none")
+    return catalog.root
+
+
+def _column(name: str, values: pa.Array) -> Callable[[pa.Table], pa.Table]:
+    return lambda table: table.set_column(table.schema.get_field_index(name), name, values)
+
+
+def _box_with(name: str, values: pa.Array) -> Callable[[pa.Table], pa.Table]:
+    """The box column with one more field, or another type for a corner."""
+
+    def edit(table: pa.Table) -> pa.Table:
+        box: Any = pa.chunked_array(table.column("bbox")).combine_chunks()
+        fields = {**{corner: box.field(corner) for corner in _CORNERS}, name: values}
+        leaves = pa.StructArray.from_arrays(list(fields.values()), names=list(fields))
+        return _column("bbox", leaves)(table)
+
+    return edit
+
+
+_START = int(datetime.datetime(2024, 1, 1, tzinfo=datetime.UTC).timestamp())
+_NANOSECONDS = pa.array([_START * 10**9 + 1] * 2, pa.timestamp("ns", tz="UTC"))
+_NOT_UTF8 = pa.array([b"\xff", b"b"]).cast(pa.string(), safe=False)
+#: A second fault in the mirror, and the columns that disagree with the items because of it.
+_ODD_VALUES: dict[str, tuple[Callable[[pa.Table], pa.Table], list[str]]] = {
+    "nanoseconds": (_column("datetime", _NANOSECONDS), []),
+    "year-33658": (_column("datetime", pa.array([10**15] * 2, pa.timestamp("ms"))), ["datetime"]),
+    "zone": (_column("datetime", pa.array([_START] * 2, pa.timestamp("s", tz="No/Where"))), []),
+    "date": (_column("datetime", pa.array([2**31 - 1] * 2, pa.date32())), ["datetime"]),
+    "id": (_column("id", _NOT_UTF8), ["the collection's items"]),
+    "box-field": (_box_with("seen", _NANOSECONDS), []),
+    "box-corner": (_box_with("xmin", _NANOSECONDS), ["bbox"]),
+}
+
+
+@pytest.mark.parametrize("name", _ODD_VALUES)
+def test_an_odd_value_in_a_mirror_keeps_the_other_findings(tmp_path: Path, name: str) -> None:
+    edit, wrong = _ODD_VALUES[name]
+    found = _data_findings(_with_mirror(tmp_path, edit))
+    rules = [f.rule_id for f in found]
+    assert DAT_GEOPARQUET_VERSION in rules
+    assert DAT_UNAVAILABLE not in rules
+    messages = [f.message for f in found if f.rule_id == DAT_MIRROR]
+    assert len(messages) == len(wrong)
+    assert all(text in message for text, message in zip(wrong, messages, strict=True))
+
+
+def test_a_mirror_comparison_that_raises_keeps_the_findings_around_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(mirror, "_mirror_field_defects", _explode)
+    one_row = _with_mirror(tmp_path, lambda table: table.slice(0, 1))
+    found = {f.rule_id: f for f in _data_findings(one_row)}
+    assert {DAT_GEOPARQUET_VERSION, DAT_MIRROR} <= found.keys()
+    assert found[DAT_UNAVAILABLE].severity is Severity.WARNING
+    assert found[DAT_UNAVAILABLE].message == (
+        "item mirror 'items' data validation could not run: odd file"
+    )
+
+
+#: Column values that Arrow stores and Python, or a check that expects another type, can refuse.
+_ODD_COLUMNS: dict[str, pa.Array] = {
+    "nanoseconds": _NANOSECONDS,
+    "not UTF-8": _NOT_UTF8,
+    "far": pa.array([10**15, None], pa.timestamp("ms", tz="No/Where")),
+    "late": pa.array([2**31 - 1, 0], pa.date32()),
+    "nested": pa.array(
+        [[{"a": [10**18]}], None], pa.list_(pa.struct({"a": pa.list_(pa.duration("us"))}))
+    ),
+}
+
+
+@given(
+    route=st.sampled_from(["asset", "partition", "mirror"]),
+    column=st.sampled_from(["odd", "id", "datetime", "bbox", "geometry"]),
+    odd=st.none() | st.sampled_from(sorted(_ODD_COLUMNS)),
+    slot=st.none() | st.sampled_from(_SLOTS),
+    value=_JSON | _HUGE,
+)
+@example(route="mirror", column="datetime", odd="nanoseconds", slot=None, value=None)
+@example(route="asset", column="odd", odd=None, slot="primary_column", value="x")
+def test_a_second_fault_never_hides_the_first(
+    route: str, column: str, odd: str | None, slot: str | None, value: Any
+) -> None:
+    """The file is uncompressed, has an old version, and declares a wrong size."""
+
+    def edit(table: pa.Table) -> pa.Table:
+        if odd is not None:
+            index = table.schema.get_field_index(column)
+            metadata = table.schema.metadata
+            table = table.remove_column(index) if index >= 0 else table
+            table = table.append_column(column, _ODD_COLUMNS[odd]).replace_schema_metadata(metadata)
+        geo = json.loads((table.schema.metadata or {})[b"geo"])
+        if slot is not None:
+            _put(geo, slot, value)
+        return table.replace_schema_metadata({b"geo": json.dumps(geo).encode()})
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = _with_mirror(Path(tmp), edit)
+        document = root / "scenes" / "collection.json"
+        if route == "partition":
+            mutate_json(
+                document, lambda d: [d.pop("assets"), d.update({"partition:glob": "./*.parquet"})]
+            )
+        else:
+            roles = ["data" if route == "asset" else "collection-mirror"]
+            mutate_json(
+                document, lambda d: d["assets"]["items"].update({"file:size": 1, "roles": roles})
+            )
+        findings = [f for f in _data_findings(root) if f.object_id == "scenes"]
+    first = {DAT_GEOPARQUET_VERSION, DAT_COMPRESSION} | (
+        {DAT_SIZE} if route != "partition" else set()
+    )
+    assert first <= {f.rule_id for f in findings}
+    # The same rule also reports a column that the file does not have.
+    assert any("declares '1.0.0'" in f.message for f in findings)

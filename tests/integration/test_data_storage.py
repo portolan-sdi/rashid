@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import struct
+import warnings
 from collections.abc import Iterator
 from datetime import datetime, timedelta
 from pathlib import Path, PurePosixPath
@@ -20,10 +22,15 @@ pytest.importorskip("pyarrow")
 pytest.importorskip("rasterio")
 pytest.importorskip("rio_cogeo")
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
+import rasterio
+import rasterio.shutil
 from click.testing import CliRunner
 from pyproj import CRS
+from rasterio.errors import NotGeoreferencedWarning
+from rasterio.transform import from_bounds
 
 from rashid_core.catalog import Kind, Node
 from rashid_core.cli import main
@@ -1145,6 +1152,62 @@ def test_missing_overviews_flag_dat_011(tmp_path: Path) -> None:
     defects = _raster(path)
     assert [d.rule_id for d in defects] == [DAT_OVERVIEWS]
     assert defects[0].severity is Severity.ERROR
+
+
+@pytest.mark.parametrize("width", [1, 2, 4, 8])
+def test_a_narrow_raster_has_the_sizes_of_its_overviews(tmp_path: Path, width: int) -> None:
+    """The width stops at one pixel or so, and its ratio says nothing about the height."""
+    path = tmp_path / "narrow.tif"
+    options = {"tiled": True, "blockxsize": 64, "blockysize": 64, "dtype": "uint8"}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", NotGeoreferencedWarning)
+        with rasterio.open(path, "w", "GTiff", width, 528, 1, **options) as dst:
+            dst.write(np.ones((1, 528, width), dtype="uint8"))
+            dst.build_overviews([2, 4, 16])
+        with AssetFiles(Locator(is_remote=False, source=str(path))) as files:
+            shapes = files.overview_shapes()
+    assert shapes == [(528 // k, max(1, math.ceil(width / k))) for k in (2, 4, 16)]
+    assert DAT_OVERVIEWS not in {d.rule_id for d in _raster(path)}
+
+
+def test_an_odd_overview_factor_of_a_narrow_raster_is_not_read_as_an_even_one(
+    tmp_path: Path,
+) -> None:
+    """The level is 4 pixels wide, and 10 / 4 rounds to 2."""
+    path = tmp_path / "odd.tif"
+    options = {"tiled": True, "blockxsize": 256, "blockysize": 256, "dtype": "uint8"}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", NotGeoreferencedWarning)
+        with rasterio.open(path, "w", "GTiff", 10, 520, 1, **options) as dst:
+            dst.build_overviews([3])
+        with AssetFiles(Locator(is_remote=False, source=str(path))) as files:
+            assert files.overview_shapes() == [(174, 4)]
+    assert DAT_OVERVIEWS not in {d.rule_id for d in _raster(path)}
+
+
+def test_an_overview_of_almost_the_full_size_has_its_own_size(tmp_path: Path) -> None:
+    """Rasterio gives the factor 1 for 1200 / 900."""
+    options = {"dtype": "uint8", "crs": "EPSG:4326"}
+    for size in (1200, 900):
+        place = from_bounds(0, 0, 1, 1, size, size)
+        with rasterio.open(
+            tmp_path / f"{size}.tif", "w", "GTiff", size, size, 1, transform=place, **options
+        ) as dst:
+            dst.write(np.ones((1, size, size), dtype="uint8"))
+    source = tmp_path / "source.vrt"
+    band = "<SourceFilename>{}</SourceFilename><SourceBand>1</SourceBand>"
+    source.write_text(
+        '<VRTDataset rasterXSize="1200" rasterYSize="1200"><VRTRasterBand dataType="Byte" band="1">'
+        f"<Overview>{band.format(tmp_path / '900.tif')}</Overview>"
+        f"<SimpleSource>{band.format(tmp_path / '1200.tif')}</SimpleSource>"
+        "</VRTRasterBand></VRTDataset>"
+    )
+    path = tmp_path / "close.tif"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", NotGeoreferencedWarning)
+        rasterio.shutil.copy(source, path, driver="GTiff", tiled=True, copy_src_overviews=True)
+        with AssetFiles(Locator(is_remote=False, source=str(path))) as files:
+            assert files.overview_shapes() == [(900, 900)]
 
 
 def test_single_tile_raster_needs_no_overviews(tmp_path: Path) -> None:

@@ -818,6 +818,27 @@ def test_a_local_store_with_no_metadata_at_all_is_not_judged(catalog: CatalogBui
     finding = next(f for f in report.findings if f.rule_id == ZAR_STORE_VERSION)
     assert finding.severity is Severity.INFO
     assert "did not run" in finding.message
+    # The store is there, so its message must not say that rashid could not reach it.
+    assert "no zarr.json on disk at the store root" in finding.message
+    assert "reachable" not in finding.message
+
+
+def test_a_store_at_the_catalog_root_is_looked_in(catalog: CatalogBuilder) -> None:
+    catalog.collection("temps", title="Daily Temperatures", assets={"data": zarr_asset(href="../")})
+    (finding,) = (
+        f for f in zarr_report(catalog.write()).findings if f.rule_id == ZAR_STORE_VERSION
+    )
+    assert "no zarr.json on disk" in finding.message
+
+
+def test_a_store_outside_the_catalog_is_not_called_empty(tmp_path: Path) -> None:
+    catalog = CatalogBuilder(tmp_path / "catalog")
+    asset = zarr_asset(href="../../shared/data.zarr")
+    catalog.collection("temps", title="Daily Temperatures", assets={"data": asset})
+    shutil.copytree(STORES / "flat", tmp_path / "shared" / "data.zarr")
+    findings = zarr_report(catalog.write()).findings
+    (finding,) = (f for f in findings if f.rule_id == ZAR_STORE_VERSION)
+    assert "not reachable" in finding.message
 
 
 def _one_level_layout(catalog: CatalogBuilder, drop: str | None) -> Path:

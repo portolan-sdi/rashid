@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, quote
 from xml.sax.saxutils import escape
 
 import pytest
@@ -30,7 +30,7 @@ from rashid_core import _store
 class Route:
     """One canned answer. ``length=False`` omits ``Content-Length``; ``latency`` delays the status.
 
-    The first ``fail_first`` requests (matching ``fail_agent``) get 503. ``echo_origin`` allows any.
+    The first ``fail_first`` requests (matching ``fail_agent``) get 503. ``sent`` bytes of a body, then it closes.
     """
 
     status: int = 200
@@ -43,6 +43,8 @@ class Route:
     fail_first: int = 0
     fail_agent: str = ""
     with_origin: Route | None = None  # the answer to a request that has an Origin header
+    sent: int | None = None  # cut each body here, under a Content-Length that states all of it
+    drop: bool = False  # close the connection in place of an answer
     echo_origin: bool = False  # answer the request's own Origin in Access-Control-Allow-Origin
 
 
@@ -96,6 +98,7 @@ class HttpsServer:
 class _Handler(BaseHTTPRequestHandler):
     state: HttpsServer
     protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True  # a body must not wait for the client to acknowledge its headers
 
     def log_message(self, *_args: object) -> None:
         return None
@@ -150,6 +153,9 @@ class _Handler(BaseHTTPRequestHandler):
         route = self._route()
         if route.latency:
             time.sleep(route.latency)
+        if route.drop:
+            self.close_connection = True
+            return
         body, status = route.body, route.status
         if self.state.take_failure(route, self.headers.get("User-Agent", "")):
             body, status = b"", 503
@@ -165,8 +171,12 @@ class _Handler(BaseHTTPRequestHandler):
         else:
             self.send_header("Connection", "close")
         self.end_headers()
-        if not send_body:
-            return
+        if send_body:
+            self._write(route, body)
+
+    def _write(self, route: Route, body: bytes) -> None:
+        if route.sent is not None and route.sent < len(body):
+            body, self.close_connection = body[: route.sent], True
         if not route.delay:
             self.wfile.write(body)
             return
@@ -263,6 +273,15 @@ def https_server() -> Iterator[HttpsServer]:
         yield state
 
 
+@pytest.fixture(scope="module", name="host")
+def one_host() -> Iterator[HttpsServer]:
+    """One server for all the examples of a module, and no wait between the retries."""
+    with pytest.MonkeyPatch.context() as patch, serving() as state:
+        patch.setitem(_store._RETRY, "max_retries", 0)
+        _store.reset()
+        yield state
+
+
 # --- a server in its own process ----------------------------------------------
 
 #: The files a crawl fetches. Every other file in a served tree is an asset.
@@ -350,7 +369,9 @@ def _serve_tree(root: Path, latency: float) -> None:
         for path in sorted(p for p in root.rglob("*") if p.is_file()):
             wait = 0.0 if path.suffix == ".json" else latency
             route = Route(body=path.read_bytes(), latency=wait)
-            server.routes["/" + path.relative_to(root).as_posix()] = route
+            # The characters that obstore and rashid leave as they are in a request.
+            name = quote(path.relative_to(root).as_posix(), safe="/!$&'()*+,;=:@[]^|")
+            server.routes[f"/{name}"] = route
         server.counted = lambda path: not path.endswith(DOCUMENT_SUFFIXES)
         print(json.dumps({"base": server.base, "ca_pem": server.ca_pem.decode()}), flush=True)
         for line in sys.stdin:

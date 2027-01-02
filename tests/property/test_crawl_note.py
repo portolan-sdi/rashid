@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import tempfile
 from pathlib import Path
+from urllib.parse import unquote
 
 import pytest
 from hypothesis import given
@@ -47,7 +48,7 @@ def test_only_an_incomplete_crawl_warns(data: st.DataObject, plan: CatalogPlan, 
         assert len(gaps) == 1
     else:
         # Each unread document that the crawl asked for, and no descendant that it never reached.
-        asked = {url for url in fetcher.calls if url.removeprefix(fetcher.base) in unread}
+        asked = {url for url in fetcher.calls if unquote(url.removeprefix(fetcher.base)) in unread}
         named = {gap.message.split(": ")[1] for gap in gaps}
         assert (named, len(gaps)) == (asked, len(asked))
     if crawl == "complete":

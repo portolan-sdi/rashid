@@ -24,6 +24,8 @@ from tests.conftest import (
     write_language_trees,
     write_organizing_catalog_layout,
 )
+from tests.property.permitted import LANGUAGE_DIR, language_tree
+from tests.property.strategies import PUBLISHED_BASE
 
 pytestmark = pytest.mark.unit
 
@@ -988,3 +990,28 @@ def test_a_mark_in_a_file_name_is_explained(catalog: CatalogBuilder, mark: str, 
         f"link rel:'{rel}' href './r' does not resolve to any file; a part of the href is not shown",
         f"link rel:'{rel}' href './s' does not resolve to any file",
     ]
+
+
+@pytest.mark.parametrize("prefix", ["./", PUBLISHED_BASE])
+def test_a_published_root_can_name_its_translation_by_url(tmp_path: Path, prefix: str) -> None:
+    builder = CatalogBuilder(tmp_path / "catalog", self_base=PUBLISHED_BASE)
+    builder.collection("roads")
+    root = builder.write()
+    language_tree(root)
+
+    def spell(data: dict[str, Any]) -> None:
+        alternate = next(link for link in data["links"] if link["rel"] == "alternate")
+        alternate["href"] = f"{prefix}{LANGUAGE_DIR}/catalog.json"
+
+    mutate_json(root / "catalog.json", spell)
+    assert [f for f in validate(root).findings if f.severity is Severity.ERROR] == []
+
+    child = {
+        "rel": "child",
+        "href": f"{prefix}{LANGUAGE_DIR}/catalog.json",
+        "type": "application/json",
+        "title": "Romanian",
+    }
+    mutate_json(root / "catalog.json", lambda data: data["links"].insert(0, child))
+    (finding,) = findings_for(validate(root), "PTL-LNK-010")
+    assert finding.json_pointer == "/links/0"

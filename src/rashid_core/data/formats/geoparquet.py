@@ -815,13 +815,12 @@ def _holds_no_geometry(parquet: Any, group: int, column: Any) -> bool:
     """
     try:
         chunk = _column_of(parquet.read_row_group(group, columns=[column]), column)
-        if pa.types.is_dictionary(chunk.type):
-            chunk = chunk.cast(chunk.type.value_type)
-        if _is_text(chunk):
+        values, _ = distinct_values(chunk)
+        if _is_text(values):
             return False
-        geometries = _wkb_geometries(chunk, on_invalid="raise")
-        if geometries is None:
-            return all(np.isnan(values).all() for values in _coordinates(chunk.combine_chunks()))
+        if not _is_binary(values.type):
+            return all(np.isnan(numbers).all() for numbers in _coordinates(values))
+        geometries = from_wkb(values.to_numpy(zero_copy_only=False), on_invalid="raise")
     except Exception:  # an unreadable chunk does not prove the statistics
         return False
     return bool(np.all(shapely.is_missing(geometries) | shapely.is_empty(geometries)))
@@ -834,10 +833,10 @@ def _column_of(table: Any, path: str) -> Any:
     return table.column(path)
 
 
-def _is_text(chunk: Any) -> bool:
+def _is_text(values: Any) -> bool:
     """Whether a binary value has no WKB byte-order mark; shapely also decodes hexadecimal text."""
-    return _is_binary(getattr(chunk.type, "storage_type", chunk.type)) and any(
-        value is not None and value[:1] not in {b"\x00", b"\x01"} for value in chunk.to_pylist()
+    return _is_binary(values.type) and any(
+        value is not None and value[:1] not in {b"\x00", b"\x01"} for value in values.to_pylist()
     )
 
 
@@ -874,14 +873,23 @@ def _coordinates(array: Any) -> Iterator[Any]:
         yield leaf.to_numpy(zero_copy_only=False).astype(float)
 
 
-def _wkb_geometries(column: Any, *, on_invalid: Literal["raise", "ignore"]) -> Any:
-    """The geometries of a WKB column; None for another encoding, such as native GeoArrow."""
-    column = column.combine_chunks()
-    if isinstance(column, pa.ExtensionArray):
-        column = column.storage
-    if not _is_binary(column.type):
-        return None
-    return from_wkb(column.to_numpy(zero_copy_only=False), on_invalid=on_invalid)
+def distinct_values(column: Any) -> tuple[Any, Any]:
+    """The values of a column, and for each row the position of its value, or -1 for no value.
+
+    The rows of a dictionary can share one large geometry, so it stays one value.
+    """
+    array = column.combine_chunks()
+    if isinstance(array, pa.ChunkedArray):
+        array = pa.concat_arrays(array.chunks)
+    if isinstance(array, pa.ExtensionArray):
+        array = array.storage
+    if not pa.types.is_dictionary(array.type):
+        return array, np.arange(len(array))
+    codes = array.indices.cast(pa.int64()).fill_null(-1).to_numpy(zero_copy_only=False)
+    used, index = np.unique(codes, return_inverse=True)
+    if used.size and used[0] < 0:
+        used, index = used[1:], index - 1
+    return array.dictionary.take(pa.array(used)), index
 
 
 def _covering_leaf_indices(parquet: Any, geo: dict[str, Any]) -> dict[str, int] | None:
@@ -1226,12 +1234,14 @@ def _geometry_row_bboxes(
         return None
     try:
         column = _column_of(parquet.read(columns=[primary]), primary)
-        geometries = _wkb_geometries(column, on_invalid="ignore")
+        values, index = distinct_values(column)
+        if not _is_binary(values.type):
+            return None  # another encoding, such as native GeoArrow
+        geometries = from_wkb(values.to_numpy(zero_copy_only=False), on_invalid="ignore")
     except Exception:
         return None
-    if geometries is None:
-        return None
-    bounds = shapely.bounds(geometries)
+    # The last row is for the index -1, a null.
+    bounds = np.vstack([shapely.bounds(geometries), np.full(4, np.nan)])[index]
     missing = np.any(np.isnan(bounds), axis=1)
     boxes: list[tuple[float, float, float, float] | None] = []
     for row, absent in zip(bounds.tolist(), missing, strict=True):

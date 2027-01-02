@@ -525,7 +525,7 @@ class ContainmentStaysInLanguageRule(Rule):
             href = link.get("href")
             if not isinstance(href, str):
                 continue
-            target = graph.resolve_link(node, href)
+            target = graph.object_of(node, href)
             if target is None:
                 continue  # PTL-LNK-006 reports a link that does not resolve
             there = graph.language_root_of(target)

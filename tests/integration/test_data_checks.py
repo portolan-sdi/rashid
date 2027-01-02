@@ -21,6 +21,7 @@ import pytest
 from rashid_core import validate_data
 from rashid_core._media import COG_MEDIA_TYPE
 from rashid_core.catalog import CatalogGraph
+from tests._https import HttpsServer, Route
 from tests.conftest import CatalogBuilder
 
 pytest.importorskip("pyarrow")
@@ -35,7 +36,7 @@ import rasterio.shutil
 from pyproj import CRS, Transformer
 from rasterio.errors import RasterioIOError
 
-from rashid_core import _trace
+from rashid_core import _store, _trace
 from rashid_core._stac import is_source_asset
 from rashid_core.catalog import Kind, Node
 from rashid_core.data import storage
@@ -60,6 +61,7 @@ _VECTORS = json.loads(
 pytestmark = pytest.mark.integration
 
 _PARQUET = "application/vnd.apache.parquet"
+_WHOLE = b"PAR1" + b"\x00" * 8 + b"PAR1"  # both ends of a parquet file
 
 
 def _multihash(payload: bytes, code: str = "12") -> str:
@@ -112,7 +114,7 @@ def test_matching_bytes_are_clean() -> None:
 
 
 def test_checksum_mismatch_is_error() -> None:
-    payload = b"PAR1data"
+    payload = _WHOLE
     asset = _asset(**{"file:size": len(payload), "file:checksum": _multihash(b"different")})
     defects = _run(payload, asset)
     assert [d.rule_id for d in defects] == [DAT_CHECKSUM]
@@ -121,7 +123,7 @@ def test_checksum_mismatch_is_error() -> None:
 
 
 def test_size_mismatch_is_error() -> None:
-    payload = b"PAR1data"
+    payload = _WHOLE
     asset = _asset(**{"file:size": 999, "file:checksum": _multihash(payload)})
     defects = _run(payload, asset)
     assert [d.rule_id for d in defects] == [DAT_SIZE]
@@ -129,7 +131,7 @@ def test_size_mismatch_is_error() -> None:
 
 
 def test_format_mismatch_is_error() -> None:
-    payload = b"PAR1data"  # real parquet magic
+    payload = _WHOLE  # real parquet magic
     asset = _asset(type="application/vnd.pmtiles", **{"file:size": len(payload)})
     defects = _run(payload, asset)
     assert [d.rule_id for d in defects] == [DAT_FORMAT]
@@ -138,7 +140,7 @@ def test_format_mismatch_is_error() -> None:
 
 
 def test_unsupported_hash_is_info_not_error() -> None:
-    payload = b"PAR1data"
+    payload = _WHOLE
     # 0x18 = keccak-256, valid multihash code rashid cannot compute.
     digest = "00" * 32
     asset = _asset(**{"file:size": len(payload), "file:checksum": "1820" + digest})
@@ -168,7 +170,7 @@ def test_unreadable_stream_is_info() -> None:
 
 
 def test_absent_checksum_and_size_are_skipped() -> None:
-    payload = b"PAR1data"
+    payload = _WHOLE
     defects = _run(payload, _asset())  # no file:size / file:checksum
     assert defects == []  # PTL-AST-003 owns absence; the data pass stays silent
 
@@ -358,6 +360,8 @@ def test_bbox_within_tolerance() -> None:
         (b"\x89PNG\r\n\x1a\n", "png"),
         (b"\xff\xd8\xff\xe0", "jpeg"),
         (b"MM\x00*rest", "tiff"),
+        (b"II+\x00rest", "tiff"),  # BigTIFF
+        (b"MM\x00+rest", "tiff"),
         (b"nothing", None),
     ],
 )
@@ -555,6 +559,42 @@ def test_only_the_bytes_of_a_remote_raster_prove_another_format(
     with AssetFiles(located) as files:
         (defect,) = raster.check_raster("data", {}, located, files)
     assert defect.severity is severity
+
+
+def _unrecognized_raster(monkeypatch: pytest.MonkeyPatch, https_server: HttpsServer) -> Severity:
+    """What the COG check says of /a.tif when GDAL does not know its format."""
+    said = RasterioIOError("'a.tif' not recognized as being in a supported file format.")
+    monkeypatch.setattr(AssetFiles, "raster", mock.Mock(side_effect=said))
+    located = Locator(is_remote=True, source=https_server.url("a.tif"))
+    with AssetFiles(located) as files:
+        (defect,) = raster.check_raster("data", {}, located, files)
+    return defect.severity
+
+
+@pytest.mark.parametrize("body", [b"<html>Not Found</html>" * 9, b"<html>", b""])
+def test_an_error_page_without_a_length_is_no_raster(
+    monkeypatch: pytest.MonkeyPatch, https_server: HttpsServer, body: bytes
+) -> None:
+    """A host that gives no length for a HEAD still sends the first bytes."""
+    https_server.routes["/a.tif"] = Route(body=body)
+    https_server.routes["HEAD /a.tif"] = Route(405)
+    assert _unrecognized_raster(monkeypatch, https_server) is Severity.ERROR
+
+
+@pytest.mark.parametrize("coding", ["identity", "gzip"])
+def test_the_start_of_a_raster_costs_one_chunk_and_a_compressed_one_proves_nothing(
+    monkeypatch: pytest.MonkeyPatch, https_server: HttpsServer, coding: str
+) -> None:
+    """A host can ignore the range, or compress the answer, and can send many gigabytes."""
+    headers = {"Content-Encoding": coding}
+    https_server.routes["/a.tif"] = Route(
+        body=b"PK" * 4_000_000, headers=headers, honor_range=False
+    )
+    https_server.routes["HEAD /a.tif"] = Route(405)
+    monkeypatch.setattr(_store, "get", mock.Mock(side_effect=AssertionError("read whole")))
+    assert _unrecognized_raster(monkeypatch, https_server) is (
+        Severity.ERROR if coding == "identity" else Severity.INFO
+    )
 
 
 def test_a_git_lfs_pointer_is_not_called_another_format(tmp_path: Path) -> None:
@@ -1200,6 +1240,8 @@ def test_geojson_geometry_builds_a_shape(geometry: object, expected: str) -> Non
         {"type": "Circle", "coordinates": [0, 0]},  # not a GeoJSON geometry type
         {"type": "Point", "coordinates": []},
         {"type": "Point", "coordinates": ["west", "north"]},
+        {"type": "Point", "coordinates": [10**400, 0]},  # past the largest float
+        {"type": "MultiPolygon", "coordinates": [[], [_SQUARE_JSON]]},
         {"type": "GeometryCollection", "geometries": {}},
         {"type": "GeometryCollection", "geometries": [{"type": "Circle"}]},
     ],
@@ -1261,6 +1303,7 @@ def test_geometry_agreement_reads_structure_not_only_vertices() -> None:
         ("2024-01-01", None),
         ("not a timestamp", None),
         ("2024-13-01T00:00:00Z", None),
+        ("0001-01-01T00:00:00+01:00", None),  # in UTC, before year 1
     ],
 )
 def test_timestamp_parsing(value: str, expected: datetime | None) -> None:

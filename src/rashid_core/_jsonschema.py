@@ -178,7 +178,8 @@ def _registry_over(trees: tuple[tuple[Traversable, str], ...]) -> Registry:
 
     registry: Registry = Registry()
     for url, contents in _vendored_resources(trees):
-        registry = registry.with_resource(uri=url, resource=Resource.from_contents(contents))
+        readable = Resource.from_contents(_with_python_patterns(contents))
+        registry = registry.with_resource(uri=url, resource=readable)
     return registry.crawl()
 
 
@@ -233,6 +234,33 @@ def _extension_trees() -> tuple[tuple[Traversable, str], ...]:
             if host_dir.is_dir()
         )
     return tuple(trees)
+
+
+def _with_python_patterns(schema: Any) -> Any:
+    """A copy of ``schema`` whose patterns mean to ``re`` what they mean in ECMA 262."""
+    if isinstance(schema, list):
+        return [_with_python_patterns(entry) for entry in schema]
+    if not isinstance(schema, dict):
+        return schema
+    out = {key: _with_python_patterns(value) for key, value in schema.items()}
+    if isinstance(out.get("pattern"), str):
+        out["pattern"] = _json.ecma_pattern(out["pattern"])
+    if isinstance(out.get("patternProperties"), dict):
+        named = out["patternProperties"].items()
+        out["patternProperties"] = {_json.ecma_pattern(key): value for key, value in named}
+    return out
+
+
+def compile_python(
+    schema: dict[str, Any], registry: Registry | None = None, *, draft7: bool = False
+) -> Any:
+    """Compile ``schema`` with ``jsonschema``; without a ``registry``, it fetches remote ``$ref``s."""
+    from jsonschema import Draft7Validator
+    from jsonschema.validators import validator_for
+
+    build = Draft7Validator if draft7 else validator_for(schema)
+    readable = _with_python_patterns(schema)
+    return build(readable) if registry is None else build(readable, registry=registry)
 
 
 @lru_cache(maxsize=1)

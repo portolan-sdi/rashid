@@ -12,9 +12,10 @@ import socket
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote, unquote
 
 import pytest
-from hypothesis import settings
+from hypothesis import HealthCheck, is_hypothesis_test, settings
 
 from rashid_core import _store, _trace
 from rashid_core._profile import newest_profile_version, profile_uri
@@ -27,7 +28,37 @@ pytest_plugins = ["tests._https"]
 # CI derandomizes so a red build reproduces from the same examples.
 settings.register_profile("default", max_examples=20, deadline=None)
 settings.register_profile("ci", parent=settings.get_profile("default"), derandomize=True)
+# The nightly run looks for new examples. derandomize is explicit, because Hypothesis turns it on
+# when it detects CI, and a failure prints the blob and seed that replay it.
+_NIGHTLY_SCALE = 10
+settings.register_profile(
+    "nightly",
+    parent=settings.get_profile("default"),
+    max_examples=20 * _NIGHTLY_SCALE,
+    derandomize=False,
+    print_blob=True,
+    suppress_health_check=[HealthCheck.too_slow],
+)
 settings.load_profile(os.environ.get("HYPOTHESIS_PROFILE", "default"))
+
+
+def scale_own_examples(tests: Iterable[Any], scale: int) -> None:
+    """Multiply the example count of each Hypothesis test that sets its own, which hides the profile's.
+
+    Hypothesis has no public way to change a decorated test, so this writes its private attribute.
+    """
+    for test in tests:
+        own = test._hypothesis_internal_use_settings
+        if own is not settings.default:
+            test._hypothesis_internal_use_settings = settings(
+                own, max_examples=own.max_examples * scale
+            )
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    if settings.get_current_profile_name() == "nightly":
+        tests = {getattr(item, "obj", None) for item in items}  # parametrized items share one
+        scale_own_examples((t for t in tests if is_hypothesis_test(t)), _NIGHTLY_SCALE)
 
 
 @pytest.fixture(autouse=True)
@@ -492,7 +523,11 @@ def nest_items_under_organizing_catalog(
                         "type": "application/json",
                     },
                     {"rel": "parent", "href": "../collection.json", "type": "application/json"},
-                    *item_links,
+                    # An absolute href names the old place, so each link is written anew.
+                    *(
+                        {**link, "href": "./" + "/".join(link["href"].rsplit("/", 2)[-2:])}
+                        for link in item_links
+                    ),
                 ],
             },
             indent=2,
@@ -501,7 +536,7 @@ def nest_items_under_organizing_catalog(
     )
 
     for link in item_links:
-        item_id = link["href"].rsplit("/", 2)[-2]
+        item_id = unquote(link["href"].rsplit("/", 2)[-2])
         shutil.move(str(collection_dir / item_id), str(organizing / item_id))
         mutate_json(
             organizing / item_id / f"{item_id}.json",
@@ -557,7 +592,7 @@ def add_catalog_beside_collection(root: Path, collection_dir: Path) -> Path:
         lambda data: data["links"].append(
             {
                 "rel": "child",
-                "href": f"./{collection_dir.name}/catalog.json",
+                "href": f"./{quote(collection_dir.name)}/catalog.json",
                 "type": "application/json",
                 "title": title,
             }

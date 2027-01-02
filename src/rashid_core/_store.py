@@ -127,6 +127,37 @@ def is_compressed(coding: str) -> bool:
     return not _COMPRESSIONS.isdisjoint(part.strip().lower() for part in coding.split(","))
 
 
+# The ones that zlib undoes, and the most bytes that an answer without a cap can expand to.
+_INFLATED = {"gzip", "x-gzip", "deflate"}
+_MAX_INFLATED = 32 * 1024 * 1024
+
+
+def _inflate(body: bytes, coding: str, limit: int) -> bytes:
+    """``body`` without its gzip or zlib compression. Raises ValueError when it cannot be undone."""
+    import gzip
+    import zlib
+    from io import BytesIO
+
+    named = [name for part in coding.split(",") if (name := part.strip().lower()) in _COMPRESSIONS]
+    if len(named) != 1 or named[0] not in _INFLATED:
+        raise ValueError("rashid cannot undo it")
+    whole = bool(body)
+    try:
+        if named == ["deflate"]:
+            inflater = zlib.decompressobj()
+            plain = inflater.decompress(body, limit + 1)
+            whole = inflater.eof
+        else:
+            plain = gzip.GzipFile(fileobj=BytesIO(body)).read(limit + 1)
+    except (EOFError, OSError, zlib.error) as exc:
+        raise ValueError(str(exc)) from exc
+    if len(plain) > limit:
+        raise ValueError(f"the body exceeds {limit} bytes")
+    if not whole:
+        raise ValueError("the body ends early")
+    return plain
+
+
 @cache
 def _store(origin: str) -> HTTPStore:
     """One store, and so one connection pool, per ``https://host``."""
@@ -545,19 +576,51 @@ def _urlopen(url: str, method: str, headers: dict[str, str] | None = None) -> It
         raise StoreError(f"{method} {shown_url(url)}: {shown_text(str(exc), url)}") from exc
 
 
-def _urllib_get(url: str, max_bytes: int | None) -> bytes:
+# The statuses of an answer with the whole file; a proxy can send a 203.
+_WHOLE = (HTTPStatus.OK, HTTPStatus.NON_AUTHORITATIVE_INFORMATION)
+
+
+def _urllib_get(url: str, max_bytes: int | None) -> tuple[bytes, str]:
     with _urlopen(url, "GET") as response:
-        body: bytes = response.read() if max_bytes is None else response.read(max_bytes + 1)
+        if response.status not in _WHOLE:
+            # No status on the error: a 204 or a 206 is a success that holds no whole file.
+            raise StoreError(f"GET {shown_url(url)} answered {response.status}, expected 200")
+        return _body(url, response, max_bytes), response.headers.get("Content-Encoding") or ""
+
+
+def _body(url: str, response: Any, max_bytes: int | None = None) -> bytes:
+    """The whole body of a urllib response, or a :class:`StoreError` when it ends early."""
+    stated = content_length(response.headers.get("Content-Length"))
+    body: bytes = response.read() if max_bytes is None else response.read(max_bytes + 1)
     if max_bytes is not None and len(body) > max_bytes:
         raise StoreError(f"GET {shown_url(url)}: body exceeds {max_bytes} bytes")
+    _check_whole(url, len(body), stated)
     return body
+
+
+def _check_whole(url: str, got: int, stated: int | None) -> None:
+    """Raise a :class:`StoreError` for a body with fewer bytes than the host stated."""
+    if stated is not None and got < stated:
+        raise StoreError(f"GET {shown_url(url)} ended after {got} of {stated} bytes")
 
 
 # --- reads -------------------------------------------------------------------
 
 
 def get(url: str, *, max_bytes: int | None = None) -> bytes:
-    """The whole body of ``url``. Raises :class:`StoreError` past ``max_bytes``."""
+    """The whole body of ``url``, decompressed. Raises :class:`StoreError` past ``max_bytes``."""
+    body, coding = _whole(url, max_bytes)
+    if not is_compressed(coding):
+        return body
+    try:
+        return _inflate(body, coding, _MAX_INFLATED if max_bytes is None else max_bytes)
+    except ValueError as exc:
+        sent = f"GET {shown_url(url)}: the host sent Content-Encoding: {shown_text(coding)}"
+        raise StoreError(f"{sent}: {exc}") from exc
+
+
+def _whole(url: str, max_bytes: int | None) -> tuple[bytes, str]:
+    """The body of ``url`` as the host sent it, and its ``Content-Encoding``."""
     _trace.count("http.gets")
     with _trace.span("http.get"):
         located = _locate(url)
@@ -571,8 +634,9 @@ def get(url: str, *, max_bytes: int | None = None) -> bytes:
             if max_bytes is not None and result.meta["size"] > max_bytes:
                 raise StoreError(f"GET {shown_url(url)}: body exceeds {max_bytes} bytes")
             body = result.bytes().to_bytes()
+            _check_whole(url, len(body), result.meta["size"])
             log.debug("GET %s: %d bytes", shown_url(url), len(body))
-            return body
+            return body, result.attributes.get("Content-Encoding") or ""
         except StoreError:
             raise
         except Exception as exc:  # obstore raises several types; the text has the status
@@ -643,6 +707,13 @@ def head(url: str) -> dict[str, str]:
         return _stated(length, served)
 
 
+def _stored(url: str, body: bytes, coding: str | None) -> bytes:
+    """``body`` when it is part of the stored file, and not of a compressed form of it."""
+    if is_compressed(coding or ""):
+        raise StoreError(f"GET {shown_url(url)} returned compressed bytes in place of the file")
+    return body
+
+
 _RANGE_IGNORED = "GET {} returned the whole object, or another part, in place of a range"
 
 
@@ -659,12 +730,20 @@ def get_range(url: str, start: int, end: int, *, or_whole: bool = True) -> bytes
             from obstore.exceptions import NotSupportedError
 
             try:
-                return obstore.get_range(*located, start=start, end=end).to_bytes()
+                answer = obstore.get(*located, options={"range": (start, end)})
+                first, stop = answer.range
+                coding = answer.attributes.get("Content-Encoding")
+                part = _stored(url, answer.bytes().to_bytes(), coding)
+                if len(part) != stop - first:
+                    raise StoreError(_RANGE_IGNORED.format(shown_url(url)))
+                return part
+            except StoreError:
+                raise
             except NotSupportedError:
                 if not or_whole:
                     raise StoreError(_RANGE_IGNORED.format(shown_url(url))) from None
                 log.debug("GET %s: range ignored; reading the whole object", shown_url(url))
-                return get(url)[start:end]
+                return _stored(url, *_whole(url, None))[start:end]
             except Exception as exc:  # obstore raises several types; the text has the status
                 if not _urllib_can_read(exc):
                     raise _error("GET", url, exc) from exc
@@ -672,21 +751,28 @@ def get_range(url: str, start: int, end: int, *, or_whole: bool = True) -> bytes
         else:
             _fallback("GET", url, "obstore cannot request this path")
         with _urlopen(url, "GET", {"Range": f"bytes={start}-{end - 1}"}) as response:
-            ignored = response.status == HTTPStatus.OK
-            if not or_whole:
-                served = response.headers.get("Content-Range") or ""
-                total = re.fullmatch(rf"bytes {start}-{end - 1}/(\*|[0-9]+)", served)
-                part: bytes = b"" if ignored else response.read(end - start)
-                right = total is not None and (total[1] == "*" or int(total[1]) >= end)
-                if (
-                    response.status != HTTPStatus.PARTIAL_CONTENT
-                    or not right
-                    or len(part) < end - start
-                ):
-                    raise StoreError(_RANGE_IGNORED.format(shown_url(url)))
-                return part
-            data: bytes = response.read()
-        return data[start:end] if ignored else data
+            coding = response.headers.get("Content-Encoding")
+            if or_whole and response.status in _WHOLE:
+                return _stored(url, _body(url, response), coding)[start:end]
+            length = _served_length(response, start, end)
+            part = response.read(length + 1) if length else b""
+        if not part or len(part) != length or not (or_whole or length == end - start):
+            raise StoreError(_RANGE_IGNORED.format(shown_url(url)))
+        return _stored(url, part, coding)
+
+
+def _served_length(response: Any, start: int, end: int) -> int:
+    """The bytes that a 206 holds of the range asked for, fewer only at the end of the file.
+
+    0 for any other answer.
+    """
+    served = response.headers.get("Content-Range") or ""
+    match = re.fullmatch(r"bytes ([0-9]{1,19})-([0-9]{1,19})/(\*|[0-9]{1,19})", served)
+    if response.status != HTTPStatus.PARTIAL_CONTENT or match is None:
+        return 0
+    stop = end if match[3] == "*" else min(end, int(match[3]))
+    right = int(match[1]) == start and int(match[2]) + 1 == stop
+    return max(stop - start, 0) if right else 0
 
 
 def stream(url: str, chunk_size: int) -> Iterator[bytes]:
@@ -705,11 +791,14 @@ def stream(url: str, chunk_size: int) -> Iterator[bytes]:
             _fallback("GET", url, exc)
         else:
             yield from _unsure(result.attributes.get("Content-Encoding"))
+            got, size = 0, int(result.meta["size"])
             try:
                 for chunk in result.stream(min_chunk_size=chunk_size):
+                    got += len(chunk)
                     yield bytes(chunk)
             except Exception as exc:  # obstore raises several types; the text has the status
                 raise _error("GET", url, exc) from exc
+            _check_whole(url, got, size)
             return
     else:
         _fallback("GET", url, "obstore cannot request this path")
@@ -721,5 +810,4 @@ def stream(url: str, chunk_size: int) -> Iterator[bytes]:
         while chunk := response.read1(chunk_size):
             got += len(chunk)
             yield chunk
-        if stated is not None and got < stated:
-            raise StoreError(f"GET {shown_url(url)} ended after {got} of {stated} bytes")
+        _check_whole(url, got, stated)

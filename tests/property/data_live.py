@@ -26,7 +26,15 @@ from tests.conftest import CatalogBuilder, CollectionBuilder, mutate_json
 from tests.integration import _data_assets as assets
 from tests.integration.test_data_catalog import _TABLE_COLUMNS
 from tests.integration.test_data_storage import _FLOOD_TABLE, _classified_asset
-from tests.property.registry import Breaker, breaks
+from tests.property.registry import (
+    Breaker,
+    Where,
+    at,
+    at_last_link,
+    breaks,
+    root_catalog,
+    whole_catalog,
+)
 from tests.unit.test_data_zarr import STORES, zarr_asset
 
 #: Where the live breakers say the catalog is published. TreeProber serves it.
@@ -288,24 +296,32 @@ def _vector(root: Path) -> Path:
     return collection_of(root, "vector") / "collection.json"
 
 
+def _raster(root: Path) -> Path:
+    return collection_of(root, "raster") / "collection.json"
+
+
+def _zarr(root: Path) -> Path:
+    return collection_of(root, "zarr") / "collection.json"
+
+
 def _raster_item(root: Path) -> Path:
     return first_item(collection_of(root, "raster"))
 
 
-@breaks(ids.DAT_UNAVAILABLE)
+@breaks(ids.DAT_UNAVAILABLE, at(whole_catalog))
 def _unreachable_asset(root: Path) -> ValidationOptions:
     asset = _asset("s3://bucket/data.parquet", PARQUET_MEDIA_TYPE)
     mutate_json(_vector(root), lambda d: d["assets"].__setitem__("upstream", asset))
     return _LEAN
 
 
-@breaks(ids.DAT_CHECKSUM)
+@breaks(ids.DAT_CHECKSUM, at(_vector, "/assets/data/file:checksum"))
 def _wrong_checksum(root: Path) -> ValidationOptions:
     _edit_asset(_vector(root), "data", **{"file:checksum": assets.multihash(b"")})
     return _LEAN
 
 
-@breaks(ids.DAT_SIZE)
+@breaks(ids.DAT_SIZE, at(_vector, "/assets/data/file:size"))
 def _wrong_size(root: Path) -> ValidationOptions:
     document = _vector(root)
     size = load(document)["assets"]["data"]["file:size"]
@@ -313,19 +329,19 @@ def _wrong_size(root: Path) -> ValidationOptions:
     return _LEAN
 
 
-@breaks(ids.DAT_FORMAT)
+@breaks(ids.DAT_FORMAT, at(_vector, "/assets/data/type"))
 def _wrong_media_type(root: Path) -> ValidationOptions:
     _edit_asset(_vector(root), "data", type="application/vnd.pmtiles")
     return _LEAN
 
 
-@breaks(ids.DAT_CONSISTENCY)
+@breaks(ids.DAT_CONSISTENCY, at(_raster_item, "/assets/data"))
 def _bbox_elsewhere(root: Path) -> ValidationOptions:
     mutate_json(_raster_item(root), lambda d: d.__setitem__("bbox", [10.0, 60.0, 12.0, 62.0]))
     return _LEAN
 
 
-@breaks(ids.DAT_PARTITION_SCHEMA)
+@breaks(ids.DAT_PARTITION_SCHEMA, at(_vector, "/partition:glob"))
 def _diverging_partitions(root: Path) -> ValidationOptions:
     document = _vector(root)
     parts = document.parent / "parts"
@@ -336,19 +352,19 @@ def _diverging_partitions(root: Path) -> ValidationOptions:
     return _LEAN
 
 
-@breaks(ids.DAT_TABULAR)
+@breaks(ids.DAT_TABULAR, at(_vector, "/assets/data"))
 def _undocumented_table(root: Path) -> ValidationOptions:
     document = _vector(root)
     mutate_json(document, lambda d: d.pop("table:columns"))
     return _rewrite(document, lambda path: assets.write_geoparquet(path, geo=False))
 
 
-@breaks(ids.DAT_MIRROR)
+@breaks(ids.DAT_MIRROR, at(_raster, "/assets/items"))
 def _mirror_without_ids(root: Path) -> ValidationOptions:
     return _mirror(root, None)
 
 
-@breaks(ids.MIR_LAYOUT)
+@breaks(ids.MIR_LAYOUT, at(_raster, "/assets/items"))
 def _mirror_with_json_assets(root: Path) -> ValidationOptions:
     return _mirror(root, ["a"], layout={"assets": pa.array(['{"data": {}}'])})
 
@@ -362,19 +378,19 @@ def _mirror(root: Path, item_ids: list[str] | None, **columns: Any) -> Validatio
     return _LEAN
 
 
-@breaks(ids.DAT_VECTOR_COLUMNS)
+@breaks(ids.DAT_VECTOR_COLUMNS, at(_vector, "/assets/data"))
 def _undocumented_vector(root: Path) -> ValidationOptions:
     mutate_json(_vector(root), lambda d: d.pop("table:columns"))
     return _LEAN
 
 
-@breaks(ids.DAT_COLUMN_SCHEMA)
-def _stale_column(root: Path) -> ValidationOptions:
-    mutate_json(_vector(root), lambda d: d["table:columns"][1].update(name="stale"))
+@breaks(ids.DAT_COLUMN_SCHEMA, at(_vector, "/table:columns"))
+def _undeclared_column(root: Path) -> ValidationOptions:
+    mutate_json(_vector(root), lambda d: d["table:columns"].pop())
     return _LEAN
 
 
-@breaks(ids.DAT_COLUMN_CLASH)
+@breaks(ids.DAT_COLUMN_CLASH, at(_vector, "/assets"))
 def _text_in_a_second_table(root: Path) -> ValidationOptions:
     document = _vector(root)
     table = _asset("./names.parquet", PARQUET_MEDIA_TYPE)
@@ -383,7 +399,7 @@ def _text_in_a_second_table(root: Path) -> ValidationOptions:
     return _LEAN
 
 
-@breaks(ids.DAT_OVERVIEW_FORMAT)
+@breaks(ids.DAT_OVERVIEW_FORMAT, at(_raster, "/assets/overview"))
 def _single_band_overview(root: Path) -> ValidationOptions:
     directory = collection_of(root, "raster")
     overview = {"href": "./overview.tif", "type": COG_MEDIA_TYPE, "roles": ["visual", "overview"]}
@@ -395,13 +411,16 @@ def _single_band_overview(root: Path) -> ValidationOptions:
     return _LEAN
 
 
-@breaks(ids.DAT_COLUMN_DESCRIPTIONS)
+@breaks(ids.DAT_COLUMN_DESCRIPTIONS, at(_vector, "/assets/data"))
 def _bare_column(root: Path) -> ValidationOptions:
     mutate_json(_vector(root), lambda d: d["table:columns"][0].pop("description"))
     return _LEAN
 
 
-@breaks(ids.DAT_CLASS_COLORS)
+@breaks(
+    ids.DAT_CLASS_COLORS,
+    at(_raster_item, "/assets/data/bands/0/classification:classes/2/color_hint"),
+)
 def _class_color_off_the_table(root: Path) -> ValidationOptions:
     document = _raster_item(root)
     _edit_asset(document, "data", **_classified_asset(**{"permanent-water": "1E90FF"}))
@@ -410,17 +429,17 @@ def _class_color_off_the_table(root: Path) -> ValidationOptions:
     )
 
 
-@breaks(ids.DAT_NATIVE_CRS)
+@breaks(ids.DAT_NATIVE_CRS, at(_vector, "/assets/data"))
 def _registry_code_native_crs(root: Path) -> ValidationOptions:
     return _rewrite(_vector(root), lambda path: write_native_crs_geoparquet(path, "srid:3857"))
 
 
-@breaks(ids.DAT_GEO_KEYS)
+@breaks(ids.DAT_GEO_KEYS, at(_vector, "/assets/data"))
 def _second_geo_key(root: Path) -> ValidationOptions:
     return _rewrite(_vector(root), lambda path: assets.repeat_geo(path, b"{}"))
 
 
-@breaks(ids.DAT_RASTER_BASE)
+@breaks(ids.DAT_RASTER_BASE, at(_raster_item, "/assets/data"))
 def _base_lost_under_its_overviews(root: Path) -> ValidationOptions:
     def write(path: Path) -> None:
         assets.write_cog(path, size=600)
@@ -430,14 +449,14 @@ def _base_lost_under_its_overviews(root: Path) -> ValidationOptions:
     return replace(_rewrite(_raster_item(root), write), full_scan=True)
 
 
-@breaks(ids.DAT_GEOMETRY_TYPES)
+@breaks(ids.DAT_GEOMETRY_TYPES, at(_vector, "/assets/data"))
 def _undeclared_geometry_type(root: Path) -> ValidationOptions:
     other = {"geometry_types": ["Polygon"]}
     options = _rewrite(_vector(root), lambda path: assets.write_geoparquet(path, geo_column=other))
     return replace(options, full_scan=True)
 
 
-@breaks(ids.DAT_GEOMETRY_BOUNDS)
+@breaks(ids.DAT_GEOMETRY_BOUNDS, at(_vector, "/assets/data"))
 def _extent_without_the_data(root: Path) -> ValidationOptions:
     box = [[10.0, 60.0, 12.0, 62.0]]
     mutate_json(_vector(root), lambda d: d["extent"]["spatial"].update(bbox=box))
@@ -476,9 +495,10 @@ def _cog_breaker(write: Any) -> Breaker:
 
 
 for _check_id, _settings in _GEOPARQUET_REWRITES.items():
-    breaks(_check_id)(_geoparquet_breaker(_settings))
+    breaks(_check_id, at(_vector, "/assets/data"))(_geoparquet_breaker(_settings))
 for _check_id, _write in _COG_REWRITES.items():
-    breaks(_check_id)(_cog_breaker(_write))
+    _pointer = "/assets/data/type" if _check_id == ids.DAT_COG else "/assets/data"
+    breaks(_check_id, at(_raster_item, _pointer))(_cog_breaker(_write))
 
 
 def write_native_crs_geoparquet(path: Path, crs: str) -> None:
@@ -537,6 +557,14 @@ _ZARR_ASSET_EDITS: dict[str, dict[str, Any]] = {
 }
 
 
+#: The Zarr checks that do not report once on the asset. A Zarr v2 store has no array rashid reads.
+_ZARR_SITES: dict[str, Where] = {
+    ids.ZAR_STORE_VERSION: at(_zarr, "/assets/data", "/assets/data"),
+    ids.ZAR_ASSET: at(_zarr, "/assets/data/type"),
+    ids.ZAR_SHAPE: at(_zarr, "/assets/data/proj:shape"),
+}
+
+
 def _zarr_breaker(check_id: str) -> Breaker:
     def breaker(root: Path) -> ValidationOptions:
         directory = collection_of(root, "zarr")
@@ -550,7 +578,8 @@ def _zarr_breaker(check_id: str) -> Breaker:
 
 
 for _check_id in {**_BROKEN_STORES, **_ZARR_ASSET_EDITS}:
-    breaks(_check_id)(_zarr_breaker(_check_id))
+    _where = _ZARR_SITES.get(_check_id, at(_zarr, "/assets/data"))
+    breaks(_check_id, _where)(_zarr_breaker(_check_id))
 
 
 # --- live breakers --------------------------------------------------------------
@@ -581,28 +610,28 @@ def _host_breaker(flags: dict[str, Any], kinds: tuple[str, ...]) -> Breaker:
 
 
 for _check_id, (_flags, _kinds) in _HOST_FAULTS.items():
-    breaks(_check_id)(_host_breaker(_flags, _kinds))
+    breaks(_check_id, None)(_host_breaker(_flags, _kinds))
 
 
-@breaks(ids.LIV_HEAD_LENGTH)
+@breaks(ids.LIV_HEAD_LENGTH, at(_vector, "/assets/data"))
 def _stale_size(root: Path) -> ValidationOptions:
     _wrong_size(root)
     return live_options(TreeProber(root))
 
 
-@breaks(ids.LIV_NOT_SERVED)
+@breaks(ids.LIV_NOT_SERVED, at(_vector, "/assets/data/href"))
 def _missing_asset(root: Path) -> ValidationOptions:
     (_vector(root).parent / "data.parquet").unlink()
     return live_options(TreeProber(root))
 
 
-@breaks(ids.LIV_LINK_TARGET)
+@breaks(ids.LIV_LINK_TARGET, at_last_link(root_catalog, "describedby", "href"))
 def _missing_link_target(root: Path) -> ValidationOptions:
     (root / "README.md").unlink()
     return live_options(TreeProber(root))
 
 
-@breaks(ids.LIV_SELF_BASE)
+@breaks(ids.LIV_SELF_BASE, at_last_link(root_catalog, "self", "href"))
 def _self_link_elsewhere(root: Path) -> ValidationOptions:
     def move(document: dict[str, Any]) -> None:
         (link,) = (link for link in document["links"] if link["rel"] == "self")

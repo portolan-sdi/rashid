@@ -6,7 +6,7 @@ from pathlib import PurePosixPath
 from typing import Any, Literal
 from urllib.parse import unquote
 
-from rashid_core._href import split_href
+from rashid_core._href import decoded_path, split_href
 from rashid_core._stac import assets_of, is_source_asset, roles_of
 from rashid_core.catalog import Node
 
@@ -167,9 +167,7 @@ def is_zarr_store_asset(asset: dict[str, Any]) -> bool:
         return False
     if media_base_type(media_type) not in _UNTYPED:
         return False
-    href = asset.get("href")
-    parsed = split_href(href) if isinstance(href, str) else None
-    return parsed is not None and parsed.path.rstrip("/").lower().endswith(ZARR_SUFFIX)
+    return decoded_path(asset.get("href")).rstrip("/").lower().endswith(ZARR_SUFFIX)
 
 
 def is_cog_media_type(value: object) -> bool:
@@ -228,8 +226,6 @@ def has_cog(node: Node) -> bool:
 
 def is_pmtiles_asset(asset: dict[str, Any]) -> bool:
     """Identify PMTiles by media type or href, including URL query strings."""
-    href = asset.get("href")
-    parsed = split_href(href) if isinstance(href, str) else None
     return asset.get("type") == PMTILES_MEDIA_TYPE or (
-        parsed is not None and parsed.path.lower().endswith(".pmtiles")
+        decoded_path(asset.get("href")).lower().endswith(".pmtiles")
     )

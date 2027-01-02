@@ -9,7 +9,7 @@ import re
 from collections.abc import Iterable, Iterator
 from typing import Any, NamedTuple
 
-from rashid_core._href import split_href
+from rashid_core._href import decoded_path
 from rashid_core._media import PARQUET_MEDIA_TYPE, is_raster_data_asset
 from rashid_core._stac import (
     MIRROR_ROLE,
@@ -62,11 +62,7 @@ def _names_items(key: str, asset: dict[str, Any]) -> bool:
     """
     if _ITEMS_WORD in _words(key):
         return True
-    href = asset.get("href")
-    parsed = split_href(href) if isinstance(href, str) else None
-    if parsed is None:
-        return False
-    segments = [segment for segment in parsed.path.split("/") if segment]
+    segments = [segment for segment in decoded_path(asset.get("href")).split("/") if segment]
     if any(segment.casefold() == _ITEMS_WORD for segment in segments[:-1]):
         return True
     return bool(segments) and _ITEMS_WORD in _words(segments[-1])

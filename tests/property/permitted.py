@@ -142,10 +142,16 @@ def catalog_providers(root: Path) -> None:
 def language_tree(root: Path, tag: str = "ro") -> None:
     """PORTO-CORE-079: a catalog MAY publish one STAC object tree per language.
 
-    The root links each translated root by ``alternate`` (STAC Language); translations repeat IDs.
+    The roots link each other by ``alternate`` (STAC Language), absolute in a published catalog.
     """
     target = root / LANGUAGE_DIR
     shutil.copytree(root, target, ignore=lambda d, _: [LANGUAGE_DIR] if Path(d) == root else [])
+    links = json.loads((root / "catalog.json").read_text(encoding="utf-8"))["links"]
+    bases = [link["href"].removesuffix("catalog.json") for link in links if link["rel"] == "self"]
+    for base in bases:
+        for path in target.rglob("*.json"):
+            text = path.read_text(encoding="utf-8")
+            path.write_text(text.replace(f'"{base}', f'"{base}{LANGUAGE_DIR}/'), encoding="utf-8")
 
     def declare(data: dict[str, Any], code: str, other: str, href: str) -> None:
         _extend(data, LANGUAGE_URI)
@@ -163,9 +169,12 @@ def language_tree(root: Path, tag: str = "ro") -> None:
 
     mutate_json(
         root / "catalog.json",
-        lambda data: declare(data, "en", tag, f"./{LANGUAGE_DIR}/catalog.json"),
+        lambda data: declare(
+            data, "en", tag, f"{next(iter(bases), './')}{LANGUAGE_DIR}/catalog.json"
+        ),
     )
-    mutate_json(target / "catalog.json", lambda data: declare(data, tag, "en", "../catalog.json"))
+    source = f"{next(iter(bases), '../')}catalog.json"
+    mutate_json(target / "catalog.json", lambda data: declare(data, tag, "en", source))
 
 
 # --- formats.md ------------------------------------------------------------
