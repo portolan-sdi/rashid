@@ -1,0 +1,6 @@
+# The data files of the reference catalog are in portolan-spec; only its metadata is vendored here.
+/reference-catalog/**/*.parquet
+/reference-catalog/**/*.pmtiles
+/reference-catalog/**/*.tif
+/reference-catalog/**/*.xml
+/reference-catalog/**/thumbnail.png

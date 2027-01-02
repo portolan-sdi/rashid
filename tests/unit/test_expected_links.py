@@ -18,6 +18,7 @@ from rashid_core.model import Severity
 from rashid_core.rules.links import RequiredLinksRule, StructuralLinkTypeRule
 from tests.conftest import (
     CatalogBuilder,
+    keep_data_out_of_git,
     mutate_json,
     write_language_trees,
     write_organizing_catalog_layout,
@@ -31,6 +32,7 @@ def test_rebuild_structural_links(catalog: CatalogBuilder, tmp_path: Path, tree:
     if tree == "reference":
         source = Path(__file__).parents[1] / "fixtures" / "reference-catalog"
         root = shutil.copytree(source, tmp_path / "reference")
+        keep_data_out_of_git(root)
     elif tree == "languages":
         root = write_language_trees(catalog)
     else:

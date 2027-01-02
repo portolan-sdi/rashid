@@ -10,6 +10,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from rashid_core import _store, _trace
+from rashid_core._absence import find_absences
 from rashid_core._guides import GUIDE_LINK_ID
 from rashid_core._href import (
     is_catalog_url,
@@ -451,6 +452,7 @@ def _validate_graph(
     if rules is None:
         rules = DEFAULT_RULES
 
+    find_absences(graph)
     findings.extend(_stage("rules", lambda: _run_rules(graph, rules, config)))
     coverage = LiveCoverage()
     found, ran = _optional_passes(

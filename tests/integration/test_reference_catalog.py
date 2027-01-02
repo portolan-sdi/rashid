@@ -17,7 +17,7 @@ from rashid_core.catalog import CatalogGraph
 from rashid_core.model import Severity
 from rashid_core.schema import DEFAULT_SCHEMA_URI, bundled_schema
 from scripts import vendor_spec_fixtures as vendor
-from tests.conftest import CatalogBuilder
+from tests.conftest import CatalogBuilder, keep_data_out_of_git
 
 pytestmark = pytest.mark.integration
 
@@ -89,6 +89,7 @@ def test_reference_catalog_passes_against_the_draft_profile(tmp_path: Path) -> N
     (declared,) = declared_schema_uris(graph.root)
     rehearsal = tmp_path / "catalog"
     shutil.copytree(CATALOG, rehearsal)
+    keep_data_out_of_git(rehearsal)
     for path in rehearsal.rglob("*.json"):
         path.write_text(
             path.read_text(encoding="utf-8").replace(declared, draft_uri), encoding="utf-8"
@@ -129,6 +130,7 @@ def test_canary_accepts_main_with_an_unreleased_profile(
     vendor._vendor_catalog(spec)
     vendor._vendor_draft_schema(spec)
     vendored_catalog = fixtures / "reference-catalog"
+    keep_data_out_of_git(vendored_catalog)
     draft_path = fixtures / "draft-profile-schema.json"
     schema_map = _schema_map_for_catalog(vendored_catalog, draft_path)
     options = ValidationOptions(

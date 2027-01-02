@@ -120,13 +120,13 @@
         "required": ["what", "count", "reason", "names"],
         "properties": {
           "what": {
-            "description": "`assets` and `partition_globs`: their files were not read. `remote_assets` and `remote_partition_globs`: the same, for files on a host. `files`: local files that assets name. `objects`: the STAC objects, which the STAC core schemas did not check. `extension_schemas`: the schemas of the extension versions that objects declare. `rules`: check ids.",
-            "enum": ["assets", "partition_globs", "remote_assets", "remote_partition_globs", "files", "objects", "extension_schemas", "rules"]
+            "description": "`assets` and `partition_globs`: their files were not read. `remote_assets` and `remote_partition_globs`: the same, for files on a host. `files`: local files that assets and links name. `directories`: the same, for assets that name a directory. `objects`: the STAC objects, which the STAC core schemas did not check. `extension_schemas`: the schemas of the extension versions that objects declare. `rules`: check ids.",
+            "enum": ["assets", "partition_globs", "remote_assets", "remote_partition_globs", "files", "directories", "objects", "extension_schemas", "rules"]
           },
           "count": {"type": "integer", "minimum": 1},
           "reason": {
-            "description": "`no_data` and `local_scope`: the options `--no-data` and `--data-scope local`. `no_structural` and `no_extensions`: the options of these names. `absent`: the catalog directory does not have the files. `disabled`: the configuration disables the rules, or each rule that reads files.",
-            "enum": ["no_data", "local_scope", "no_structural", "no_extensions", "absent", "disabled"]
+            "description": "`no_data` and `local_scope`: the options `--no-data` and `--data-scope local`. `no_structural` and `no_extensions`: the options of these names. `gitignore`: git ignores the files, and the catalog directory does not have them. `pointer`: git-annex or DVC keeps them elsewhere. `sparse_checkout`: git tracks them, and the sparse checkout leaves them out. `absent`: the catalog directory does not have them. `directory`: the checks read only files. `disabled`: the configuration disables the rules, or each rule that reads files.",
+            "enum": ["no_data", "local_scope", "no_structural", "no_extensions", "gitignore", "pointer", "sparse_checkout", "absent", "directory", "disabled"]
           },
           "names": {
             "description": "Each rule id for `rules`; empty for the others.",

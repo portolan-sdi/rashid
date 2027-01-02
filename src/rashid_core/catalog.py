@@ -10,6 +10,7 @@ import posixpath
 import re
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path, PurePath, PurePosixPath
 from typing import Any, Literal
 from urllib.parse import quote, unquote
@@ -49,6 +50,21 @@ def _keep_reserved(url: str) -> str:
 UNREADABLE = "rashid cannot read the file"
 ROOT_CATALOG = PurePosixPath("catalog.json")
 _STRUCTURAL_NAMES = ("catalog.json", "collection.json")
+
+
+#: Why a clone can lack a directory that its author has.
+EMPTY_IN_GIT = "git keeps no directory whose files it ignores"
+
+
+class Absence(Enum):
+    """Why a local file that the catalog names is not there."""
+
+    MISSING = "absent"
+    IGNORED = "gitignore"
+    POINTER = "pointer"
+    SPARSE = "sparse_checkout"
+    EMPTY = "empty"  # a directory, of which git keeps nothing
+    UNCLEAR = "unclear"  # git gave no answer
 
 
 @dataclass
@@ -201,6 +217,10 @@ class CatalogGraph:
     unread: frozenset[PurePosixPath] = field(default=frozenset(), init=False)
     #: Linked paths for which the host answered a crawl with no document, such as a 404.
     absent: frozenset[PurePosixPath] = field(default=frozenset(), init=False)
+    #: Each local file that an asset or a link names and that is not there; the runner fills it.
+    absences: dict[PurePosixPath, Absence] = field(default_factory=dict, init=False)
+    #: Why git did not say which absent files it ignores.
+    git_error: str | None = field(default=None, init=False)
     #: Whether the live pass of a crawl asks for the links of README.md and AGENTS.md.
     asks_guides: bool = field(default=True, init=False)
     _translation_roots: list[Node] | None = field(default=None, repr=False, compare=False)

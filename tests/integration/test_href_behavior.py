@@ -13,7 +13,12 @@ from rashid_core import _trace, validate
 from rashid_core.api import ValidationOptions
 from rashid_core.cli import main
 from tests._https import HttpsServer, Route
-from tests.conftest import CatalogBuilder, mutate_json, nest_items_under_organizing_catalog
+from tests.conftest import (
+    CatalogBuilder,
+    keep_data_out_of_git,
+    mutate_json,
+    nest_items_under_organizing_catalog,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -241,6 +246,7 @@ def test_issue_208_reference_catalog_repro(tmp_path: Path) -> None:
 
     root = tmp_path / "reference"
     shutil.copytree(Path(__file__).parents[1] / "fixtures/reference-catalog", root)
+    keep_data_out_of_git(root)
     assert _check(root, "--no-data")["error_count"] == 0
     mutate_json(
         root / "boundaries/boston-open-space/collection.json",

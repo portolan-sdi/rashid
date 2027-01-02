@@ -195,39 +195,6 @@ def is_partial_read_media_type(value: object) -> bool:
     )
 
 
-# Files that a git-backed catalog keeps out of git, as the .gitignore of portolan-catalog-template does.
-_DATA_MEDIA_TYPES = frozenset(
-    {
-        PARQUET_MEDIA_TYPE,
-        PMTILES_MEDIA_TYPE,
-        COPC_MEDIA_TYPE,
-        _TIFF_MEDIA_TYPE,
-        "application/vnd.las",
-        "application/vnd.laszip",
-        "application/geopackage+sqlite3",
-        "application/geo+json-seq",
-        "application/vnd.shp",
-        "application/zip",
-        "application/x-zip-compressed",
-    }
-)
-_DATA_SUFFIXES = (
-    *TIFF_SUFFIXES,
-    *(".parquet", ".pmtiles", ".laz", ".geojsonl", ".gpkg", ".shp", ".zip"),
-)
-
-
-def is_data_link(link: dict[str, Any], path: PurePosixPath) -> bool:
-    """Whether a link to ``path`` names a data file, by media type, else by file name."""
-    base = media_base_type(link.get("type"))
-    names = next((same for same in _SAME_FORMAT if base in same), {base})
-    if names & _DATA_MEDIA_TYPES or "zarr" in base or link.get("rel") == "pmtiles":
-        return True
-    if any(part.lower().endswith(ZARR_SUFFIX) for part in path.parts):
-        return True
-    return base in _UNTYPED and path.name.lower().endswith(_DATA_SUFFIXES)
-
-
 def is_raster_data_asset(asset: dict[str, Any]) -> bool:
     """Whether an asset declares primary raster intent: the data role plus a TIFF type or href.
 

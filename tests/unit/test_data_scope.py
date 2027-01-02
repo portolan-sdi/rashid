@@ -504,7 +504,7 @@ def test_a_disabled_rule_of_the_caller_is_left_out(catalog: CatalogBuilder) -> N
     [
         (["./.hidden/a.csv"], 0),
         (["./gone.csv", "./gone.csv", "../roads/gone.csv"], 1),
-        (["../../outside.csv"], 1),
+        (["../../outside.csv", "../x/../../outside.csv"], 1),
         (["./collection.json", "", "./a b.csv", "https://example.com/a.csv"], 0),
     ],
 )

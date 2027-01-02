@@ -10,6 +10,7 @@ from pathlib import PurePosixPath
 from typing import Any
 from urllib.parse import unquote
 
+from rashid_core._absence import absent_assets
 from rashid_core._href import shown_url, shown_value, split_href, store_member_href
 from rashid_core._media import (
     COG_MEDIA_TYPE,
@@ -28,6 +29,7 @@ from rashid_core._multihash import decode_multihash, is_well_formed_multihash
 from rashid_core._stac import (
     asset_refers_to_self,
     assets_of,
+    case_variant,
     declares_geometry,
     https_alternate,
     indexed_links_of,
@@ -37,7 +39,7 @@ from rashid_core._stac import (
     read_target,
     roles_of,
 )
-from rashid_core.catalog import CatalogGraph, Node
+from rashid_core.catalog import EMPTY_IN_GIT, Absence, CatalogGraph, Node
 from rashid_core.model import Finding, Severity, json_pointer
 from rashid_core.rule import Rule
 
@@ -175,6 +177,55 @@ class DataAssetSingleFileRule(Rule):
                 fix_hint="link each file in its own asset or item, or set partition:glob"
                 " on the collection",
                 actual=shown,
+            )
+
+
+class AssetFileRule(Rule):
+    """A relative asset href names a file of the catalog directory, or one that git ignores.
+
+    A crawl has no data files, so the live pass asks the host for them (PTL-LIV-009).
+    """
+
+    id = "PTL-AST-015"
+    spec_ids = ("PORTO-CORE-035", "PORTO-CORE-036", "PORTO-FMT-065")
+    default_severity = Severity.ERROR
+    description = "a relative asset href must name a file that exists, unless git ignores the file"
+
+    def check_graph(self, graph: CatalogGraph) -> Iterable[Finding]:
+        for asset in absent_assets(graph):
+            absence = graph.absences.get(asset.path, Absence.MISSING)
+            if absence not in (Absence.MISSING, Absence.EMPTY):
+                continue
+            outside = asset.path.parts[:1] == ("..",)
+            variant = None if outside else case_variant(graph, asset.path)
+            problem = "names no file in the catalog directory"
+            if outside:
+                problem = "names a file outside the catalog directory"
+            elif graph.is_lost_symlink(asset.path):
+                problem = "names a symlink to no file"
+            elif absence is Absence.EMPTY:
+                problem = f"names a directory that is not there; {EMPTY_IN_GIT}"
+            yield self.finding(
+                asset.node,
+                f"{asset.label} href '{shown_url(asset.href)}' {problem}"
+                + (f" (found '{variant}'; filenames are case-sensitive)" if variant else ""),
+                severity=Severity.WARNING if absence is Absence.EMPTY else None,
+                json_pointer=json_pointer("href", prefix=asset.pointer),
+                fix_hint="restore the file, correct the href, or remove the asset; if the file"
+                " stays out of git on purpose, name it in .gitignore",
+                actual=shown_url(asset.href),
+            )
+        # Also the files of links, which PTL-LNK-006 then leaves out.
+        unclear = list(graph.absences.values()).count(Absence.UNCLEAR)
+        if unclear:
+            yield Finding(
+                rule_id=self.id,
+                severity=Severity.WARNING,
+                message=f"{unclear} file(s) that assets or links name are absent, and git does not"
+                f" say whether .gitignore leaves them out: {graph.git_error}",
+                path=".",
+                fix_hint="make git work in the catalog directory, or check out the whole repository,"
+                " and run rashid again",
             )
 
 

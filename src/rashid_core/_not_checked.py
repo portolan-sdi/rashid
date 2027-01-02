@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections import Counter
+from collections.abc import Iterator, Sequence
+from pathlib import PurePosixPath
 
-from rashid_core._absence import absent_assets
 from rashid_core._jsonschema import schema_nodes
+from rashid_core._media import is_zarr_store_asset
 from rashid_core._stac import asset_refers_to_self, assets_of
-from rashid_core.catalog import CatalogGraph
+from rashid_core.catalog import Absence, CatalogGraph
 from rashid_core.config import RulesConfig
 from rashid_core.data.reader import LocalOnlyReader
 from rashid_core.extensions import declared_extensions
@@ -33,8 +35,13 @@ def files_not_read(graph: CatalogGraph, scope: str | None, *, disabled: bool) ->
             NotChecked("remote_assets", assets, "local_scope"),
             NotChecked("remote_partition_globs", globs, "local_scope"),
         ]
-    absent = {asset.path or (asset.node.path, asset.href) for asset in absent_assets(graph)}
-    found.append(NotChecked("files", len(absent), "absent"))
+    absences = Counter(graph.absences.values())
+    for absence in (Absence.IGNORED, Absence.POINTER, Absence.SPARSE):
+        found.append(NotChecked("files", absences[absence], absence.value))
+    unexplained = (Absence.MISSING, Absence.EMPTY, Absence.UNCLEAR)
+    absent = sum(absences[absence] for absence in unexplained)
+    found.append(NotChecked("files", absent, Absence.MISSING.value))
+    found.append(NotChecked("directories", len(set(_directories(graph))), "directory"))
     return [left_out for left_out in found if left_out.count]
 
 
@@ -57,6 +64,16 @@ def disabled_rules(config: RulesConfig, rules: Sequence[Rule]) -> list[NotChecke
     known = {*CHECKS, *(rule.id for rule in rules)}
     names = tuple(sorted(config.disabled & known - always))
     return [NotChecked("rules", len(names), "disabled", names)] if names else []
+
+
+def _directories(graph: CatalogGraph) -> Iterator[PurePosixPath]:
+    """The directories that assets name; the checks read files and Zarr stores only."""
+    for node in graph.iter("collection", "item"):
+        for _pointer, _key, asset in assets_of(node):
+            href = asset.get("href")
+            path = graph.local_path(node, href) if isinstance(href, str) and href else None
+            if path in graph.dir_listing and not is_zarr_store_asset(asset):
+                yield path
 
 
 def _declared(graph: CatalogGraph) -> tuple[int, int]:

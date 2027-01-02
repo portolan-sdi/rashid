@@ -32,16 +32,11 @@ _RELS = (
 #: Root-relative directories; ``..`` leaves the tree, and a dot name is not read.
 _DIRECTORIES = ("", "docs", "roads/seg", "a/b c", ".hidden", "..")
 _NAMES = st.from_regex(r"x-[a-z東%# ]{1,6}[a-z東]\.(txt|json|png)", fullmatch=True)
-#: Files that a git-backed catalog keeps out of its tree.
-_UNTRACKED = (
-    ("pmtiles", "application/vnd.pmtiles"),
-    ("data", "application/vnd.apache.parquet"),
-    ("has-version", "application/vnd.laszip+copc"),
-)
 
 
 def _write(tmp: str, source: str, link: dict[str, object]) -> Path:
     builder = CatalogBuilder(Path(tmp) / "tree" / "catalog")
+    builder.in_git = False
     builder.collection("roads").item("seg")
     root = builder.write()
     mutate_json(root / source, lambda data: data["links"].append(link))
@@ -90,21 +85,3 @@ def test_a_relative_link_is_reported_exactly_when_its_target_is_absent(
         assert bool(versions) is (rel in {"latest-version", "predecessor-version"})
     else:
         assert (found, versions) == ([("PTL-LNK-006", Severity.ERROR)], [])
-
-
-@given(
-    source=st.sampled_from(_SOURCES),
-    untracked=st.sampled_from(_UNTRACKED),
-    parameter=st.sampled_from(["", "; version=3", ";profile=x"]),
-    suffix=st.sampled_from([".tif", ".parquet", ".zarr", ".zarr/", ".zip", ".GPKG", ".copc.laz"]),
-    typed=st.booleans(),
-)
-def test_a_link_to_data_kept_out_of_git_is_not_reported(
-    source: str, untracked: tuple[str, str], parameter: str, suffix: str, typed: bool
-) -> None:
-    rel, media_type = untracked
-    link: dict[str, object] = {"rel": rel, "href": f"./large{'.bin' if typed else suffix}"}
-    if typed:
-        link["type"] = media_type + parameter
-    with tempfile.TemporaryDirectory() as tmp:
-        assert _found(_write(tmp, source, link), source) == []

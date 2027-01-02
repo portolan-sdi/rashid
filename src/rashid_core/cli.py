@@ -43,6 +43,7 @@ _LEFT_OUT = {
         "the files of {} remote partition:glob values",
     ),
     "files": ("1 file", "{} files"),
+    "directories": ("1 directory", "{} directories"),
     "objects": ("the STAC schema of 1 object", "the STAC schemas of {} objects"),
     "extension_schemas": ("1 extension schema", "{} extension schemas"),
     "rules": ("1 rule", "{} rules"),
@@ -52,7 +53,11 @@ _REASONS = {
     "local_scope": ", because --data-scope local reads only local files",
     "no_structural": ", because --no-structural skips them",
     "no_extensions": ", because --no-extensions skips them",
+    "gitignore": " that .gitignore leaves out",
+    "pointer": " that git-annex or DVC keeps outside the catalog directory",
+    "sparse_checkout": " that the sparse checkout leaves out",
     "absent": " that the catalog directory does not have",
+    "directory": " that an asset names, because the checks read only files",
     "disabled": ", because the configuration disables the checks",
 }
 _SIZES = "the sizes of the COG, Parquet, PMTiles, and COPC assets on the publish host"
