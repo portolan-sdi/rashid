@@ -121,6 +121,7 @@
               "type": "object",
               "required": [
                 "anonymous_access",
+                "content_type",
                 "range",
                 "cors",
                 "size",

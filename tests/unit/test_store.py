@@ -445,3 +445,12 @@ def test_an_iri_is_requested_as_its_utf8_uri(https_server: HttpsServer, query: s
     assert _store.head_size(url) == 10
     assert [hop.status for hop in _store.probe(url, "HEAD", {})] == [200]
     assert [s.path for s in https_server.seen] == [wire] * 3
+
+
+@pytest.mark.parametrize("path", ["typed.bin", "a//typed.bin"], ids=["obstore", "urllib"])
+def test_head_keeps_the_content_type(https_server: HttpsServer, path: str) -> None:
+    https_server.routes[f"/{path}"] = Route(body=b"abc", headers={"Content-Type": "image/png"})
+    assert _store.head(https_server.url(path)) == {
+        "content-length": "3",
+        "content-type": "image/png",
+    }

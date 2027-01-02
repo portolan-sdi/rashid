@@ -71,6 +71,48 @@ def media_base_type(value: object) -> str:
     return value.split(";", 1)[0].strip().lower()
 
 
+# Names that servers use for one format, beside the JSON, XML, and plain-text families.
+_SAME_FORMAT = (
+    frozenset({PARQUET_MEDIA_TYPE, "application/parquet", "application/x-parquet"}),
+    frozenset({"application/zip", "application/x-zip", "application/x-zip-compressed"}),
+    frozenset({"application/gzip", "application/x-gzip"}),
+    frozenset({"image/jpeg", "image/jpg"}),
+    frozenset({_TIFF_MEDIA_TYPE, "image/tif"}),
+    frozenset({"image/png", "image/x-png"}),
+    frozenset({"text/csv", "application/csv"}),
+    frozenset({"text/markdown", "text/x-markdown"}),
+)
+
+
+def _structured_syntax(base: str) -> str | None:
+    """``json`` or ``xml`` for a base type of that syntax, by its name or its ``+`` suffix."""
+    syntax = base.rpartition("/")[2].rpartition("+")[2]
+    return syntax if syntax in ("json", "xml") else None
+
+
+def names_a_format(value: object) -> bool:
+    """Whether a media type says more than that the file holds bytes."""
+    return media_base_type(value) not in _UNTYPED
+
+
+def serves_declared_type(declared: object, served: str) -> bool:
+    """Whether a Content-Type names the declared format; parameters such as the charset do not count.
+
+    True as well when either side names no format. ``text/plain`` shows any text file as its text.
+    """
+    wanted, given = media_base_type(declared), media_base_type(served)
+    if wanted in _UNTYPED or not given or wanted == given:
+        return True
+    if given == "text/plain" and wanted.startswith("text/"):
+        return True
+    if given == "application/xhtml+xml":  # a page, and no other XML format
+        return wanted.endswith("/xml")
+    family = _structured_syntax(wanted)
+    if family is not None and family == _structured_syntax(given):
+        return True
+    return any({wanted, given} <= names for names in _SAME_FORMAT)
+
+
 def names_a_zarr_store(value: object) -> bool:
     """Whether a media type names a Zarr store, however it is spelled (Icechunk excluded).
 

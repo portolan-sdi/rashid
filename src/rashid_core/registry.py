@@ -725,6 +725,15 @@ _PASS_CHECKS: tuple[CheckInfo, ...] = (
         spec_note="Browsers and range readers send these requests; the spec does not require them.",
     ),
     CheckInfo(
+        ids.LIV_MEDIA_TYPE,
+        "the server sends each file with a Content-Type that names its declared format",
+        Severity.WARNING,
+        (),
+        stage="live",
+        enables_pass=False,
+        spec_note="The spec sets the declared media type; it does not set the served one.",
+    ),
+    CheckInfo(
         ids.ZAR_CORS,
         "the host of a Zarr store permits a cross-origin read of its metadata",
         Severity.WARNING,

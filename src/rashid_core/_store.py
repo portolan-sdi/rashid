@@ -545,7 +545,7 @@ def _stated(size: int, served: dict[str, str | None]) -> dict[str, str]:
 
 
 def head(url: str) -> dict[str, str]:
-    """The length and ETag that a HEAD of ``url`` answers, by header name.
+    """The length, type, and ETag that a HEAD of ``url`` answers, by header name.
 
     Only a path obstore cannot parse falls back to urllib; a missing length has no fallback.
     """
@@ -557,10 +557,12 @@ def head(url: str) -> dict[str, str]:
             from obstore.exceptions import InvalidPathError
 
             try:
-                meta = obstore.head(*located)
-                size = int(meta["size"])
+                # obstore.head has no attributes, and a get with this option sends the same HEAD.
+                answer = obstore.get(*located, options={"head": True})
+                size = int(answer.meta["size"])
                 log.debug("HEAD %s: %d bytes", url, size)
-                return _stated(size, {"etag": meta["e_tag"]})
+                media_type, etag = answer.attributes.get("Content-Type"), answer.meta["e_tag"]
+                return _stated(size, {"content-type": media_type, "etag": etag})
             except Exception as exc:  # obstore raises several types; the text has the status
                 if not isinstance(exc, InvalidPathError):
                     error = _error("HEAD", url, exc)
@@ -569,7 +571,7 @@ def head(url: str) -> dict[str, str]:
         _fallback("HEAD", url, "obstore cannot request this path")
         with _urlopen(url, "HEAD") as response:
             length = content_length(response.headers.get("Content-Length"))
-            served = {"etag": response.headers.get("ETag")}
+            served = {name: response.headers.get(name) for name in ("content-type", "etag")}
         if length is None:
             raise StoreError(f"HEAD {url} returned no Content-Length", refused=True)
         return _stated(length, served)

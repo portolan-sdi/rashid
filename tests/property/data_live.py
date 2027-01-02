@@ -190,6 +190,7 @@ class TreeProber:
     redirect_http: bool = False
     store_cors: bool = True
     client_requests: bool = True
+    served_type: str | None = None
 
     def _file(self, url: str) -> Path | None:
         path = self.root / unquote(url.removeprefix(BASE_URL))
@@ -220,7 +221,9 @@ class TreeProber:
         path = self._file(url)
         if path is None:
             return ProbeResponse(status=404, headers={})
-        return ProbeResponse(status=200, headers={"content-length": str(path.stat().st_size)})
+        served = {} if self.served_type is None else {"content-type": self.served_type}
+        length = {"content-length": str(path.stat().st_size)}
+        return ProbeResponse(status=200, headers={**length, **served})
 
     def request(self, method: str, url: str, headers: dict[str, str]) -> ProbeResponse:
         """Each request that :class:`Prober` has no method for, answered as RFC 9110 says."""
@@ -521,6 +524,7 @@ _HOST_FAULTS: dict[str, tuple[dict[str, Any], tuple[str, ...]]] = {
     ids.LIV_CORS_EXPOSE: ({"expose": False}, ("vector",)),
     ids.LIV_CORS_PREFLIGHT: ({"preflight_headers": "If-Match"}, ("vector",)),
     ids.LIV_RANGE_CLIENTS: ({"client_requests": False}, ("vector",)),
+    ids.LIV_MEDIA_TYPE: ({"served_type": "application/octet-stream"}, ()),
     ids.LIV_OFF_HTTPS: ({"redirect_http": True}, ()),
     ids.ZAR_CORS: ({"store_cors": False}, ("zarr",)),
 }

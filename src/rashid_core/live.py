@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
@@ -34,7 +34,13 @@ from rashid_core._href import (
     store_member_href,
     wire_url,
 )
-from rashid_core._media import is_partial_read_media_type, is_zarr_store_asset
+from rashid_core._media import (
+    is_partial_read_media_type,
+    is_zarr_store_asset,
+    media_base_type,
+    names_a_format,
+    serves_declared_type,
+)
 from rashid_core._stac import (
     assets_of,
     https_alternate,
@@ -50,6 +56,7 @@ from rashid_core.ids import (
     LIV_CORS_PREFLIGHT,
     LIV_HEAD_LENGTH,
     LIV_LINK_TARGET,
+    LIV_MEDIA_TYPE,
     LIV_NOT_SERVED,
     LIV_OFF_HTTPS,
     LIV_RANGE,
@@ -229,6 +236,7 @@ class _Target:
     # False when no publish base tells the catalog's own hosts from upstream
     # ones (PORTO-CORE-073): the MUSTs may not bind this host, so it warns.
     owned: bool = True
+    media_type: object = None
     strict: bool = False  # --live-strict: an unreachable file on the publish host is an error
 
     @property
@@ -311,6 +319,8 @@ class _LinkTarget:
     href: str
     url: str
     strict: bool = False
+    media_type: object = None
+    others: tuple[_LinkTarget, ...] = ()  # later links to the URL, one for each other type
 
 
 def _lower_headers(items: Any) -> dict[str, str]:
@@ -368,7 +378,7 @@ class _DefaultProber:
         except _store.StoreError as exc:
             failure = None if exc.status is not None or exc.refused else exc
         else:
-            return ProbeResponse(status=200, headers=served)
+            return ProbeResponse(200, served)
         if failure is not None:
             # obstore does not say whether this host failed or the target of its redirect.
             try:
@@ -472,9 +482,10 @@ def _targets_by_host(
                 pointer=json_pointer("assets", key, "href"),
                 subject=f"asset '{key}'",
                 roles=tuple(roles_of(asset)),
+                media_type=asset.get("type"),
             )
     # A rel:pmtiles link that names no asset's URL is a partial-read file of its own.
-    for node, index, href in _pmtiles_links(graph):
+    for node, index, href, declared in _pmtiles_links(graph):
         add(
             node,
             href,
@@ -482,13 +493,14 @@ def _targets_by_host(
             key="",
             declared_size=None,
             partial_read=True,
+            media_type=declared,
             pointer=json_pointer("links", index, "href"),
             subject=f"link rel:'pmtiles' href '{containment_href(href)}'",
         )
     return by_host
 
 
-def _pmtiles_links(graph: CatalogGraph) -> Iterator[tuple[Node, int, str]]:
+def _pmtiles_links(graph: CatalogGraph) -> Iterator[tuple[Node, int, str, object]]:
     """``rel: pmtiles`` links: a client reads their target in ranges (web-map-links)."""
     for node in graph.iter(*_LIVE_KINDS):
         if node.parse_error is not None:
@@ -496,7 +508,15 @@ def _pmtiles_links(graph: CatalogGraph) -> Iterator[tuple[Node, int, str]]:
         for index, link in indexed_links_of(node):
             href = link.get("href")
             if link.get("rel") == "pmtiles" and isinstance(href, str) and href:
-                yield node, index, href
+                yield node, index, href, link.get("type")
+
+
+def _pmtiles_types(graph: CatalogGraph) -> Iterator[_LinkTarget]:
+    """The type that each absolute ``rel: pmtiles`` link declares, also for the URL of an asset."""
+    for node, index, href, declared in _pmtiles_links(graph):
+        url = _probe_url(graph, node, href, None)
+        if url is not None:
+            yield _LinkTarget(node, index, "pmtiles", href, url, media_type=declared)
 
 
 def _unprobeable_assets(graph: CatalogGraph, base: str | None) -> list[str]:
@@ -537,11 +557,19 @@ def _link_targets(graph: CatalogGraph, base: str, *, strict: bool = False) -> li
             url = _probe_url(graph, node, href, base)
             if url is None:
                 continue
-            if url in first:
-                continue
-            first[url] = _LinkTarget(
-                node=node, index=index, rel=link.get("rel"), href=href, url=url, strict=strict
+            target = _LinkTarget(
+                node=node,
+                index=index,
+                rel=link.get("rel"),
+                href=href,
+                url=url,
+                strict=strict,
+                media_type=link.get("type"),
             )
+            known = first.setdefault(url, target)
+            listed = {media_base_type(t.media_type) for t in (known, *known.others)}
+            if media_base_type(target.media_type) not in listed:
+                first[url] = replace(known, others=(*known.others, target))
     return [first[url] for url in sorted(first)]
 
 
@@ -1208,6 +1236,7 @@ class _HeadCache:
         self.correct: list[tuple[_Target, ProbeResponse]] = []  # a file of each host that passed
         self.busy: set[str] = set()  # hosts that get no more requests than the checks need
         self.links = (0, 0)  # the link targets with a status, and all of them
+        self.types = (0, 0)  # the files whose Content-Type was compared, and all with a type
         self.denied: dict[str, dict[tuple[int, str], _Denied]] = {}  # host -> (status, who said it)
 
     def deny(self, target: _Target, answer: ProbeResponse, *, ranged: bool = False) -> None:
@@ -1605,6 +1634,54 @@ def _check_links(
                 fix_hint="upload the linked document to the publish host, or correct the href",
                 expected="2xx",
                 actual=status,
+            )
+        )
+    return findings
+
+
+def _check_served_types(
+    targets: Sequence[_Target | _LinkTarget], heads: _HeadCache
+) -> list[Finding]:
+    """PTL-LIV-011: one warning for each host and declared type that it serves as another type.
+
+    Reads the HEADs already sent, so a file that the crawl fetched is not compared.
+    """
+    wrong: dict[tuple[str, str], dict[str, tuple[Node, str]]] = {}
+    named = {
+        (t.url, media_base_type(t.media_type)): t.node
+        for t in targets
+        if names_a_format(t.media_type)
+    }
+    compared = 0
+    for (url, declared), node in named.items():
+        held = heads.response(url)
+        served = (held.header("content-type") or "") if held is not None else ""
+        if held is None or not media_base_type(served) or not _store.is_success(held.status):
+            continue
+        compared += 1
+        if not serves_declared_type(declared, served):
+            wrong.setdefault((href_host(url), declared), {})[url] = (node, served)
+    heads.types = (compared, len(named))
+    findings = []
+    for (host, declared), files in sorted(wrong.items()):
+        names = [containment_href(url) for url in islice(files, _SHOWN)]
+        more = f", and {len(files) - _SHOWN} more" if len(files) > _SHOWN else ""
+        sent = ", ".join(
+            sorted({repr(media_base_type(served)) for _node, served in files.values()})
+        )
+        first, _served = next(iter(files.values()))
+        findings.append(
+            Finding(
+                rule_id=LIV_MEDIA_TYPE,
+                severity=Severity.WARNING,
+                message=(
+                    f"host '{host}' serves {len(files)} file(s) declared as '{declared}' with the"
+                    f" Content-Type {sent}: {', '.join(names)}{more}"
+                ),
+                path=str(first.path),
+                object_id=first.id,
+                fix_hint=f"set the Content-Type of these files to {declared} on the host",
+                expected=declared,
             )
         )
     return findings
@@ -2061,6 +2138,7 @@ def _checks_run(
     external = sum(getattr(g, name) for g in coverage.external_links for name in outcomes)
     status = {
         "anonymous_access": _extent(anonymous, len(assets)) or ("sampled" if settled else None),
+        "content_type": _extent(*heads.types),
         "range": "sampled" if heads.range_judged else None,
         "cors": "sampled" if heads.cors_judged else None,
         "size": _extent(coverage.size_checked, sized),
@@ -2125,6 +2203,7 @@ def _probe_all(
     ):
         findings.append(_NO_BASE_NOTE)
     findings.extend(_check_zarr_cors(stores, heads, strict_host))
+    targets: list[_Target | _LinkTarget] = list(chain.from_iterable(by_host.values()))
     if base is not None:
         base_host = href_host(base)
         links = _link_targets(graph, base, strict=strict)
@@ -2134,5 +2213,9 @@ def _probe_all(
             findings.extend(_check_metadata_host(base_host, links, heads.prober, heads))
         if named:
             findings.extend(_check_self_base(graph, base))
+        targets.extend(chain(links, *(link.others for link in links)))
+    else:
+        targets.extend(_pmtiles_types(graph))
+    findings.extend(_check_served_types(targets, heads))
     findings.extend(_check_correct_hosts(heads))  # last: a host that throttles is then left alone
     return findings

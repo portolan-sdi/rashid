@@ -51,6 +51,7 @@ class LinkCoverage:
 #: The hosting checks a live report states as run, sampled (some files stand for all), or not_run.
 HOSTING_CHECKS = (
     "anonymous_access",
+    "content_type",
     "range",
     "cors",
     "size",
