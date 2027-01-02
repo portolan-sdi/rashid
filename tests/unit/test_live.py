@@ -36,7 +36,7 @@ from rashid_core.ids import (
     LIV_UNAVAILABLE,
     ZAR_CORS,
 )
-from rashid_core.live import ProbeResponse, _DefaultProber
+from rashid_core.live import _MAX_ZARR_PROBES, ProbeResponse, _DefaultProber
 from rashid_core.model import Severity
 from tests._https import HttpsServer, Route
 from tests.conftest import VALID_MULTIHASH, CatalogBuilder, default_asset, mutate_json
@@ -2616,6 +2616,34 @@ def test_two_spellings_of_one_link_are_asked_and_reported_once(catalog: CatalogB
     assert sum(f.rule_id == LIV_LINK_TARGET and "/x" in f.message.lower() for f in findings) == 3
 
 
+@pytest.mark.parametrize("answer", [503, None, "moved", "blocked"])
+@pytest.mark.parametrize("host", ["data.example.org", "upstream.example"])
+@pytest.mark.parametrize("strict", [False, True])
+def test_strict_covers_the_metadata_of_a_zarr_store_on_the_publish_host(
+    catalog: CatalogBuilder, answer: object, host: str, *, strict: bool
+) -> None:
+    class _NoStore(FakeProber):
+        def get_range(self, url: str) -> ProbeResponse:
+            if not url.endswith("zarr.json"):
+                return super().get_range(url)
+            if answer is None:
+                raise OSError("connection reset")
+            headers = {"access-control-allow-origin": "*"}
+            if answer == "moved":
+                return ProbeResponse(302, headers, failed="https://cdn.example/x, which failed")
+            hop = ProbeResponse(302, {}, url=url)
+            return ProbeResponse(503, headers, redirects=(hop,) if answer == "blocked" else ())
+
+    graph = _graph_with_store(catalog, f"https://{host}/z.zarr")
+    findings = validate_live(graph, _NoStore(), base_url=_BASE, strict=strict)
+
+    errors = [f.rule_id for f in findings if f.severity is Severity.ERROR]
+    assert errors == ([LIV_UNAVAILABLE] if strict and host in _BASE else [])
+    assert [f.severity for f in findings if f.rule_id == ZAR_CORS] == [
+        Severity.WARNING if answer == "blocked" else Severity.INFO
+    ]
+
+
 def test_two_spellings_of_one_zarr_store_are_asked_once(catalog: CatalogBuilder) -> None:
     hrefs = ["./x.zarr", "https://DATA.example.org:443/cat/roads/x.zarr"]
     kind = "application/vnd.zarr; version=3"
@@ -2643,3 +2671,29 @@ def test_a_zarr_href_without_a_host_is_not_asked(catalog: CatalogBuilder, href: 
     prober = FakeProber()
     validate_live(graph, prober)
     assert not any("x.zarr" in url for url in prober.range_calls)
+
+
+@pytest.mark.parametrize("live", [None, False])
+def test_strict_without_the_live_pass_is_refused(
+    catalog: CatalogBuilder, live: bool | None
+) -> None:
+    with pytest.raises(ValueError, match="live_strict needs the live pass"):
+        validate(catalog.write(), options=ValidationOptions(live=live, live_strict=True))
+
+
+def test_strict_asks_the_stores_of_the_publish_host_first(catalog: CatalogBuilder) -> None:
+    kind = "application/vnd.zarr; version=3"
+    hrefs = [f"https://up.example/{i}.zarr" for i in range(_MAX_ZARR_PROBES)] + ["./own.zarr"]
+    assets = {f"z{i:03}": {"href": href, "type": kind} for i, href in enumerate(hrefs)}
+    catalog.collection("roads", assets=assets)
+
+    class _Down(FakeProber):
+        def get_range(self, url: str) -> ProbeResponse:
+            if "own.zarr" in url:
+                raise OSError("connection reset")
+            return super().get_range(url)
+
+    findings = validate_live(
+        CatalogGraph.load(catalog.write()), _Down(), base_url=_BASE, strict=True
+    )
+    assert any("own.zarr" in f.message for f in findings if f.severity is Severity.ERROR)

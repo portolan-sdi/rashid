@@ -644,7 +644,7 @@ _PASS_CHECKS: tuple[CheckInfo, ...] = (
     CheckInfo(
         ids.LIV_UNAVAILABLE,
         "the live pass could reach a host to probe",
-        Severity.WARNING,
+        Severity.ERROR,
         (),
         stage="live",
         enables_pass=False,

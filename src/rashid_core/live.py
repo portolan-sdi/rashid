@@ -213,6 +213,7 @@ class _Target:
     # False when no publish base tells the catalog's own hosts from upstream
     # ones (PORTO-CORE-073): the MUSTs may not bind this host, so it warns.
     owned: bool = True
+    strict: bool = False  # --live-strict: an unreachable file on the publish host is an error
 
     @property
     def is_asset(self) -> bool:
@@ -221,6 +222,10 @@ class _Target:
     @property
     def severity(self) -> Severity:
         return Severity.ERROR if self.owned else Severity.WARNING
+
+    def unreachable(self, message: str) -> Finding:
+        """The file, or its host, did not answer."""
+        return _unreachable(message, self.node, strict=self.strict and self.owned)
 
     def server_finding(
         self,
@@ -257,6 +262,14 @@ class _HostProbe(NamedTuple):
     unanswered: list[Finding]
 
 
+class _Publish(NamedTuple):
+    """The publish base, whether the caller named it, and whether a dead host there is an error."""
+
+    base: str | None
+    named: bool
+    strict: bool
+
+
 @dataclass(frozen=True)
 class _LinkTarget:
     """One probeable link target: the first link, in path order, naming its URL."""
@@ -266,6 +279,7 @@ class _LinkTarget:
     rel: object
     href: str
     url: str
+    strict: bool = False
 
 
 def _lower_headers(items: Any) -> dict[str, str]:
@@ -384,7 +398,9 @@ def _probe_url(graph: CatalogGraph, node: Node, href: str, base: str | None) -> 
     return canonical_url(url if is_absolute_href(href) else wire_url("", url))
 
 
-def _targets_by_host(graph: CatalogGraph, base_url: str | None = None) -> dict[str, list[_Target]]:
+def _targets_by_host(
+    graph: CatalogGraph, base_url: str | None = None, *, strict: bool = False
+) -> dict[str, list[_Target]]:
     """Probeable assets by host: absolute https hrefs, plus relative ones under ``base_url``.
 
     ``base_url`` also names the publish host; absolute hrefs on other hosts drop (PORTO-CORE-073).
@@ -401,7 +417,7 @@ def _targets_by_host(graph: CatalogGraph, base_url: str | None = None) -> dict[s
             return
         seen.add(url)
         by_host.setdefault(href_host(url), []).append(
-            _Target(node=node, url=url, owned=base is not None, **fields)
+            _Target(node=node, url=url, owned=base is not None, strict=strict, **fields)
         )
 
     for node in graph.iter(*_LIVE_KINDS):
@@ -471,7 +487,7 @@ def _unprobeable_assets(graph: CatalogGraph, base: str | None) -> list[str]:
     return unprobeable
 
 
-def _link_targets(graph: CatalogGraph, base: str) -> list[_LinkTarget]:
+def _link_targets(graph: CatalogGraph, base: str, *, strict: bool = False) -> list[_LinkTarget]:
     """Every distinct link URL under the publish base, sorted by URL (PORTO-CORE-035, PORTO-CORE-036).
 
     The first link in path order stands for each URL, so a failure is reported once.
@@ -490,7 +506,7 @@ def _link_targets(graph: CatalogGraph, base: str) -> list[_LinkTarget]:
             if url in first:
                 continue
             first[url] = _LinkTarget(
-                node=node, index=index, rel=link.get("rel"), href=href, url=url
+                node=node, index=index, rel=link.get("rel"), href=href, url=url, strict=strict
             )
     return [first[url] for url in sorted(first)]
 
@@ -552,7 +568,7 @@ def _unanswered(target: _Target, response: ProbeResponse, probe: str) -> Finding
     url = containment_href(target.url)
     if response.failed is not None:
         detour = f"{target.subject}: {probe} {url} redirects to {response.failed}"
-        return _unavailable(f"{detour}; unreachable", str(target.node.path))
+        return target.unreachable(f"{detour}; unreachable")
     answered = f"{target.subject}: {probe} {url} returned {response.status}"
     if response.not_served():
         return Finding(
@@ -567,7 +583,7 @@ def _unanswered(target: _Target, response: ProbeResponse, probe: str) -> Finding
             actual=response.status,
         )
     if response.unreachable():
-        return _unavailable(f"{answered}; unreachable", str(target.node.path))
+        return target.unreachable(f"{answered}; unreachable")
     return None
 
 
@@ -685,7 +701,7 @@ def _ask(
     except Exception as exc:  # the host answered before, so its other checks go on
         named = containment_href(rep.url)
         reason = _reason(exc)
-        return _unavailable(f"{what} of {named} failed: {reason}", str(rep.node.path))
+        return rep.unreachable(f"{what} of {named} failed: {reason}")
     return answer
 
 
@@ -745,7 +761,7 @@ def _check_hop_preflights(rep: _Target, ranged: ProbeResponse, prober: Prober) -
                 f"{containment_href(rep.url)}: CORS preflight of the redirect target {named}"
                 f" failed: {reason}"
             )
-            return [_unavailable(message, str(rep.node.path))]
+            return [rep.unreachable(message)]
         findings = _check_preflight(rep, response, f" of the redirect target {named}")
         if findings:
             return findings
@@ -976,6 +992,11 @@ def _reason(exc: Exception) -> str:
     return _URL_SUFFIX.sub(r"\1", str(exc))
 
 
+def _unreachable(message: str, node: Node, *, strict: bool) -> Finding:
+    found = _unavailable(message, str(node.path))
+    return replace(found, severity=Severity.ERROR) if strict else found
+
+
 def _unavailable(message: str, path: str) -> Finding:
     return Finding(rule_id=LIV_UNAVAILABLE, severity=Severity.WARNING, message=message, path=path)
 
@@ -996,9 +1017,8 @@ def _check_heads(
         response = heads.head(target.url)
         if response is None:
             findings.append(
-                _unavailable(
-                    f"HEAD probes against host '{host}' failed: {_reason(heads.failed[host])}",
-                    str(target.node.path),
+                target.unreachable(
+                    f"HEAD probes against host '{host}' failed: {_reason(heads.failed[host])}"
                 )
             )
             break
@@ -1043,7 +1063,7 @@ def _probe_host(host: str, rep: _Target, prober: Prober, heads: _HeadCache) -> _
         heads.failed.setdefault(host, exc)
         heads.unanswered.add(rep.url)
         message = f"live probes against host '{host}' failed: {_reason(exc)}"
-        return _unavailable(message, str(rep.node.path))
+        return rep.unreachable(message)
     heads.ranged[rep.url] = ranged
     unanswered = _unranged(rep, ranged)
     preflighted = _preflight(rep, prober) if rep.partial_read and not unanswered else None
@@ -1058,7 +1078,7 @@ def _preflight(rep: _Target, prober: Prober) -> ProbeResponse | Finding:
     except Exception as exc:  # the answers to the other requests still count
         named = containment_href(rep.url)
         reason = _reason(exc)
-        return _unavailable(f"CORS preflight of {named} failed: {reason}", str(rep.node.path))
+        return rep.unreachable(f"CORS preflight of {named} failed: {reason}")
 
 
 def _check_server(
@@ -1205,9 +1225,10 @@ def _check_links(
         status = heads.status(target.url)
         if status is None:
             findings.append(
-                _unavailable(
+                _unreachable(
                     f"HEAD probes for link targets on host '{host}' failed: {_reason(heads.failed[host])}",
-                    str(target.node.path),
+                    target.node,
+                    strict=target.strict,
                 )
             )
             break
@@ -1218,7 +1239,7 @@ def _check_links(
         if held is not None and held.failed is not None and status == held.status:
             if target.url not in probed:
                 message = f"{subject}: HEAD redirects to {held.failed}; unreachable"
-                findings.append(_unavailable(message, str(target.node.path)))
+                findings.append(_unreachable(message, target.node, strict=target.strict))
             continue
         location = None if held is None else held.off_https()
         # A crawl's own answer can differ from the asset HEAD, which alone was reported.
@@ -1269,6 +1290,7 @@ def _check_metadata_host(
             url=link.url,
             declared_size=None,
             partial_read=False,
+            strict=link.strict,
             pointer=json_pointer("links", link.index, "href"),
             subject=f"link rel:{link.rel!r} href '{containment_href(link.href)}'",
         )
@@ -1336,13 +1358,23 @@ def _zarr_unjudged(node: Node, key: str, detail: str) -> Finding:
     )
 
 
-def _check_zarr_cors(stores: list[tuple[Node, str, str]], prober: Prober) -> list[Finding]:
+def _dead_store(node: Node, detail: str, *, strict: bool) -> list[Finding]:
+    """The error of ``--live-strict`` for a store whose metadata gets no answer."""
+    return [_unreachable(f"{detail}; unreachable", node, strict=True)] if strict else []
+
+
+def _check_zarr_cors(
+    stores: list[tuple[Node, str, str]], prober: Prober, strict_host: str | None
+) -> list[Finding]:
     """PTL-ZAR-003: each Zarr store's host permits a cross-origin metadata read.
 
-    At most ``_MAX_ZARR_PROBES`` go out per run, and a host that fails in transport is dropped.
+    At most ``_MAX_ZARR_PROBES`` go out per run. On ``strict_host``, one that gets no answer is an error.
     """
     findings: list[Finding] = []
     failed: dict[str, Exception] = {}
+    stores = sorted(
+        stores, key=lambda s: strict_host is not None and href_host(s[2]) != strict_host
+    )
     for node, key, url in stores[:_MAX_ZARR_PROBES]:
         host = href_host(url)
         if host in failed:
@@ -1353,10 +1385,20 @@ def _check_zarr_cors(stores: list[tuple[Node, str, str]], prober: Prober) -> lis
             response = prober.get_range(url)
         except Exception as exc:  # an unreachable host is reported once
             failed[host] = exc
+            detail = f"the Zarr metadata {named} did not answer"
+            findings.extend(_dead_store(node, detail, strict=host == strict_host))
             findings.append(
                 _zarr_unjudged(node, key, f"the Zarr CORS probe of {named} failed: {_reason(exc)}")
             )
             continue
+        answered = (
+            f"returned {response.status}"
+            if response.failed is None
+            else f"redirects to {response.failed}"
+        )
+        strict = host == strict_host and response.unreachable()
+        detail = f"the Zarr metadata {named} {answered}"
+        findings.extend(_dead_store(node, detail, strict=strict))
         block = _cors_block(response.redirects if response.failed is None else response.chain())
         if block is None and response.failed is not None:
             detail = (
@@ -1485,6 +1527,18 @@ _NO_BASE_NOTE = Finding(
 )
 
 
+_NO_BASE_STRICT = Finding(
+    rule_id=LIV_UNAVAILABLE,
+    severity=Severity.WARNING,
+    message=(
+        "--live-strict has no effect: without a publish base, the live pass cannot tell"
+        " the catalog's own hosts from upstream copies"
+    ),
+    path=".",
+    fix_hint=_NO_BASE_NOTE.fix_hint,
+)
+
+
 def _outcome(url: str, heads: _HeadCache) -> str:
     """The :class:`LiveCoverage` field for a probed URL; a failed request outweighs a served file."""
     answers = [a for a in (heads.response(url), heads.ranged.get(url)) if a is not None]
@@ -1516,24 +1570,25 @@ def _count_assets(
         coverage.range_checked += target.partial_read and target.url in heads.range_judged
 
 
-def validate_live(
+def validate_live(  # noqa: PLR0913 - one argument for each setting of the live pass
     graph: CatalogGraph,
     prober: Prober | None = None,
     *,
     base_url: str | None = None,
     known_statuses: Mapping[str, int] | None = None,
     coverage: LiveCoverage | None = None,
+    strict: bool = False,
 ) -> list[Finding]:
     """Probe the hosts behind the catalog's assets, and the publish host behind its links.
 
-    The base is ``base_url``, the graph's, or the root ``self``; ``coverage`` gets what was learned.
+    ``strict`` makes a publish host that does not answer an error; ``coverage`` gets the counts.
     """
     if prober is None:
         prober = _DefaultProber()
     base, named = resolve_live_base(base_url, graph.base_url, graph.published_base())
-    by_host = _targets_by_host(graph, base)
+    by_host = _targets_by_host(graph, base, strict=strict)
     heads = _HeadCache(prober, known_statuses)
-    findings = _probe_all(graph, by_host, heads, base=base, named=named)
+    findings = _probe_all(graph, by_host, heads, _Publish(base, named, strict))
     if coverage is not None:
         vars(coverage).update(vars(LiveCoverage()))  # the counts of an earlier run go
         _count_assets(graph, by_host, heads, coverage)
@@ -1544,13 +1599,15 @@ def _probe_all(
     graph: CatalogGraph,
     by_host: dict[str, list[_Target]],
     heads: _HeadCache,
-    *,
-    base: str | None,
-    named: bool,
+    publish: _Publish,
 ) -> list[Finding]:
-    """Every check of the live pass; ``named`` when the caller, not the catalog, gave ``base``."""
+    """Every check of the live pass, in report order."""
+    base, named, strict = publish
     stores = _zarr_stores(graph, base)
+    strict_host = href_host(base) if strict and base is not None else None
     findings = _unprobeable_note(graph, base)
+    if strict and base is None:
+        findings.append(_NO_BASE_STRICT)
     if not by_host and not stores:
         hint = (
             "asset probes skipped: no probeable asset hrefs"
@@ -1570,10 +1627,10 @@ def _probe_all(
         f.severity is Severity.WARNING and f.rule_id != LIV_UNAVAILABLE for f in findings
     ):
         findings.append(_NO_BASE_NOTE)
-    findings.extend(_check_zarr_cors(stores, heads.prober))
+    findings.extend(_check_zarr_cors(stores, heads.prober, strict_host))
     if base is not None:
         base_host = href_host(base)
-        links = _link_targets(graph, base)
+        links = _link_targets(graph, base, strict=strict)
         probed = {target.url for targets in by_host.values() for target in targets}
         findings.extend(_check_links(base_host, links, heads, probed))
         if base_host not in by_host:

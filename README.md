@@ -80,6 +80,8 @@ rashid check path/to/catalog --live
 rashid check path/to/catalog --live --live-base-url https://data.example.org/my-catalog/
 ```
 
+An asset that the publish host does not answer for is a warning. Add `--live-strict` to make it an error.
+
 Use `--json` for a machine-readable report.
 
 ## Read the Report

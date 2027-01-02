@@ -157,6 +157,18 @@ def main(
     ctx.obj = {"timings": timings_mode is not None}
 
 
+def _check_live_options(
+    catalog: Path | str, *, live: bool | None, base_url: str | None, strict: bool
+) -> None:
+    from_url = isinstance(catalog, str)
+    if strict and not (from_url if live is None else live):
+        raise click.UsageError("--live-strict requires the hosting checks; pass --live.")
+    if base_url is not None and from_url:
+        raise click.UsageError(
+            "--live-base-url is not needed with a catalog URL; the URL is the base."
+        )
+
+
 def _publish_base(_ctx: click.Context, _param: click.Parameter, value: str | None) -> str | None:
     try:
         return None if value is None else normalize_live_base(value)
@@ -238,6 +250,12 @@ def _publish_base(_ctx: click.Context, _param: click.Parameter, value: str | Non
     "root catalog carries an absolute self link.",
 )
 @click.option(
+    "--live-strict",
+    is_flag=True,
+    help="Fail when a file on the publish host does not answer (429, 5xx except 501, or no connection). "
+    "Without this flag, that is a warning for an asset.",
+)
+@click.option(
     "--all",
     "list_all",
     is_flag=True,
@@ -262,6 +280,7 @@ def check(  # noqa: PLR0913, PLR0917 - Click passes one argument per CLI option
     deep_raster: bool,
     live: bool | None,
     live_base_url: str | None,
+    live_strict: bool,
     list_all: bool,
     force_summary: bool,
 ) -> None:
@@ -283,10 +302,7 @@ def check(  # noqa: PLR0913, PLR0917 - Click passes one argument per CLI option
         raise click.UsageError("--deep-raster and --no-data ask for opposite things.")
     if data_scope != "all" and isinstance(catalog, str):
         raise click.UsageError("--data-scope local reads the tree on disk; a catalog URL has none.")
-    if live_base_url is not None and isinstance(catalog, str):
-        raise click.UsageError(
-            "--live-base-url is not needed with a catalog URL; the URL is the base."
-        )
+    _check_live_options(catalog, live=live, base_url=live_base_url, strict=live_strict)
     with _trace.span("check"):
         report = validate(
             catalog,
@@ -301,6 +317,7 @@ def check(  # noqa: PLR0913, PLR0917 - Click passes one argument per CLI option
                 deep_raster=deep_raster,
                 live=live,
                 live_base_url=live_base_url,
+                live_strict=live_strict,
             ),
         )
     root = click.get_current_context().find_root().obj or {}

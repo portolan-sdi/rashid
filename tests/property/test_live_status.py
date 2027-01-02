@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -21,7 +21,7 @@ from rashid_core.ids import (
     LIV_UNAVAILABLE,
 )
 from rashid_core.live import ProbeResponse
-from rashid_core.model import Severity
+from rashid_core.model import Finding, Severity
 from rashid_core.report import LiveCoverage
 from tests.conftest import CatalogBuilder
 
@@ -225,6 +225,43 @@ def test_any_content_length_is_judged_and_none_raises(length: str) -> None:
     warned = [f.rule_id for f in findings if f.severity is not Severity.INFO]
     states_100 = length.endswith("100") and not length[:-3].strip("0")
     assert warned == ([] if states_100 else [LIV_HEAD_LENGTH])
+
+
+@given(assets=_ASSETS, based=st.booleans(), dead=st.booleans())
+def test_strict_only_turns_unreachable_files_into_errors(
+    assets: list[_Served], *, based: bool, dead: bool
+) -> None:
+    """Only a file with no answer changes, only on a known publish host, and nothing is added."""
+    files = {f"{_BASE}{index}.bin": served for index, served in enumerate(assets)}
+
+    class _Dead(_Host):
+        def get_range(self, url: str) -> ProbeResponse:
+            if dead:
+                raise OSError("connection refused")
+            return super().get_range(url)
+
+    def check(*, strict: bool) -> list[Finding]:
+        graph = _graph({f"a{i}": _declare(s, url) for i, (url, s) in enumerate(files.items())})
+        base = _BASE if based else None
+        return validate_live(graph, _Dead(files), base_url=base, strict=strict)
+
+    lenient, strict = check(strict=False), check(strict=True)
+    if not based:
+        (note,) = [f for f in strict if f not in lenient]
+        assert note.severity is Severity.WARNING
+        assert "--live-strict has no effect" in note.message
+        assert [f for f in strict if f is not note] == lenient
+        return
+    raised = [
+        (old, new) for old, new in zip(lenient, strict, strict=True) if old.severity != new.severity
+    ]
+    for old, new in raised:
+        assert old == replace(new, severity=Severity.WARNING)
+        assert new.severity is Severity.ERROR
+        assert "unreachable" in new.message or "failed" in new.message
+    assert len(raised) == sum(
+        "; unreachable" in f.message or "failed:" in f.message for f in lenient
+    )
 
 
 @given(

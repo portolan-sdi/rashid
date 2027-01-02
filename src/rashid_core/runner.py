@@ -79,6 +79,8 @@ class ValidationOptions:
     live_prober: LiveProber | None = None
     #: The https URL the root is published under; else the catalog URL, else the root ``self`` link.
     live_base_url: str | None = None
+    #: Report a file of the publish host that does not answer as an error, not a warning.
+    live_strict: bool = False
     #: A replacement document fetcher for a catalog URL, chiefly for tests.
     fetcher: Fetcher | None = None
     #: The most documents a crawl of a catalog URL fetches.
@@ -163,6 +165,7 @@ def _optional_passes(
                     base_url=options.live_base_url,
                     known_statuses=known_statuses,
                     coverage=coverage,
+                    strict=options.live_strict,
                 ),
             )
             if f.rule_id not in config.disabled
@@ -195,6 +198,8 @@ def validate(
     options = dataclasses.replace(
         options, live=(options.live is not False) if url_mode else bool(options.live)
     )
+    if options.live_strict and not options.live:
+        raise ValueError("live_strict needs the live pass, so set live to True")
     if url_mode:
         return _validate_url(str(catalog_path), config, options)
 
