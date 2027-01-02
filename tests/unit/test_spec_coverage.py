@@ -1,4 +1,4 @@
-"""The spec-coverage gate: every validator requirement in the manifest is cited and enforced.
+"""The spec-coverage gate: the manifest's requirements have checks, or a stated reason for none.
 
 docs/development.md describes the gate; the manifest is tests/fixtures/requirements.yaml.
 """
@@ -48,6 +48,48 @@ _SEVERITY_EXCEPTIONS: dict[str, str] = {
     # Same clause: PORTO-CORE-040's own MUST ("it MUST flag") is discharged by
     # PTL-TTL-002 flagging at the warning severity the sentence prescribes.
     "PORTO-CORE-040": "spec pins the heuristic readability finding to a warning",
+}
+
+# Process rules that no check cites, each with the reason. A rule that gets a check, or that
+# leaves the process class, fails the gate until its entry goes.
+_PROCESS_REASONS: dict[str, str] = {
+    "PORTO-CORE-011": "It binds the validator. --no-data --no-live runs the metadata passes alone.",
+    "PORTO-CORE-012": "It permits a catalog without versions.json, so no catalog can break it.",
+    "PORTO-CORE-020": "Only the meaning of a custom field shows that it repeats an extension.",
+    "PORTO-CORE-024": "Most https URLs do not show whether the data also has a bucket URL.",
+    "PORTO-CORE-048": "Only the publisher knows who processed or licensed the data.",
+    "PORTO-CORE-064": "'Many' and 'complex' are judgments. PTL-DAT-020 checks the descriptions.",
+    "PORTO-CORE-065": "The spec says that metadata cannot decide it. PTL-VIZ-004 gives the advice.",
+    "PORTO-CORE-074": "It permits a logo link. The PTL-LNK icon rules check the form of one.",
+    "PORTO-FMT-002": "Only the upstream site shows whether the original is a direct download.",
+    "PORTO-FMT-003": "Only the publisher knows which alternate formats exist.",
+    "PORTO-FMT-010": "It applies when the source does not render directly, which is a judgment.",
+    "PORTO-FMT-018": "The spec gives no form for such a path. Where partition:strategy is h3, s2 or quadkey,"
+    " a path could show its cell, but rashid does not check it.",
+    "PORTO-FMT-019": "No portolan-cli version writes the glob into the description yet.",
+    "PORTO-FMT-022": "'A clear meaning to users' is a judgment. partition:strategy can say h3 or s2, but"
+    " rashid does not check that such partitions are not items.",
+    "PORTO-FMT-032": "It needs a comparison with every pixel. Only --deep-raster reads every pixel, and it"
+    " does not compare the statistics.",
+    "PORTO-FMT-038": "No field says that two files join, and the README is free text.",
+    "PORTO-FMT-039": "The spec does not support point clouds yet.",
+    "PORTO-FMT-049": "Only the producer can declare that pixels are categories.",
+    "PORTO-FMT-055": "It binds software that draws the raster.",
+    "PORTO-FMT-056": "It permits a tool to fill in a field, so no catalog can break it.",
+    "PORTO-FMT-058": "It binds clients that draw the raster.",
+    "PORTO-FMT-059": "Only the producer can declare that pixels are measurements.",
+    "PORTO-FMT-069": "The spec has no closed list of projections that suit web maps.",
+    "PORTO-FMT-070": "No field says which items form one mosaic. PTL-VIZ-007 checks for one overview.",
+    "PORTO-FMT-071": "It permits more overviews, so no catalog can break it.",
+    "PORTO-FMT-074": "It needs every pixel, and the full rectangle is often the right footprint.",
+    "PORTO-FMT-078": "The README is free text, and no field says that descriptions do not exist.",
+    "PORTO-FMT-079": "A check could find placeholder words or a copied column name, but on published data it"
+    " also reports true descriptions.",
+    "PORTO-FMT-080": "Only the publisher knows what the tools can write.",
+    "PORTO-FMT-082": "It points to a guide. Other rules have the parts that a check can measure.",
+    "PORTO-ZARR-015": "A store does not record which group an append wrote to.",
+    "PORTO-ZARR-019": "Only chunk data shows partial coverage, and rashid reads no chunk data.",
+    "PORTO-ZARR-022": "No field says that one store is a copy of another.",
 }
 
 _RANK = {Severity.INFO: 0, Severity.WARNING: 1, Severity.ERROR: 2}
@@ -150,6 +192,22 @@ def test_permission_tests_claim_only_validator_mays() -> None:
     mays = set(_validator_mays())
     stale = [req_id for req_id in may_permissions.PERMISSION_TESTS if req_id not in mays]
     assert not stale, f"permission tests claim requirements that are not validator MAYs: {stale}"
+
+
+def test_every_process_rule_is_cited_or_has_a_reason() -> None:
+    """The process class does not excuse silence: a check cites the rule, or a reason says why not."""
+    process = {
+        req_id for req_id, _sev, enforcement, _st in _manifest_entries() if enforcement == "process"
+    }
+    cited, reasons = set(_citations()), set(_PROCESS_REASONS)
+    silent = sorted(process - cited - reasons)
+    assert not silent, f"process requirements with neither a check nor a reason: {silent}"
+    both = sorted(cited & reasons)
+    assert not both, f"requirements with a check and a reason for no check: {both}"
+    stale = sorted(reasons - process)
+    assert not stale, f"reasons for requirements that are not in the process class: {stale}"
+    short = sorted(key for key, reason in _PROCESS_REASONS.items() if len(reason.split()) < 5)
+    assert not short, f"process requirements with a placeholder for a reason: {short}"
 
 
 def test_every_cited_id_exists_in_the_manifest() -> None:
