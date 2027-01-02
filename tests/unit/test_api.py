@@ -34,6 +34,7 @@ EXPORTS = {
     "LiveCoverage": "rashid_core.report",
     "LocalOnlyReader": "rashid_core.data.reader",
     "Node": "rashid_core.catalog",
+    "NotChecked": "rashid_core.report",
     "Report": "rashid_core.report",
     "RulesConfig": "rashid_core.config",
     "SHA2_256": "rashid_core._multihash",

@@ -404,6 +404,7 @@ def _data_asset(**fields: Any) -> Callable[[Path], None]:
 
 breaks("PTL-AST-002")(_data_asset(href="s3://bucket/data.parquet"))
 breaks("PTL-AST-012")(_data_asset(href="./data-*.parquet"))
+breaks("PTL-AST-015")(_data_asset(href="./gone.csv"))
 breaks("PTL-AST-010")(_data_asset(title=""))
 breaks("PTL-AST-006")(_data_asset(href="./data.tif", type="image/tiff; application=geotiff"))
 breaks("PTL-AST-014")(

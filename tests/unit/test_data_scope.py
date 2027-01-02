@@ -23,9 +23,11 @@ from rashid_core.data import Validator, validate_data
 from rashid_core.data._results import DataDefect
 from rashid_core.data.reader import AssetReader, FilesystemHttpReader, LocalOnlyReader, Locator
 from rashid_core.registry import check_ids
-from rashid_core.report import LiveCoverage, Report
+from rashid_core.report import LiveCoverage, NotChecked, Report
+from rashid_core.rule import Rule
 from rashid_core.runner import validate
-from tests.conftest import VALID_MULTIHASH, CatalogBuilder
+from tests.conftest import VALID_MULTIHASH, CatalogBuilder, mutate_json
+from tests.unit.test_remote import DirFetcher
 
 pytestmark = pytest.mark.unit
 
@@ -306,44 +308,63 @@ def test_cli_rejects_an_unknown_scope(catalog: CatalogBuilder) -> None:
 
 # --- what the report says about files that were left out --------------------
 
-_UNVERIFIED = "so their sizes, checksums, and formats are not verified"
-_SIZES = "COG, Parquet, PMTiles, and COPC assets on the publish host"
-_ADD_LIVE = f"{_UNVERIFIED}. Add --live to compare the sizes of {_SIZES} without a download."
-_WITH_LIVE = f"{_UNVERIFIED}, except the sizes that --live compares: those of {_SIZES}."
-_NO_DATA = "Not checked: --no-data skipped the files, "
-_LOCAL = "Not checked: 2 remote asset(s) were not read, "
-_GLOBS = "the files of 1 remote partition:glob value(s)"
+_SIZES = "the sizes of the COG, Parquet, PMTiles, and COPC assets on the publish host"
+_ADD_LIVE = f" Add --live to compare {_SIZES} without a download."
+_WITH_LIVE = f" --live compares only {_SIZES}."
 
 
 @pytest.mark.parametrize("live", [True, False])
 @pytest.mark.parametrize(
-    ("data", "line"),
+    ("left_out", "expected"),
     [
-        (DataCoverage(), _NO_DATA),
-        (DataCoverage("local", 2), _LOCAL),
+        ([], []),
         (
-            DataCoverage("local", 2, 1),
-            f"Not checked: 2 remote asset(s) and {_GLOBS} were not read, ",
+            [NotChecked("assets", 3, "no_data")],
+            [("the files of 3 assets, because --no-data skips them.", True)],
         ),
-        (DataCoverage("local", 0, 1), f"Not checked: {_GLOBS} were not read, "),
-        (DataCoverage("local", 0), None),
-        (DataCoverage("all", 0), None),
+        (
+            [
+                NotChecked("remote_assets", 1, "local_scope"),
+                NotChecked("remote_partition_globs", 2, "local_scope"),
+                NotChecked("files", 1, "absent"),
+            ],
+            [
+                (
+                    "1 remote asset and the files of 2 remote partition:glob values,"
+                    " because --data-scope local reads only local files.",
+                    True,
+                ),
+                ("1 file that the catalog directory does not have.", False),
+            ],
+        ),
+        (
+            [NotChecked("rules", 2, "disabled", ("PTL-AST-010", "PTL-TTL-002"))],
+            [
+                (
+                    "2 rules (PTL-AST-010, PTL-TTL-002), because the configuration disables"
+                    " the checks.",
+                    False,
+                )
+            ],
+        ),
     ],
 )
 def test_the_text_report_says_what_was_not_checked(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    data: DataCoverage,
-    line: str | None,
+    left_out: list[NotChecked],
+    expected: list[tuple[str, bool]],
     live: bool,
 ) -> None:
+    """One line for each reason, below the totals, and a word on --live for files on a host."""
     coverage = LiveCoverage() if live else None
     for findings in ([], [Finding("PTL-AST-003", Severity.INFO, "x", "catalog.json")]):
-        report = Report(findings, 2, passes=("metadata",), live=coverage, data=data)
+        report = Report(findings, 2, passes=("metadata",), live=coverage, not_checked=left_out)
         monkeypatch.setattr(cli_mod, "validate", lambda *_args, found=report, **_options: found)
         lines = CliRunner().invoke(main, ["check", str(tmp_path)]).output.splitlines()
         shown = [text for text in lines if text.startswith("Not checked:")]
-        assert shown == ([] if line is None else [line + (_WITH_LIVE if live else _ADD_LIVE)])
+        ends = {True: _WITH_LIVE if live else _ADD_LIVE, False: ""}
+        assert shown == [f"Not checked: {text}{ends[hosted]}" for text, hosted in expected]
         if shown:
             above = lines[lines.index(shown[0]) - 1]
             assert above.startswith("0 error(s)" if findings else "OK: 2 files checked")
@@ -372,39 +393,153 @@ def _with_remote_data(catalog: CatalogBuilder) -> Path:
     return catalog.write()
 
 
+_ABSENT = ("files", 1, "absent")
+
+
 @pytest.mark.parametrize(
-    ("options", "expected"),
+    ("options", "scope", "left_out"),
     [
-        ({"data": False}, DataCoverage("none", None)),
-        ({"data_reader_factory": LocalOnlyReader}, DataCoverage("local", 2, 1)),
-        ({"data_validator": lambda _node, _reader: []}, DataCoverage(None, None)),
-        ({"data_reader_factory": partial(LocalOnlyReader)}, DataCoverage(None, None)),
+        (
+            {"data": False},
+            "none",
+            [("assets", 3, "no_data"), ("partition_globs", 2, "no_data"), _ABSENT],
+        ),
+        (
+            {"data_reader_factory": LocalOnlyReader},
+            "local",
+            [
+                ("remote_assets", 2, "local_scope"),
+                ("remote_partition_globs", 1, "local_scope"),
+                _ABSENT,
+            ],
+        ),
+        ({"data_validator": lambda _node, _reader: []}, None, [_ABSENT]),
+        ({"data_reader_factory": partial(LocalOnlyReader)}, None, [_ABSENT]),
         (
             {"data_validator": lambda _n, _r: [], "data_reader_factory": LocalOnlyReader},
-            DataCoverage(None, None),
+            None,
+            [_ABSENT],
         ),
     ],
 )
 def test_the_report_states_the_scope_that_is_known(
-    catalog: CatalogBuilder, options: dict[str, Any], expected: DataCoverage
+    catalog: CatalogBuilder,
+    options: dict[str, Any],
+    scope: str | None,
+    left_out: list[tuple[str, int, str]],
 ) -> None:
     report = validate(_with_remote_data(catalog), options=ValidationOptions(**options))
-    assert report.data == expected
+    assert report.data == DataCoverage(scope)
+    assert report.not_checked == [NotChecked(*entry) for entry in left_out]
 
 
 def test_a_full_run_left_nothing_unread(catalog: CatalogBuilder) -> None:
-    catalog.collection("roads")
+    catalog.collection("roads", assets={})
+    report = validate(catalog.write())
+    assert report.data == DataCoverage("all")
+    assert report.not_checked == []
+
+
+def test_the_report_counts_the_schemas_that_an_option_skips(catalog: CatalogBuilder) -> None:
+    extension = "https://stac-extensions.github.io/projection/v2.0.0/schema.json"
+    for name in ("roads", "parks"):
+        catalog.collection(name, assets={})
     root = catalog.write()
-    assert validate(root).data == DataCoverage("all", 0)
-    disabled = RulesConfig(disabled=check_ids("data"))
-    assert validate(root, options=ValidationOptions(config=disabled)).data == DataCoverage()
+    for path in root.glob("*/collection.json"):
+        mutate_json(path, lambda data: data["stac_extensions"].append(extension))
+    arguments = ["check", str(root), "--no-structural", "--no-extensions"]
+    output = CliRunner().invoke(main, arguments).output
+    assert "Not checked: the STAC schemas of 3 objects, because --no-structural skips" in output
+    assert "Not checked: 1 extension schema, because --no-extensions skips" in output
+    entries = json.loads(CliRunner().invoke(main, [*arguments, "--json"]).output)["not_checked"]
+    assert {(entry["what"], entry["count"], entry["reason"]) for entry in entries} == {
+        ("objects", 3, "no_structural"),
+        ("extension_schemas", 1, "no_extensions"),
+    }
+
+
+def test_the_report_names_the_rules_that_the_configuration_disables(
+    catalog: CatalogBuilder,
+) -> None:
+    """An id that no check has leaves nothing out."""
+    catalog.collection("roads", assets={"a": {"href": "./a.csv", "roles": ["data"]}})
+    root = catalog.write()
+    (root / "roads" / "a.csv").write_text("x", encoding="utf-8")
+    some = RulesConfig(disabled=frozenset({"PTL-TTL-002", "PTL-AST-010", "RULE-0001"}))
+    report = validate(root, options=ValidationOptions(config=some))
+    assert report.not_checked == [
+        NotChecked("rules", 2, "disabled", ("PTL-AST-010", "PTL-TTL-002"))
+    ]
+    data = check_ids("data")
+    report = validate(root, options=ValidationOptions(config=RulesConfig(disabled=data)))
+    assert report.data == DataCoverage("none")
+    assert report.not_checked == [
+        NotChecked("assets", 1, "disabled"),
+        NotChecked("rules", len(data), "disabled", tuple(sorted(data))),
+    ]
+
+
+def test_a_rule_that_runs_although_it_is_disabled_is_not_left_out(catalog: CatalogBuilder) -> None:
+    catalog.collection("roads", assets={})
+    root = catalog.write()
+    (root / "roads" / "collection.json").write_text("{", encoding="utf-8")
+    config = RulesConfig(disabled=frozenset({"PTL-GEN-001", "PTL-STR-000", "PTL-TTL-002"}))
+    report = validate(root, options=ValidationOptions(config=config))
+    assert "PTL-GEN-001" in {finding.rule_id for finding in report.findings}
+    assert report.not_checked == [NotChecked("rules", 1, "disabled", ("PTL-TTL-002",))]
+
+
+def test_a_disabled_rule_of_the_caller_is_left_out(catalog: CatalogBuilder) -> None:
+    class Custom(Rule):
+        id = "ACME-001"
+        kinds = ("catalog",)
+
+    config = RulesConfig(disabled=frozenset({"ACME-001", "ACME-002"}))
+    report = validate(catalog.write(), options=ValidationOptions(config=config, rules=[Custom()]))
+    assert report.not_checked == [NotChecked("rules", 1, "disabled", ("ACME-001",))]
+
+
+@pytest.mark.parametrize(
+    ("hrefs", "count"),
+    [
+        (["./.hidden/a.csv"], 0),
+        (["./gone.csv", "./gone.csv", "../roads/gone.csv"], 1),
+        (["../../outside.csv", "../x/../../outside.csv"], 1),
+        (["./collection.json", "", "./a b.csv", "https://example.com/a.csv"], 0),
+    ],
+)
+def test_each_absent_file_counts_once(
+    catalog: CatalogBuilder, hrefs: list[str], count: int
+) -> None:
+    assets = {f"a{i}": {"href": href, "roles": ["data"]} for i, href in enumerate(hrefs)}
+    catalog.collection("roads", assets=assets)
+    root = catalog.write()
+    (root / "roads" / ".hidden").mkdir()
+    (root / "roads" / ".hidden" / "a.csv").write_text("x", encoding="utf-8")
+    options = ValidationOptions(data_validator=lambda _node, _reader: [])
+    found = validate(root, options=options).not_checked
+    assert found == ([NotChecked("files", count, "absent")] if count else [])
+
+
+def test_a_crawl_has_no_absent_local_files(catalog: CatalogBuilder) -> None:
+    catalog.collection("roads", assets={"a": {"href": "./gone.csv", "roles": ["data"]}})
+    options = ValidationOptions(data=False, live=False, fetcher=DirFetcher(catalog.write()))
+    report = validate("https://data.example.org/cat/catalog.json", options=options)
+    assert report.not_checked == [NotChecked("assets", 1, "no_data")]
 
 
 def test_what_was_not_checked_does_not_change_the_result(catalog: CatalogBuilder) -> None:
     root = str(_with_remote_data(catalog))
     result = CliRunner().invoke(main, ["check", "--json", "--data-scope", "local", root])
     report = json.loads(result.stdout)
-    assert report["data"] == {"scope": "local", "unread_remote_assets": 2}
+    assert report["data"] == {"scope": "local"}
+    assert report["not_checked"][0] == {
+        "what": "remote_assets",
+        "count": 2,
+        "reason": "local_scope",
+        "names": [],
+        "total": None,
+    }
     assert report["passed"] is (report["error_count"] == 0)
     assert result.exit_code == (0 if report["passed"] else 1)
 

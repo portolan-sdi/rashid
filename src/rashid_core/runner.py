@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import dataclasses
+import difflib
 import logging
 import tempfile
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import nullcontext
+from itertools import chain
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from rashid_core import _store, _trace
+from rashid_core._absence import find_absences
 from rashid_core._guides import GUIDE_LINK_ID
 from rashid_core._href import (
     is_catalog_url,
@@ -19,12 +23,19 @@ from rashid_core._href import (
     split_catalog_url,
 )
 from rashid_core._jsonschema import SchemaError
+from rashid_core._not_checked import (
+    collections_not_read,
+    disabled_rules,
+    files_not_read,
+    schemas_not_fetched,
+    schemas_not_used,
+)
 from rashid_core._profile import declared_schema_uris
 from rashid_core.catalog import ROOT_CATALOG, UNREADABLE, CatalogGraph
 from rashid_core.config import RulesConfig
 from rashid_core.data import ReaderFactory as DataReaderFactory
 from rashid_core.data import Validator as DataValidator
-from rashid_core.data import validate_data
+from rashid_core.data import no_grid_downloads, validate_data
 from rashid_core.data.reader import FilesystemHttpReader, LocalOnlyReader
 from rashid_core.extensions import validate_extensions
 from rashid_core.ids import DAT_RASTER_BASE, GEN_MISSING_ROOT, GEN_PARTIAL_TREE, GEN_UNPARSEABLE
@@ -79,6 +90,12 @@ class ValidationOptions:
     data_validator: DataValidator | None = None
     #: Which assets the data pass may read; ``LocalOnlyReader`` keeps it to files in the tree.
     data_reader_factory: DataReaderFactory | None = None
+    #: Collection ids; the data and live passes check only these collections and their items.
+    #: Every other check still covers the whole catalog, and an unknown id raises ``ValueError``.
+    collections: Sequence[str] = ()
+    #: Send no request; raises ``ValueError`` with a URL, ``live``, or ``schema_allow_network``.
+    #: A reader or a validator of your own has to keep to it itself.
+    offline: bool = False
     #: Decode every full-resolution COG block for ``PTL-DAT-024``; reads each raster in full.
     deep_raster: bool = False
     #: Probe hosting for range and CORS; ``None`` means on for a catalog URL, off on disk.
@@ -95,14 +112,39 @@ class ValidationOptions:
     max_documents: int = DEFAULT_MAX_DOCUMENTS
 
 
-def _data_coverage(graph: CatalogGraph, options: ValidationOptions) -> DataCoverage:
+class UnknownCollectionError(ValueError):
+    """``collections`` has an id that no readable collection of the catalog has."""
+
+
+def _select(graph: CatalogGraph, ids: Sequence[str]) -> None:
+    """Limit the file and hosting checks to the collections with these ids, and to their items."""
+    if not ids:
+        return
+    chosen = [node for node in graph.iter("collection") if node.data.get("id") in ids]
+    known = sorted({i for n in graph.iter("collection") if isinstance(i := n.data.get("id"), str)})
+    # A file or a document that was not read can be the collection, and its own finding says why.
+    lost = any(path.suffix == ".json" for path in graph.unread)
+    partial = lost or any(n.parse_error or n.kind == "unknown" for n in graph.iter())
+    unmatched = sorted(set(ids) - set(known))
+    graph.unmatched = tuple(unmatched) if partial else ()
+    for unknown in () if partial else unmatched:
+        near = [repr(i) for i in difflib.get_close_matches(unknown, known, n=3) or known[:3]]
+        raise UnknownCollectionError(
+            f"the catalog has no collection with the id {unknown!r}"
+            + (f"; it has {len(known)}, such as {', '.join(near)}" if near else "")
+        )
+    nodes = chain(chosen, *(graph.items_of(node) for node in chosen))
+    graph.selected = frozenset(node.path for node in nodes)
+
+
+def _data_scope(options: ValidationOptions) -> str | None:
     """What the data pass could read; only rashid's own readers and validator make that known."""
     factory = options.data_reader_factory
     if options.data_validator is None and factory is LocalOnlyReader:
-        return DataCoverage("local", *LocalOnlyReader(graph).count_unread())
+        return "local"
     if options.data_validator is None and (factory is None or factory is FilesystemHttpReader):
-        return DataCoverage("all", 0)
-    return DataCoverage(None)
+        return "all"
+    return None
 
 
 def _runs_live(config: RulesConfig, options: ValidationOptions) -> bool:
@@ -138,7 +180,11 @@ def _optional_passes(
             f
             for f in _stage(
                 "extensions",
-                lambda: validate_extensions(graph, allow_network=options.schema_allow_network),
+                lambda: validate_extensions(
+                    graph,
+                    allow_network=options.schema_allow_network,
+                    offline=options.offline,
+                ),
             )
             if f.rule_id not in config.disabled
         )
@@ -162,9 +208,8 @@ def _optional_passes(
         data_checks -= {DAT_RASTER_BASE}
     if options.data and not config.disabled >= data_checks:
         ran.append("data")
-        findings.extend(
-            f
-            for f in _stage(
+        with no_grid_downloads() if options.offline else nullcontext():
+            found = _stage(
                 "data",
                 lambda: validate_data(
                     graph,
@@ -173,8 +218,7 @@ def _optional_passes(
                     deep_raster=options.deep_raster,
                 ),
             )
-            if f.rule_id not in config.disabled
-        )
+        findings.extend(f for f in found if f.rule_id not in config.disabled)
     if _runs_live(config, options):
         ran.append("live")
         findings.extend(
@@ -204,6 +248,15 @@ def _stage(name: str, run: Callable[[], Iterable[Finding]]) -> list[Finding]:
     return found
 
 
+def _offline(options: ValidationOptions, *, url_mode: bool) -> ValidationOptions:
+    """The options with a reader that sends no request."""
+    if url_mode or options.live or options.schema_allow_network:
+        raise ValueError("offline allows no catalog URL, no live pass, and no schema_allow_network")
+    if options.data_reader_factory in (None, FilesystemHttpReader):
+        return dataclasses.replace(options, data_reader_factory=LocalOnlyReader)
+    return options
+
+
 def validate(
     catalog_path: Path | str,
     *,
@@ -222,6 +275,10 @@ def validate(
     )
     if options.live_strict and not options.live:
         raise ValueError("live_strict needs the live pass, so set live to True")
+    if options.collections and not (options.data or options.live):
+        raise ValueError("collections limits the data and live passes, and neither of them is on")
+    if options.offline:
+        options = _offline(options, url_mode=url_mode)
     if url_mode:
         return _validate_url(str(catalog_path), config, options)
 
@@ -450,6 +507,8 @@ def _validate_graph(
     if rules is None:
         rules = DEFAULT_RULES
 
+    _select(graph, options.collections)
+    find_absences(graph)
     findings.extend(_stage("rules", lambda: _run_rules(graph, rules, config)))
     coverage = LiveCoverage()
     found, ran = _optional_passes(
@@ -468,11 +527,19 @@ def _validate_graph(
     findings = cap_incubating(findings)
     findings.sort(key=lambda f: (f.path, f.rule_id, f.message))
     declared = declared_schema_uris(graph.root)
+    scope = _data_scope(options) if "data" in ran else "none"
     return Report(
         findings=findings,
         files_checked=len(graph.nodes),
         declared_profile=declared[0] if len(declared) == 1 else None,
         passes=("metadata", *ran),
         live=coverage if "live" in ran else None,
-        data=_data_coverage(graph, options) if "data" in ran else DataCoverage(),
+        data=DataCoverage(scope),
+        not_checked=[
+            *collections_not_read(graph, ran),
+            *files_not_read(graph, scope, disabled=options.data, offline=options.offline),
+            *(schemas_not_fetched(graph) if options.offline and "extensions" in ran else ()),
+            *schemas_not_used(graph, structural=options.structural, extensions=options.extensions),
+            *disabled_rules(config, rules),
+        ],
     )

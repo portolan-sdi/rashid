@@ -31,11 +31,37 @@ def _parquet_file(located: Locator) -> tuple[Any, Any]:
         raise
 
 
+#: GDAL reads the file alone: no sidecar, which it opens with any driver.
+ALONE = {"GDAL_PAM_ENABLED": "NO", "GDAL_DISABLE_READDIR_ON_OPEN": "EMPTY_DIR"}
+
+
+class ForeignOverviewsError(ValueError):
+    """The TIFF names another file, or a URL, that holds its overviews."""
+
+
+def _names_overviews(src: Any) -> bool:
+    """Ask as GDAL does: it ignores the letter case, and ``tags`` omits a value that is not UTF-8."""
+    try:
+        return src.get_tag_item("OVERVIEW_FILE", "OVERVIEWS") is not None
+    except UnicodeDecodeError:
+        return True
+
+
 def _raster_open(path: str, *, overview_level: int | None = None) -> Any:
-    """``rasterio.open(path)``, counted. Each open reads the TIFF header."""
+    """Open a TIFF, counted. Each open reads the TIFF header.
+
+    Other GDAL formats, such as VRT, can name any URL or file, and GDAL then reads it.
+    """
     _trace.count("raster.opens")
-    options = {} if overview_level is None else {"overview_level": overview_level}
-    return rasterio.open(path, **options)
+    options: dict[str, Any] = {"driver": "GTiff"}
+    if overview_level is not None:
+        options["overview_level"] = overview_level
+    with rasterio.Env(**ALONE):
+        src = rasterio.open(path, **options)
+        if _names_overviews(src):  # a later call would open them
+            src.close()
+            raise ForeignOverviewsError("the overviews are in another file")
+    return src
 
 
 # The value of ``row_boxes`` before the check; None means that the file has no complete boxes.
@@ -45,7 +71,7 @@ NOT_READ = object()
 class AssetFiles:
     """One asset's open Parquet file and raster dataset, shared by its checks.
 
-    A failed open re-raises to each check. GTiff loads PAM lazily: read under GDAL_PAM_ENABLED=NO.
+    A failed open re-raises to each check. GTiff loads sidecars lazily: read under ``ALONE``.
     """
 
     def __init__(self, located: Locator) -> None:

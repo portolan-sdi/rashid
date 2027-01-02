@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import json as json_module
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +19,7 @@ from rashid_core._href import is_catalog_url, is_uri_reference, normalize_live_b
 from rashid_core.data.reader import LocalOnlyReader
 from rashid_core.model import Severity
 from rashid_core.report import LiveCoverage, Report
-from rashid_core.runner import validate
+from rashid_core.runner import UnknownCollectionError, validate
 
 _SEVERITY_TAGS = {
     Severity.ERROR: "error",
@@ -31,6 +33,49 @@ _SUMMARY_THRESHOLD = 50
 #: Findings quoted verbatim under each rule in the summary. Enough to show
 #: whether a rule fires on one file or across the catalog.
 _EXAMPLES_PER_RULE = 3
+
+
+# One and many of each ``NotChecked.what``, then the end of the sentence for each reason.
+_LEFT_OUT = {
+    "catalogs": ("the hosted links of 1 catalog", "the hosted links of {} catalogs"),
+    "collection_ids": ("the collection with 1 id", "the collections with {} ids"),
+    "collections": ("{parts} of 1 of {total} collections", "{parts} of {} of {total} collections"),
+    "assets": ("the file of 1 asset", "the files of {} assets"),
+    "partition_globs": ("the files of 1 partition:glob", "the files of {} partition:glob values"),
+    "remote_assets": ("1 remote asset", "{} remote assets"),
+    "remote_partition_globs": (
+        "the files of 1 remote partition:glob",
+        "the files of {} remote partition:glob values",
+    ),
+    "files": ("1 file", "{} files"),
+    "directories": ("1 directory", "{} directories"),
+    "objects": ("the STAC schema of 1 object", "the STAC schemas of {} objects"),
+    "extension_schemas": ("1 extension schema", "{} extension schemas"),
+    "rules": ("1 rule", "{} rules"),
+}
+_REASONS = {
+    "collection": ", because --collection names {named}",
+    "not_found": ", because no file that rashid could read has it",
+    "no_data": ", because --no-data skips them",
+    "local_scope": ", because --data-scope local reads only local files",
+    "no_structural": ", because --no-structural skips them",
+    "no_extensions": ", because --no-extensions skips them",
+    "offline": ", because --offline allows no requests",
+    "gitignore": " that .gitignore leaves out",
+    "pointer": " that git-annex or DVC keeps outside the catalog directory",
+    "sparse_checkout": " that the sparse checkout leaves out",
+    "absent": " that the catalog directory does not have",
+    "directory": " that an asset names, because the checks read only files",
+    "disabled": ", because the configuration disables the checks",
+}
+# What --collection leaves out, by pass.
+_CHECKED = {"data": "the files", "live": "the hosting"}
+_SIZES = "the sizes of the COG, Parquet, PMTiles, and COPC assets on the publish host"
+# Without and with the live pass.
+_ON_HOST = (
+    f" Add --live to compare {_SIZES} without a download.",
+    f" --live compares only {_SIZES}.",
+)
 
 
 class CatalogLocation(click.ParamType[Path | str]):
@@ -169,11 +214,45 @@ def _check_live_options(
         )
 
 
+def _check_scope_options(
+    catalog: Path | str, *, data: bool, data_scope: str, live: bool | None, by_collection: bool
+) -> None:
+    from_url = isinstance(catalog, str)
+    if data_scope != "all" and not data:
+        raise click.UsageError("--data-scope and --no-data ask for opposite things.")
+    if data_scope != "all" and from_url:
+        raise click.UsageError("--data-scope local reads the tree on disk; a catalog URL has none.")
+    if by_collection and not data and not (from_url if live is None else live):
+        raise click.UsageError(
+            "--collection limits the byte checks and the hosting checks, and --no-data without"
+            " --live runs neither."
+        )
+
+
+def _check_offline(catalog: Path | str, *, live: bool | None, schema_allow_network: bool) -> None:
+    for given, name in (
+        (isinstance(catalog, str), "a catalog URL"),
+        (live, "--live"),
+        (schema_allow_network, "--schema-allow-network"),
+    ):
+        if given:
+            raise click.UsageError(f"--offline allows no requests, and {name} needs them.")
+
+
 def _publish_base(_ctx: click.Context, _param: click.Parameter, value: str | None) -> str | None:
     try:
         return None if value is None else normalize_live_base(value)
     except ValueError as exc:
         raise click.BadParameter(str(exc)) from exc
+
+
+@contextmanager
+def _usage_error(error: type[ValueError], option: str) -> Iterator[None]:
+    """Report ``error`` as a wrong value of ``option``."""
+    try:
+        yield
+    except error as exc:
+        raise click.BadParameter(str(exc), param_hint=option) from exc
 
 
 @main.command()
@@ -232,6 +311,21 @@ def _publish_base(_ctx: click.Context, _param: click.Parameter, value: str | Non
     "files on the publish host without a download.",
 )
 @click.option(
+    "--collection",
+    "collections",
+    multiple=True,
+    metavar="ID",
+    help="Limit the byte checks and the hosting checks to the collection with this id and its "
+    "items. Repeat for more. The metadata checks still cover the whole catalog, so their "
+    "findings and the exit code stay the same.",
+)
+@click.option(
+    "--offline",
+    is_flag=True,
+    help="Send no request. Assets on other hosts are not read, and the schema of an older "
+    "extension version is not fetched. The report lists them as not checked.",
+)
+@click.option(
     "--deep-raster",
     is_flag=True,
     help="Also decode every full-resolution block of each COG, to find a raster that lost its "
@@ -281,6 +375,8 @@ def check(  # noqa: PLR0913, PLR0917 - Click passes one argument per CLI option
     schema_map: tuple[tuple[str, dict[str, Any]], ...],
     data: bool,
     data_scope: str,
+    collections: tuple[str, ...],
+    offline: bool,
     deep_raster: bool,
     live: bool | None,
     live_base_url: str | None,
@@ -300,14 +396,15 @@ def check(  # noqa: PLR0913, PLR0917 - Click passes one argument per CLI option
         raise click.UsageError("--schema-map requires --schema.")
     if list_all and force_summary:
         raise click.UsageError("--all and --summary ask for opposite things.")
-    if data_scope != "all" and not data:
-        raise click.UsageError("--data-scope and --no-data ask for opposite things.")
     if deep_raster and not data:
         raise click.UsageError("--deep-raster and --no-data ask for opposite things.")
-    if data_scope != "all" and isinstance(catalog, str):
-        raise click.UsageError("--data-scope local reads the tree on disk; a catalog URL has none.")
+    _check_scope_options(
+        catalog, data=data, data_scope=data_scope, live=live, by_collection=bool(collections)
+    )
     _check_live_options(catalog, live=live, base_url=live_base_url, strict=live_strict)
-    with _trace.span("check"):
+    if offline:
+        _check_offline(catalog, live=live, schema_allow_network=schema_allow_network)
+    with _trace.span("check"), _usage_error(UnknownCollectionError, "--collection"):
         report = validate(
             catalog,
             options=ValidationOptions(
@@ -318,6 +415,8 @@ def check(  # noqa: PLR0913, PLR0917 - Click passes one argument per CLI option
                 schema_map=dict(schema_map),
                 data=data,
                 data_reader_factory=LocalOnlyReader if data_scope == "local" else None,
+                collections=collections,
+                offline=offline,
                 deep_raster=deep_raster,
                 live=live,
                 live_base_url=live_base_url,
@@ -335,7 +434,7 @@ def check(  # noqa: PLR0913, PLR0917 - Click passes one argument per CLI option
         click.echo(json_module.dumps(output, indent=2))
     else:
         _print_human(report, list_all=list_all, force_summary=force_summary)
-        _print_not_checked(report)
+        _print_not_checked(report, named=len(set(collections)), offline=offline)
         if report.live is not None:
             _print_coverage(report.live)
         if show_timings:
@@ -358,25 +457,24 @@ def _print_human(report: Report, *, list_all: bool = False, force_summary: bool 
         _print_listing(report)
 
 
-def _print_not_checked(report: Report) -> None:
-    """One line on the files that the options left out, as the totals do not show them."""
-    data = report.data
-    left_out = []
-    if data.unread_remote_assets:
-        left_out.append(f"{data.unread_remote_assets} remote asset(s)")
-    if data.unread_globs:
-        left_out.append(f"the files of {data.unread_globs} remote partition:glob value(s)")
-    # No pass ran when the root catalog could not be read.
-    if not report.passes or (data.scope != "none" and not left_out):
-        return
-    why = f"{' and '.join(left_out)} were not read" if left_out else "--no-data skipped the files"
-    sizes = "COG, Parquet, PMTiles, and COPC assets on the publish host"
-    end = (
-        f", except the sizes that --live compares: those of {sizes}."
-        if report.live is not None
-        else f". Add --live to compare the sizes of {sizes} without a download."
-    )
-    click.echo(f"Not checked: {why}, so their sizes, checksums, and formats are not verified{end}")
+def _print_not_checked(report: Report, *, named: int, offline: bool) -> None:
+    """One line for each reason that a run left something out, as the totals do not show it."""
+    groups: dict[str, list[str]] = {}
+    for left_out in report.not_checked:
+        one, many = _LEFT_OUT[left_out.what]
+        facts = {
+            "parts": " and ".join(name for run, name in _CHECKED.items() if run in report.passes),
+            "total": left_out.total,
+        }
+        phrase = (one if left_out.count == 1 else many).format(left_out.count, **facts)
+        names = f" ({', '.join(left_out.names)})" if left_out.names else ""
+        groups.setdefault(left_out.reason, []).append(phrase + names)
+    for reason, phrases in groups.items():
+        *most, last = phrases
+        listed = f"{', '.join(most)} and {last}" if most else last
+        on_host = reason in ("no_data", "local_scope") and not offline
+        end = _ON_HOST[report.live is not None] if on_host else ""
+        _echo_document_text(f"Not checked: {listed}{_REASONS[reason].format(named=named)}.{end}")
 
 
 def _print_coverage(live: LiveCoverage) -> None:

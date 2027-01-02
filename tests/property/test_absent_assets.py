@@ -1,13 +1,13 @@
-"""An asset whose local file is absent is named once, and changes no verdict."""
+"""An absent local file is an error unless git ignores it, and its asset gives no data finding."""
 
 from __future__ import annotations
 
-import re
 import tempfile
+from collections import Counter
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
-from unittest import mock
 
 import pytest
 from hypothesis import example, given
@@ -17,114 +17,51 @@ from rashid_core import ValidationOptions, validate
 from rashid_core.catalog import CatalogGraph, Node
 from rashid_core.data import validate_data
 from rashid_core.data._results import DataDefect
-from rashid_core.data.reader import FilesystemHttpReader, LocalOnlyReader, Locator
-from rashid_core.ids import DAT_CHECKSUM, DAT_SIZE, DAT_UNAVAILABLE
-from rashid_core.model import Finding, Severity
-from tests.conftest import CatalogBuilder, mutate_json
+from rashid_core.data.reader import LocalOnlyReader, Locator
+from rashid_core.ids import DAT_CHECKSUM, DAT_SIZE
+from rashid_core.model import Severity
+from tests.conftest import CatalogBuilder, keep_data_out_of_git, mutate_json
 from tests.property.data_live import Spec, write_catalog
 
-_ROLES = st.lists(st.sampled_from(["data", "visual", "thumbnail", "", " "]), max_size=2)
-
-
-def _absent_notes(findings: list[Finding]) -> list[Finding]:
-    return [
-        f
-        for f in findings
-        if f.rule_id == DAT_UNAVAILABLE and "names no file in the catalog directory" in f.message
-    ]
+_KEYS = st.sets(st.integers(0, 7))
 
 
 def _write(root: Path, assets: dict[str, Any]) -> Path:
     catalog = CatalogBuilder(root)
+    catalog.in_git = False
     catalog.collection("roads", assets=assets)
     return catalog.write()
 
 
-@given(files=st.lists(st.tuples(st.booleans(), _ROLES), min_size=1, max_size=15))
-@example(files=[(False, ["data"])] * 15)
-@example(files=[(False, ["data"])] * 10)
-@example(files=[(True, ["data"])])
-@example(files=[(False, [""]), (False, ["data", " "])])
-def test_each_absent_file_is_counted_by_role(files: list[tuple[bool, list[str]]]) -> None:
-    assets = {
-        f"a{i:02d}": {"href": f"./a{i:02d}.bin", "roles": roles}
-        for i, (_, roles) in enumerate(files)
-    }
+@given(present=_KEYS, ignored=_KEYS, linked=_KEYS, no_data=st.booleans())
+@example(present=set(), ignored=set(range(8)), linked=set(range(8)), no_data=True)
+def test_a_file_is_an_error_when_it_is_absent_and_not_ignored(
+    present: set[int], ignored: set[int], linked: set[int], no_data: bool
+) -> None:
+    """One finding for each asset and each link, and one count for each file."""
+    names = [f"f{i}.{suffix}" for i, suffix in enumerate(["csv", "parquet", "zip", "pdf"] * 2)]
+    assets = {name: {"href": f"./{name}", "roles": ["data"]} for name in names[:6]}
     with tempfile.TemporaryDirectory() as tmp:
         root = _write(Path(tmp) / "catalog", assets)
-        for name, (present, _) in zip(assets, files, strict=True):
-            if present:
-                (root / "roads" / f"{name}.bin").write_bytes(b"x")
-        notes = _absent_notes(validate_data(CatalogGraph.load(root)))
-    absent = {
-        name: roles for name, (present, roles) in zip(assets, files, strict=True) if not present
-    }
-    if not absent:
-        assert notes == []
-        return
-    (note,) = notes
-    assert note.severity is Severity.INFO
-    assert note.message.startswith(f"{len(absent)} asset(s) not read")
-    for role in ("data", "visual", "thumbnail"):
-        count = sum(role in roles for roles in absent.values())
-        assert (f"{role}: {count}" in note.message) is bool(count)
-    bare = sum(not "".join(roles).strip() for roles in absent.values())
-    assert (f"no role: {bare}" in note.message) is bool(bare)
-    assert not re.search(r"(role|\d), *:", note.message)
-    named = [name for name in absent if f"/assets/{name}" in note.message]
-    assert named == list(absent)[:10]
-    assert (f"and {len(absent) - 10} more" in note.message) is (len(absent) > 10)
-
-
-def test_an_absent_file_does_not_fail_the_catalog(tmp_path: Path) -> None:
-    root = write_catalog(tmp_path / "catalog", [Spec("vector", "a", items=0)])
-    data_pass = ValidationOptions(rules=(), structural=False, extensions=False)
-    before = validate(root, options=data_pass)
-    (root / "vector-a" / "data.parquet").unlink()
-    after = validate(root, options=data_pass)
-    assert before.passed
-    assert after.passed
-    assert _absent_notes(before.findings) == []
-    assert len(_absent_notes(after.findings)) == 1
-
-
-@pytest.mark.parametrize(
-    "asset",
-    [
-        {"href": "https://data.example.com/a.bin", "roles": ["data"]},
-        {"href": "s3://bucket/a.bin", "roles": ["data"]},
-        {"href": "./collection.json", "roles": ["metadata"]},
-        {"href": "./absent.zarr", "type": "application/vnd.zarr; version=3", "roles": ["data"]},
-        {"href": "", "roles": ["data"]},
-        {"href": " ", "roles": ["data"]},
-        {"roles": ["data"]},
-    ],
-)
-def test_an_asset_that_another_finding_covers_is_not_absent(
-    tmp_path: Path, asset: dict[str, Any]
-) -> None:
-    """A remote file, a store, the object itself, and a bad href each have their own owner."""
-    root = _write(tmp_path / "catalog", {"data": asset})
-    graph = CatalogGraph.load(root)
-    assert _absent_notes(validate_data(graph, reader_factory=LocalOnlyReader)) == []
-
-
-def test_a_reader_that_raises_does_not_end_the_pass(tmp_path: Path) -> None:
-    root = _write(tmp_path / "catalog", {"data": {"href": "./a.bin", "roles": ["data"]}})
-
-    class Reader(LocalOnlyReader):
-        def locate(self, node: Node, href: str) -> Locator | None:
-            raise OSError("no such volume")
-
-    assert _absent_notes(validate_data(CatalogGraph.load(root), reader_factory=Reader)) == []
-
-
-def test_a_catalog_url_has_no_absent_local_files(tmp_path: Path) -> None:
-    """The published files are on the host, so the crawl's directory holds none of them."""
-    root = _write(tmp_path / "catalog", {"data": {"href": "./a.bin", "roles": ["data"]}})
-    graph = CatalogGraph.load(root)
-    graph.base_url = "https://data.example.com/"
-    assert _absent_notes(validate_data(graph, reader_factory=LocalOnlyReader)) == []
+        keep_data_out_of_git(root)
+        lines = "".join(f"/roads/{names[i]}\n" for i in sorted(ignored))
+        (root / ".gitignore").write_text(lines, encoding="utf-8")
+        for i in present:
+            (root / "roads" / names[i]).write_bytes(b"x")
+        links = [{"rel": "about", "href": f"./{names[i]}"} for i in sorted(linked)]
+        mutate_json(root / "roads" / "collection.json", lambda d: d["links"].extend(links))
+        options = ValidationOptions(
+            structural=False, extensions=False, data_validator=None if no_data else lambda *_: []
+        )
+        report = validate(root, options=replace(options, data=not no_data))
+    lost = {i for i in range(8) if i not in present and i not in ignored}
+    found = Counter(f.rule_id for f in report.errors)
+    assert found["PTL-AST-015"] == len(lost & set(range(6)))
+    assert found["PTL-LNK-006"] == len(lost & linked)
+    named = set(range(6)) | linked
+    counts = {n.reason: n.count for n in report.not_checked if n.what == "files"}
+    wanted = {"gitignore": len((named & ignored) - present), "absent": len(named & lost)}
+    assert counts == {reason: count for reason, count in wanted.items() if count}
 
 
 def test_a_validator_of_the_caller_reads_what_it_wants(tmp_path: Path) -> None:
@@ -189,32 +126,6 @@ def test_bytes_that_only_a_stream_gives_are_not_absent(tmp_path: Path) -> None:
     streams = [iter([b"xyz"])]  # a second request gets no bytes
     findings = validate_data(graph, reader_factory=Reader)
     assert [(f.rule_id, f.actual) for f in findings] == [(DAT_SIZE, 1)]
-
-
-def test_a_file_that_the_reader_leaves_out_is_not_absent(tmp_path: Path) -> None:
-    root = _write(tmp_path / "catalog", {"a": {"href": "./a.bin", "roles": ["data"]}})
-    (root / "roads" / "a.bin").write_bytes(b"x")
-
-    class Reader(LocalOnlyReader):
-        def locate(self, node: Node, href: str) -> Locator | None:
-            return None
-
-    assert _absent_notes(validate_data(CatalogGraph.load(root), reader_factory=Reader)) == []
-
-
-def test_a_path_that_the_system_refuses_does_not_end_the_pass(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Older Python versions raise for a name that is too long."""
-    root = _write(tmp_path / "catalog", {"a": {"href": "./a.bin", "roles": ["data"]}})
-    graph = CatalogGraph.load(root)
-
-    class Reader(LocalOnlyReader):
-        def locate(self, node: Node, href: str) -> Locator | None:
-            return None
-
-    monkeypatch.setattr(FilesystemHttpReader, "locate", mock.Mock(side_effect=OSError("too long")))
-    assert _absent_notes(validate_data(graph, reader_factory=Reader)) == []
 
 
 def test_a_custom_validator_keeps_its_own_hint_on_a_hosted_catalog(tmp_path: Path) -> None:

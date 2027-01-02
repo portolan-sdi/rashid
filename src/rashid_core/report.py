@@ -103,16 +103,32 @@ class LiveCoverage:
 class DataCoverage:
     """Which files the data pass could read: ``all``, ``local``, or ``none`` when it did not run.
 
-    With a caller's own reader or validator both fields are None, as rashid does not know.
+    With a caller's own reader or validator the scope is None, as rashid does not know.
     """
 
     scope: str | None = "none"
-    unread_remote_assets: int | None = None
-    unread_globs: int = 0  # bucket globs, for the text report; their files are not counted
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to a JSON-serializable dict."""
-        return {"scope": self.scope, "unread_remote_assets": self.unread_remote_assets}
+        return {"scope": self.scope}
+
+
+@dataclass(frozen=True)
+class NotChecked:
+    """Something that a run left out: how many of what, and the option or the fact behind it.
+
+    The report schema defines each field; ``names`` holds ids or URIs, ``total`` a count.
+    """
+
+    what: str
+    count: int
+    reason: str
+    names: tuple[str, ...] = ()
+    total: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Convert to a JSON-serializable dict."""
+        return {**asdict(self), "names": list(self.names)}
 
 
 # The JSON Schema of Report.to_dict(), shipped at _schemas/report/<version>/.
@@ -127,15 +143,16 @@ _SEVERITY_RANK = {Severity.ERROR: 0, Severity.WARNING: 1, Severity.INFO: 2}
 class Report:
     """Aggregate of all findings from one validation run, plus the ``passes`` that ran.
 
-    ``declared_profile`` is the one schema URI the root declares; ``live`` is set by a live pass.
+    ``live`` is set by a live pass; ``not_checked`` lists what the run left out.
     """
 
     findings: list[Finding] = field(default_factory=list)
     files_checked: int = 0
-    declared_profile: str | None = None
+    declared_profile: str | None = None  # the one profile schema URI that the root declares
     passes: tuple[str, ...] = ()
     live: LiveCoverage | None = None
     data: DataCoverage = field(default_factory=DataCoverage)
+    not_checked: list[NotChecked] = field(default_factory=list)
 
     @property
     def passed(self) -> bool:
@@ -210,6 +227,7 @@ class Report:
                 "by_rule": [s.to_dict() for s in self.by_rule()],
             },
             "data": self.data.to_dict(),
+            "not_checked": [left_out.to_dict() for left_out in self.not_checked],
             **({} if self.live is None else {"live": self.live.to_dict()}),
             "findings": [f.to_dict() for f in self.findings],
         }

@@ -205,16 +205,16 @@ _TIFF = "image/tiff; application=geotiff"
     ("link", "count"),
     [
         ({"href": "./x.tif", "type": _TIFF}, 0),
-        ({"href": "./x", "type": "application/vnd.apache.parquet; version=2"}, 0),
+        ({"href": "./x", "type": "application/vnd.apache.parquet; version=2"}, 1),
         ({"href": "./x.zarr/", "type": "application/vnd.zarr; version=3"}, 0),
         ({"href": "./x.zarr/zarr.json", "type": "application/json"}, 0),
         ({"href": "./x.parquet", "type": "application/x-parquet"}, 0),
         ({"href": "./y.tif", "type": "image/tif"}, 0),
-        ({"href": "./X.GPKG?v=1"}, 0),
-        ({"href": "./x.copc.laz", "type": "application/octet-stream"}, 0),
-        ({"href": "./x.zip"}, 0),
+        ({"href": "./X.GPKG?v=1"}, 1),
+        ({"href": "./x.copc.laz", "type": "application/octet-stream"}, 1),
+        ({"href": "./x.zip"}, 1),
         ({"href": "./x.csv"}, 1),
-        ({"href": "./x.parquet", "type": "text/html"}, 1),
+        ({"href": "./x.parquet", "type": "text/html"}, 0),
         ({"href": "./roads"}, 0),
         ({"href": "./roads/"}, 0),
         ({"href": "./"}, 0),
@@ -227,6 +227,7 @@ _TIFF = "image/tiff; application=geotiff"
 def test_a_link_to_data_or_to_a_directory(
     catalog: CatalogBuilder, link: dict[str, Any], count: int
 ) -> None:
+    """The .gitignore of the builder decides, whatever type the link declares."""
     catalog.collection("roads")
     root = catalog.write()
     mutate_json(root / "catalog.json", lambda d: d["links"].append({"rel": "about", **link}))

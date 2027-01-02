@@ -30,7 +30,7 @@ from rashid_core._stac import (
 )
 from rashid_core.catalog import Node
 from rashid_core.data._results import DataDefect
-from rashid_core.data.formats._files import AssetFiles, error_text
+from rashid_core.data.formats._files import ALONE, AssetFiles, ForeignOverviewsError, error_text
 from rashid_core.data.formats.spatial import Geo
 from rashid_core.data.reader import Locator
 from rashid_core.ids import (
@@ -62,6 +62,26 @@ _VALID_PERCENT_KEY = "STATISTICS_VALID_PERCENT"
 _MASK_ROLES = {"data-mask", "date", "snow-ice", "land-water", "water-mask", "cloud", "cloud-shadow"}
 
 
+# What GDAL says of a file that no allowed driver knows, and of a remote one that it could not read.
+_NOT_A_TIFF = "not recognized as being in a supported file format"
+_TIFF_SIGNATURES = (b"II*\0", b"MM\0*", b"II+\0", b"MM\0+")
+_LFS_POINTER = b"version https://git-lfs.github.com/"
+
+
+def _first_bytes(located: Locator) -> bytes | None:
+    """The start of the file, or None when the host did not send it."""
+    try:
+        with located.open_binary() as handle:
+            return handle.read(len(_LFS_POINTER)) or b""
+    except Exception:
+        return None
+
+
+def _invalid_cog(key: str, reason: str) -> DataDefect:
+    message = f"asset '{key}' raster is not a valid cloud-optimized COG: {reason}"
+    return DataDefect(DAT_COG, Severity.ERROR, message, key, "type")
+
+
 def check_raster(
     key: str, asset: dict[str, Any], located: Locator, files: AssetFiles
 ) -> list[DataDefect]:
@@ -71,31 +91,34 @@ def check_raster(
     """
     defects: list[DataDefect] = []
     try:
+        files.raster()  # stops at another format, which cog_validate would open
         _trace.count("raster.cog_validates")
-        is_valid, errors, _warnings = cog_validate(located.gdal_path(), quiet=True)
+        with rasterio.Env(**ALONE):
+            is_valid, errors, _warnings = cog_validate(located.gdal_path(), quiet=True)
+    except ForeignOverviewsError as exc:
+        return [_invalid_cog(key, str(exc))]
     except Exception as exc:  # a reader failure is not a conformance fault
+        reason = error_text(exc, files)
+        if _NOT_A_TIFF in str(exc):
+            start = _first_bytes(located)
+            if start == _LFS_POINTER:
+                reason = "the file is a Git LFS pointer; run `git lfs pull`"
+            elif start is not None and not start.startswith(_TIFF_SIGNATURES):
+                return [_invalid_cog(key, "The file is not a GeoTIFF")]
         return [
             DataDefect(
                 DAT_COG,
                 Severity.INFO,
-                f"asset '{key}' could not be read as a raster ({error_text(exc, files)})",
+                f"asset '{key}' could not be read as a raster ({reason})",
                 key,
             )
         ]
     if not is_valid or errors:
         reason = errors[0] if errors else "not a cloud-optimized GeoTIFF"
-        defects.append(
-            DataDefect(
-                DAT_COG,
-                Severity.ERROR,
-                f"asset '{key}' raster is not a valid cloud-optimized COG: {reason}",
-                key,
-                "type",
-            )
-        )
-    # GDAL_PAM_ENABLED=NO ignores any .aux.xml sidecar, so only what is
+        defects.append(_invalid_cog(key, reason))
+    # ALONE ignores any .aux.xml sidecar, so only what is
     # embedded in the file counts — as the spec requires.
-    with rasterio.Env(GDAL_PAM_ENABLED="NO"):
+    with rasterio.Env(**ALONE):
         defects.extend(_check_length(key, files))
         defects.extend(_check_cog_stats(key, files))
         defects.extend(_check_overviews(key, files))
@@ -112,8 +135,6 @@ def _check_length(key: str, files: AssetFiles) -> list[DataDefect]:
     """
     try:
         src = files.raster()
-        if src.driver != "GTiff":
-            return []  # not a TIFF: cog_validate reports it
     except Exception:  # unreadable raster: the COG check owns reporting it
         return []
     try:
@@ -530,10 +551,6 @@ def check_base_pixels(
         levels = len(src.overviews(1))
     except Exception:  # unreadable raster: the COG check owns reporting it
         return []
-    if src.driver != "GTiff":
-        return []  # cog_validate reports it, and a VRT could read files outside the catalog
-    # A mask beside the file is no part of it, and it hides the pixels of the file.
-    sidecar = any(name.endswith(".msk") for name in src.files)
     if _block_bytes(src) > _MAX_BLOCK_BYTES:
         reason = f"was not checked for lost pixels, because of {_TOO_LARGE}"
         return [DataDefect(DAT_RASTER_BASE, Severity.INFO, f"asset '{key}' {reason}", key)]
@@ -542,7 +559,7 @@ def check_base_pixels(
         try:
             for band, pixels in enumerate(base, 1):
                 check_ended()
-                pixels.add(src.read(band, window=window, masked=not sidecar))
+                pixels.add(src.read(band, window=window, masked=True))
         except RasterioError as exc:
             where = f"column {window.col_off}, row {window.row_off}"
             # The network can fail a remote read, so only a local one proves the fault.
@@ -740,7 +757,7 @@ def check_display(
     if not (overview or scene):
         return []
     try:
-        with rasterio.Env(GDAL_PAM_ENABLED="NO"):
+        with rasterio.Env(**ALONE):
             src = files.raster()
             count, dtypes = src.count, sorted(set(src.dtypes))
             alpha = count == _RGBA_BANDS and src.colorinterp[3] == ColorInterp.alpha
@@ -772,7 +789,7 @@ def check_display(
 
 def geo_from_raster(files: AssetFiles) -> Geo | None:
     # The dataset the COG checks share, read with PAM off as they read it.
-    with rasterio.Env(GDAL_PAM_ENABLED="NO"):
+    with rasterio.Env(**ALONE):
         src = files.raster()
         bounds = src.bounds
         crs = CRS.from_wkt(src.crs.to_wkt()) if src.crs else None

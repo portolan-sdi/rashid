@@ -68,17 +68,18 @@ def bundled_schema(schema_uri: str) -> dict[str, Any] | None:
     return _bundled_schemas().get(schema_uri.rstrip("#"))
 
 
-def validator_from_schema(schema: dict[str, Any]) -> Validator:
+def validator_from_schema(schema: dict[str, Any], *, allow_network: bool = False) -> Validator:
     """Build the ``jsonschema``-backed Portolan profile validator from any schema dict.
 
-    Draft-07 is pinned because the published schema declares it; ``jsonschema`` imports lazily.
+    Draft-07 is what the published schema declares. ``allow_network`` lets it fetch a ``$ref``.
     """
     from jsonschema import Draft7Validator
+    from referencing import Registry
 
     from rashid_core._jsonschema import compile_rust, screened, specifications_rust_registry
 
     return screened(
-        Draft7Validator(schema),
+        Draft7Validator(schema) if allow_network else Draft7Validator(schema, registry=Registry()),
         compile_rust(schema, specifications_rust_registry(), draft7=True),
     )
 
@@ -94,7 +95,7 @@ def default_validator(
     if schema is not None:
         return validator_from_schema(schema)
     if allow_network:
-        return validator_from_schema(fetch_schema(schema_uri))
+        return validator_from_schema(fetch_schema(schema_uri), allow_network=True)
     raise LookupError(
         f"no bundled schema for {schema_uri}; this build carries "
         f"{', '.join(bundled_schema_versions())} (pass allow_network=True to fetch)"
@@ -142,11 +143,26 @@ def validate_schema(
     def factory() -> Validator:
         local_schema = (schema_map or {}).get(uri.rstrip("#"))
         if local_schema is not None:
-            mapped_validator = validator_from_schema(local_schema)
+            from referencing.exceptions import (
+                InvalidAnchor,
+                NoSuchAnchor,
+                PointerToNowhere,
+                Unresolvable,
+            )
+
+            mapped_validator = validator_from_schema(local_schema, allow_network=allow_network)
 
             def mapped(data: dict[str, Any]) -> list[SchemaError]:
                 used.add(uri.rstrip("#"))
-                return mapped_validator(data)
+                try:
+                    return mapped_validator(data)
+                except Unresolvable as exc:
+                    # The cause tells a document that is not there from a part that it lacks.
+                    lacks = (PointerToNowhere, NoSuchAnchor, InvalidAnchor)
+                    if allow_network or isinstance(exc.__cause__, lacks):
+                        raise
+                    reason = f"the schema has no {exc.ref}; only schema_allow_network fetches it"
+                    raise LookupError(reason) from exc
 
             return mapped
         return default_validator(uri, allow_network=allow_network)

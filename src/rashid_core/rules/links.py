@@ -7,7 +7,6 @@ from functools import cache, partial
 from typing import Any
 
 from rashid_core._href import is_absolute_href, is_iri_reference, names_directory, shown_url
-from rashid_core._media import is_data_link
 from rashid_core._stac import (
     STRUCTURAL_RELS,
     assets_of,
@@ -16,7 +15,9 @@ from rashid_core._stac import (
     sidecar_link_gaps,
 )
 from rashid_core.catalog import (
+    EMPTY_IN_GIT,
     UNREADABLE,
+    Absence,
     CatalogGraph,
     Node,
     expected_links,
@@ -315,15 +316,18 @@ class LinkResolutionRule(Rule):
     ) -> Iterable[Finding]:
         """A relative link outside the tree structure names a file that is present."""
         href, rel = link.get("href"), link.get("rel")
+        absence = None
         if not isinstance(href, str) or not isinstance(rel, str) or not is_iri_reference(href):
             return
         if graph.lacks_target(node, href):
-            # A crawl mirror has STAC files only, and git-backed catalogs keep large data out of git.
             path = graph.local_path(node, href)
-            data = path is not None and is_data_link(link, path) and rel not in _VERSION_RELS
+            # A version link names a STAC object, which git has to hold.
+            absence = graph.absences.get(path) if path is not None else None
+            unexplained = (None, Absence.MISSING, Absence.EMPTY)
+            explained = absence not in unexplained and rel not in _VERSION_RELS
             # The crawl asks for a path once, so another query can have another answer.
             unknown = graph.base_url is not None and (path not in graph.absent or "?" in href)
-            if data or unknown or index in sidecar_gaps(rel):
+            if explained or unknown or index in sidecar_gaps(rel):
                 return
         else:
             target = graph.resolve_link(node, href)
@@ -334,9 +338,14 @@ class LinkResolutionRule(Rule):
             if readable or rel in _VERSION_RELS:
                 return  # PTL-GEN-001 and PTL-VER-001 report the others.
         message, hint = _unresolved_message(node, graph, rel, href)
-        pointer = json_pointer("links", index, "href")
+        empty = absence is Absence.EMPTY
         yield self.finding(
-            node, message, json_pointer=pointer, fix_hint=hint, actual=shown_url(href)
+            node,
+            f"{message}; {EMPTY_IN_GIT}" if empty else message,
+            severity=Severity.WARNING if empty else None,
+            json_pointer=json_pointer("links", index, "href"),
+            fix_hint=hint,
+            actual=shown_url(href),
         )
 
     def check(self, node: Node, graph: CatalogGraph) -> Iterable[Finding]:

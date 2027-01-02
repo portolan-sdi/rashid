@@ -132,6 +132,15 @@ def thumbnail_asset() -> dict[str, Any]:
     }
 
 
+def keep_data_out_of_git(root: Path) -> None:
+    """Make ``root`` a git repository that ignores data files, as the catalog template does."""
+    for name in ("objects", "refs"):
+        (root / ".git" / name).mkdir(parents=True, exist_ok=True)
+    (root / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    patterns = "*.parquet\n*.pmtiles\n*.tif\n*.tiff\n*.zarr/\n*.png\n*.xml\n"
+    (root / ".gitignore").write_text(patterns, encoding="utf-8")
+
+
 class ItemBuilder:
     def __init__(self, item_id: str, depth: int, collection_id: str, **overrides: Any):
         self.item_id = item_id
@@ -237,6 +246,7 @@ class CatalogBuilder:
         **overrides: Any,
     ):
         self.root = root
+        self.in_git = depth == 0  # the builder writes no data files
         self.self_base = self_base  # the URL prefix that an absolute self link names
         self.catalog_id = catalog_id
         self.title = title
@@ -316,6 +326,8 @@ class CatalogBuilder:
         (self.root / "catalog.json").write_text(
             json.dumps(self.build(), indent=2), encoding="utf-8"
         )
+        if self.in_git:
+            keep_data_out_of_git(self.root)
         (self.root / "AGENTS.md").write_text(_AGENTS_MD, encoding="utf-8")
         (self.root / "README.md").write_text(_README_MD, encoding="utf-8")
         for collection in self.collections:

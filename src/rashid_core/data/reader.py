@@ -135,7 +135,7 @@ class LocalOnlyReader:
     def count_unread(self) -> tuple[int, int]:
         """The remote assets and the bucket globs that this reader leaves unread, with no request."""
         assets = globs = 0
-        for node in self._graph.iter("collection", "item"):
+        for node in self._graph.checked("collection", "item"):
             glob = node.data.get("partition:glob")
             globs += isinstance(glob, str) and bucket_glob(glob) is not None
             for _pointer, _key, asset in assets_of(node):
