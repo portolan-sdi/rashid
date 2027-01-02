@@ -22,7 +22,8 @@ from rashid_core.catalog import CatalogGraph, Node
 from rashid_core.data._results import DataDefect
 from rashid_core.data.formats._files import AssetFiles
 from rashid_core.data.formats.geoparquet import _native_geo_columns, geo_metadata
-from rashid_core.ids import DAT_COLUMN_SCHEMA
+from rashid_core.data.storage import expected_format
+from rashid_core.ids import DAT_COLUMN_CLASH, DAT_COLUMN_SCHEMA
 from rashid_core.model import Severity, json_pointer
 
 # Columns one finding names before it counts the rest.
@@ -206,6 +207,25 @@ class DeclaredColumns:
                 found += _wrong_types(shared, columns)
         return found + (_wrong_geometry(shared, geometry) if complete else [])
 
+    def clashes(self) -> list[DataDefect]:
+        """The columns that hold text in one table and numbers in another, or differ as much."""
+        tables: dict[str, dict[str, str]] = {}
+        for pointer, key, asset in assets_of(self.node):
+            if (file := self._files.get(key)) is not None:
+                tables[key] = file.types
+            elif _holds_the_data(asset) and expected_format(str(asset.get("type"))) == "parquet":
+                tables[key] = _Declaration(asset, "", key, pointer).columns  # the file is not read
+        holders: dict[str, dict[str, list[str]]] = {}
+        for key, types in tables.items():
+            for name, ctype in types.items():
+                if _kinds(ctype):
+                    holders.setdefault(name, {}).setdefault(ctype, []).append(key)
+        return [
+            _clash(name, types, self.node.kind)
+            for name, types in holders.items()
+            if len(frozenset().union(*map(_kinds, types))) > 1
+        ]
+
     def _path_keys(self) -> set[str]:
         """The partition keys that a file can leave to its path: an item can be one partition."""
         hrefs = [str(asset.get("href", "")) for _pointer, _key, asset in assets_of(self.node)]
@@ -249,6 +269,29 @@ def partition_columns(node: Node, parquet: Any, name: str) -> list[DataDefect]:
         found += _absent(shared, [file], in_path=in_path)
         found += _left_out(shared, [file], in_path=in_path) + _wrong_types(shared, [file])
     return found
+
+
+def _kinds(ctype: str) -> frozenset[str]:
+    """The families of a type, with all numbers in one: a cast between those is seldom needed."""
+    return frozenset(
+        "number" if family in {"integer", "real"} else family for family in column_families(ctype)
+    )
+
+
+def _clash(name: str, types: dict[str, list[str]], where: str) -> DataDefect:
+    """One info for a column name, with the assets of each type."""
+    shown = []
+    for ctype, keys in types.items():
+        more = f", and {len(keys) - _SHOWN} more" if len(keys) > _SHOWN else ""
+        shown.append(f"{ctype} in {', '.join(map(repr, keys[:_SHOWN]))}{more}")
+    return DataDefect(
+        DAT_COLUMN_CLASH,
+        Severity.INFO,
+        f"column '{name}' has different types in the tables of this {where}: {'; '.join(shown)}."
+        " A join or a union on it may need a cast",
+        "",
+        json_pointer=json_pointer("assets"),
+    )
 
 
 def _partition_keys(node: Node) -> set[str]:

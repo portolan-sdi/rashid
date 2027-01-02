@@ -132,6 +132,7 @@ def check_node(
             if actual is not None:
                 bounds.append(actual)
     results.extend(columns.defects())
+    results.extend(columns.clashes())
     results.extend(check_collection_extent(node, bounds, complete=extent_complete))
     return results.build()
 

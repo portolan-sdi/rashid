@@ -374,6 +374,15 @@ def _stale_column(root: Path) -> ValidationOptions:
     return _LEAN
 
 
+@breaks(ids.DAT_COLUMN_CLASH)
+def _text_in_a_second_table(root: Path) -> ValidationOptions:
+    document = _vector(root)
+    table = _asset("./names.parquet", PARQUET_MEDIA_TYPE)
+    mutate_json(document, lambda d: d["assets"].__setitem__("names", table))
+    pq.write_table(pa.table({"value": ["one"]}), document.parent / "names.parquet")
+    return _LEAN
+
+
 @breaks(ids.DAT_OVERVIEW_FORMAT)
 def _single_band_overview(root: Path) -> ValidationOptions:
     directory = collection_of(root, "raster")

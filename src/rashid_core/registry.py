@@ -548,6 +548,13 @@ _PASS_CHECKS: tuple[CheckInfo, ...] = (
         stage="data",
     ),
     CheckInfo(
+        ids.DAT_COLUMN_CLASH,
+        "a column name has one kind of type in all the tables of a collection",
+        Severity.INFO,
+        ("PORTO-FMT-048",),
+        stage="data",
+    ),
+    CheckInfo(
         ids.MIR_LAYOUT,
         "an item mirror stores the item fields in the stac-geoparquet columns",
         Severity.WARNING,
