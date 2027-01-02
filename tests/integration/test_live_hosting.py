@@ -510,6 +510,23 @@ def test_a_denied_file_does_not_end_the_search_for_a_readable_one(host: HttpsSer
     assert rules == {LIV_UNAVAILABLE, LIV_CORS_ORIGIN, LIV_NOT_SERVED}
 
 
+def test_a_denial_is_the_redirect_targets_own(host: HttpsServer) -> None:
+    with serving() as private:
+        for name in ("x", "y"):
+            host.routes[f"/{name}"] = _moved(private.url(name), **_POLICY)
+            private.routes[f"/{name}"] = Route(status=403)
+        host.routes["/z"] = Route(status=403)
+
+        findings = _check(*(host.url(name) for name in "xyz"))
+
+    messages = sorted(f.message for f in findings if "denied access with 403" in f.message)
+    hosts = [(href_host(private.base), 2), (href_host(host.base), 1)]
+    assert len(messages) == 2
+    for name, count in hosts:
+        (message,) = [m for m in messages if m.startswith(f"host '{name}'")]
+        assert f"to {count} file(s)" in message
+
+
 # --- a preflight that gets no answer -------------------------------------------------
 
 
@@ -566,3 +583,18 @@ def test_a_file_that_is_busy_once_is_served_also_on_a_host_with_a_dead_redirect(
     prober = _BusyOnce()
     assert prober.head(host.url("moved")).failed is not None
     assert prober.head(host.url("y")).status == 200
+
+
+def test_a_denied_file_is_named_with_the_roles_of_each_asset(
+    host: HttpsServer, catalog: CatalogBuilder
+) -> None:
+    host.routes["/x"] = Route(status=403)
+    shared = {"href": host.url("x"), "type": "image/png"}
+    assets = {role: {**shared, "roles": [role]} for role in ("data", "thumbnail")}
+    catalog.collection("roads", assets=assets)
+
+    findings = validate_live(CatalogGraph.load(catalog.write()), base_url=host.base)
+
+    (denied,) = [f for f in findings if "denied access" in f.message]
+    assert "to 1 file(s)" in denied.message
+    assert "asset 'data', role data; asset 'thumbnail', role thumbnail" in denied.message

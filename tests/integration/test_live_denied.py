@@ -54,6 +54,27 @@ def test_denied_probes_are_inaccessible(
     assert all(f["severity"] == "warning" and str(status) in f["message"] for f in warnings)
 
 
+def test_one_host_and_status_gives_one_warning(
+    catalog: CatalogBuilder, https_server: HttpsServer
+) -> None:
+    """The warning counts every file, names the first ones, and hides the query of each URL."""
+    names = [f"p{index:02}.bin?sig=secret" for index in range(12)]
+    for name in names:
+        https_server.routes[f"/{name}"] = Route(status=403)
+    asset = {"type": "application/vnd.apache.parquet", "roles": ["data", "overview"]}
+    assets = {name[:3]: {**asset, "href": https_server.url(name)} for name in names}
+    catalog.collection("roads", assets=assets)
+
+    report = _check(catalog.write(), "--no-data", "--live")
+
+    (finding,) = [f for f in report["findings"] if "denied access" in f["message"]]
+    assert "to 12 file(s)" in finding["message"]
+    assert "p00.bin (asset 'p00', role data, role overview)" in finding["message"]
+    assert "p09.bin" in finding["message"]
+    assert finding["message"].endswith(", and 2 more; the answer to the ranged GET was not checked")
+    assert "secret" not in finding["message"]
+
+
 def test_denied_get_still_checks_preflight(
     catalog: CatalogBuilder, https_server: HttpsServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:

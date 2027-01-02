@@ -2080,7 +2080,9 @@ def test_a_range_refusal_falls_once_another_file_serves_a_range(
     gets = {first: 503} if status == 206 else {first: 503, second: status}
     findings = validate_live(graph, _Drops({}, gets=gets))
     refusal = [LIV_RANGE] if status == 403 else []  # a denied GET does not settle it
-    assert _ids(findings) == [LIV_UNAVAILABLE, *host_rules, LIV_UNAVAILABLE, *refusal]
+    assert sorted(_ids(findings)) == sorted(
+        [LIV_UNAVAILABLE, *host_rules, LIV_UNAVAILABLE, *refusal]
+    )
 
 
 def test_a_failed_head_of_another_asset_keeps_the_range_refusal(catalog: CatalogBuilder) -> None:

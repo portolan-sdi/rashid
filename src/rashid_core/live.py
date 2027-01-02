@@ -10,7 +10,7 @@ import re
 from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from http import HTTPStatus
 from itertools import chain, islice
 from typing import Any, NamedTuple, Protocol
@@ -37,6 +37,7 @@ from rashid_core._stac import (
     indexed_links_of,
     is_source_asset,
     read_target,
+    roles_of,
 )
 from rashid_core.catalog import CatalogGraph, Kind, Node
 from rashid_core.ids import (
@@ -197,6 +198,7 @@ class _Target:
     partial_read: bool  # range rules bind only these (PORTO-CORE-043, PORTO-CORE-045)
     pointer: str  # the href that names the file
     subject: str  # how a message names it
+    roles: tuple[str, ...] = ()
     # False when no publish base tells the catalog's own hosts from upstream
     # ones (PORTO-CORE-073): the MUSTs may not bind this host, so it warns.
     owned: bool = True
@@ -404,6 +406,7 @@ def _targets_by_host(graph: CatalogGraph, base_url: str | None = None) -> dict[s
                 partial_read=is_partial_read_media_type(asset.get("type")),
                 pointer=json_pointer("assets", key, "href"),
                 subject=f"asset '{key}'",
+                roles=tuple(roles_of(asset)),
             )
     # A rel:pmtiles link that names no asset's URL is a partial-read file of its own.
     for node, index, href in _pmtiles_links(graph):
@@ -767,14 +770,6 @@ def _check_preflight(rep: _Target, response: ProbeResponse, at: str = "") -> lis
 
 
 def _check_head(target: _Target, response: ProbeResponse) -> list[Finding]:
-    if response.access_denied():
-        return [
-            _unavailable(
-                f"{target.subject}: HEAD {containment_href(target.url)} returned {response.status}; "
-                "asset inaccessible",
-                str(target.node.path),
-            )
-        ]
     pointer = json_pointer("assets", target.key) if target.key else target.pointer
     if not _store.is_success(response.status):
         return [
@@ -824,6 +819,39 @@ def _check_head(target: _Target, response: ProbeResponse) -> list[Finding]:
     return []
 
 
+@dataclass
+class _Denied:
+    """The files that one host refused with one status; ``ranged`` when it refused a host probe."""
+
+    targets: dict[str, list[_Target]] = field(default_factory=dict)  # by URL
+    ranged: bool = False
+
+
+def _declared_as(target: _Target) -> str:
+    """The asset or link that declares a file, and its roles."""
+    return ", ".join([target.subject, *(f"role {role}" for role in target.roles)])
+
+
+def _denied_findings(host: str, heads: _HeadCache) -> list[Finding]:
+    """One warning for each status with which ``host``, or its redirect target, refused files."""
+    findings = []
+    for (status, by), denied in sorted(heads.denied.get(host, {}).items()):
+        targets = list(denied.targets.values())
+        shown = [
+            f"{containment_href(same_url[0].url)} ({'; '.join(map(_declared_as, same_url[:_SHOWN]))})"
+            for same_url in targets[:_SHOWN]
+        ]
+        more = f", and {len(targets) - _SHOWN} more" if len(targets) > _SHOWN else ""
+        skipped = "; the answer to the ranged GET was not checked" if denied.ranged else ""
+        behind = "" if by == host else f", to which '{host}' redirects,"
+        message = (
+            f"host '{by}'{behind} denied access with {status} to {len(targets)} file(s), so some of"
+            f" their checks did not run: {', '.join(shown)}{more}{skipped}"
+        )
+        findings.append(_unavailable(message, str(targets[0][0].node.path)))
+    return findings
+
+
 class _HeadCache:
     """One HEAD per distinct URL, shared by the asset and link checks; a dead host stays dead.
 
@@ -836,6 +864,16 @@ class _HeadCache:
         self._known: dict[str, int] = {canonical_url(u): s for u, s in (known or {}).items()}
         self.failed: dict[str, Exception] = {}  # host -> the first transport error
         self._errors: dict[str, Exception] = {}  # url -> its prefetch's transport error
+        self.denied: dict[str, dict[tuple[int, str], _Denied]] = {}  # host -> (status, who said it)
+
+    def deny(self, target: _Target, answer: ProbeResponse, *, ranged: bool = False) -> None:
+        """Record a file that the host refused to show to a HEAD, or to a ``ranged`` GET."""
+        key = (answer.status, href_host(answer.url or target.url))
+        denied = self.denied.setdefault(href_host(target.url), {}).setdefault(key, _Denied())
+        same_url = denied.targets.setdefault(target.url, [])
+        if all(known is not target for known in same_url):
+            same_url.append(target)
+        denied.ranged = denied.ranged or ranged
 
     def prefetch(self, host: str, urls: list[str]) -> None:
         """HEAD ``urls``, all on ``host``, in parallel, ahead of the checks that read them.
@@ -945,8 +983,10 @@ def _check_heads(
             )
             break
         unanswered = _unanswered(target, response, "HEAD")
-        if unanswered is None:
-            if target.partial_read or response.access_denied():
+        if response.access_denied():
+            heads.deny(target, response)
+        elif unanswered is None:
+            if target.partial_read:
                 findings.extend(_check_head(target, response))
         elif (
             reported is None
@@ -1004,13 +1044,8 @@ def _check_server(
     """The host-level range and CORS checks, read off ``rep``'s probes."""
     ranged = probed.ranged
     if ranged.access_denied():
-        findings = [
-            _unavailable(
-                f"range and CORS probes for {containment_href(rep.url)} returned {ranged.status}; asset inaccessible",
-                str(rep.node.path),
-            )
-        ]
-        findings.extend(_check_reads(rep, ranged.redirects))
+        heads.deny(rep, ranged, ranged=True)
+        findings = _check_reads(rep, ranged.redirects)
     else:
         findings = _check_range(rep, ranged) if rep.partial_read else []
         cors = _check_cors(rep, ranged)
@@ -1042,7 +1077,7 @@ def _check_host(
     if not probed.unanswered:
         findings = _check_server(first, probed, prober, heads)
         findings.extend(_check_heads(host, targets, heads))
-        return findings
+        return findings + _denied_findings(host, heads)
     head_findings = _check_heads(
         host, targets, heads, reported=(first, probed.unanswered[0], probed.ranged.failed)
     )
@@ -1056,7 +1091,7 @@ def _check_host(
         findings.extend(
             _check_stand_ins(first, probed.ranged, (candidates, whole), prober=prober, heads=heads)
         )
-    return findings + head_findings
+    return findings + head_findings + _denied_findings(host, heads)
 
 
 def _check_stand_ins(
@@ -1211,7 +1246,8 @@ def _check_metadata_host(
         if isinstance(probed, Finding):
             return [*findings, probed]
         if not probed.unanswered:
-            return findings + _check_server(rep, probed, prober, heads)
+            findings.extend(_check_server(rep, probed, prober, heads))
+            return findings + _denied_findings(host, heads)
         findings.extend(probed.unanswered)
     if findings:
         skipped = f"the GET of every document tried {_NO_ANSWER}"

@@ -108,9 +108,9 @@ def _expected_rule(served: _Served) -> str | None:
     """The one check that reports the asset itself, read off its status alone where that settles it."""
     if served.status in _MISSING:
         return LIV_NOT_SERVED
-    if served.status in (*_BUSY, *_DENIED):
+    if served.status in _BUSY:
         return LIV_UNAVAILABLE
-    if not served.partial_read:
+    if served.status in _DENIED or not served.partial_read:  # the host reports a denial once
         return None
     sized = served.length is not None and served.declared in (None, served.length)
     return None if served.status == 200 and sized else LIV_HEAD_LENGTH
@@ -165,6 +165,12 @@ def test_each_asset_is_judged_by_its_status_first(assets: list[_Served], *, base
     asset_rules = {LIV_UNAVAILABLE, LIV_HEAD_LENGTH, LIV_NOT_SERVED}
     hosted = [f.rule_id for f in warned if f.rule_id not in asset_rules]
     assert hosted == ([LIV_RANGE] if _range_fails(assets) else [])
+    for status in _DENIED:
+        names = [f"(asset 'a{i}', role data)" for i, s in enumerate(assets) if s.status == status]
+        denials = [f.message for f in warned if f"denied access with {status}" in f.message]
+        assert len(denials) == min(1, len(names))
+        assert all(f"to {len(names)} file(s)" in message for message in denials)
+        assert all(name in message for message in denials for name in names)
     for index, served in enumerate(assets):
         own = [f for f in warned if f.message.startswith(f"asset 'a{index}'")]
         rule = _expected_rule(served)
