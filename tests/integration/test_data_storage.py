@@ -953,7 +953,7 @@ class _FakeLogicalType:
 
 class _FakeSchemaColumn:
     def __init__(self, name: str, payload: str | None) -> None:
-        self.name = name
+        self.name = self.path = name
         self.logical_type = _FakeLogicalType(payload) if payload is not None else None
 
 

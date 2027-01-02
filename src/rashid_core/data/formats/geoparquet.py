@@ -126,11 +126,11 @@ def _check_structure(
         )
     if not isinstance(geo, dict):
         return  # plain Parquet
-    if native and not _describes_primary(parquet, geo):
-        # The key describes no geometry of this file, as in a file with no key.
+    replaced = bool(native) and not _describes_primary(parquet, geo)
+    if replaced:
         # PORTO-FMT-008 recommends a covering beside native statistics for GeoParquet 2.x only.
         has_geo_key = str(geo.get("version")).startswith("2.")
-        geo = {"primary_column": _native_primary(parquet, geo)}
+        geo = _native_geo(parquet, geo)
     meta = parquet.metadata
     row_counts = [meta.row_group(i).num_rows for i in range(meta.num_row_groups)]
     if any(n > _MAX_ROW_GROUP_ROWS for n in row_counts):
@@ -148,7 +148,8 @@ def _check_structure(
         key, parquet, geo, recommend_covering=has_geo_key, subject=subject
     )
     defects.extend(stat_defects)
-    files.row_boxes = bboxes
+    # A covering can hide a row that crosses the antimeridian, and the native extent cannot tell.
+    files.row_boxes = None if replaced and _declares_covering(geo) else bboxes
     defects.extend(_stated_extent_defects(key, parquet, geo, files.row_boxes, subject=subject))
     if rows:
         defects.extend(_order_defects(key, parquet, geo, bboxes, subject=subject))
@@ -248,6 +249,22 @@ def _native_primary(parquet: Any, geo: dict[str, Any]) -> str | None:
     return declared if declared in _native_geo_columns(parquet) else _native_geometry(parquet)
 
 
+def _native_geo(parquet: Any, geo: dict[str, Any]) -> dict[str, Any]:
+    """The key for a native file whose own key does not describe the primary geometry.
+
+    An entry can still give the covering of its column. The native statistics come before it.
+    """
+    primary, columns = _native_primary(parquet, geo), geo.get("columns")
+    described = dict(columns) if isinstance(columns, dict) else {}
+    found = {"primary_column": primary, "columns": described}
+    entry = described.pop(primary, None)
+    if isinstance(entry, dict) and _native_bboxes(parquet, found) is None:
+        described[primary] = {"covering": entry.get("covering")}
+        if not _covering_bboxes(parquet, found):
+            del described[primary]
+    return found
+
+
 def _native_geo_columns(parquet: Any) -> list[str]:
     """Columns whose Parquet logical type is ``GEOMETRY`` or ``GEOGRAPHY``.
 
@@ -267,7 +284,7 @@ def _native_geo_columns(parquet: Any) -> list[str]:
         except (ValueError, TypeError, AttributeError):
             continue
         if kind in ("Geometry", "Geography"):
-            names.append(column.name)
+            names.append(column.path)
     return names
 
 
@@ -292,7 +309,7 @@ def _native_crs(parquet: Any, name: str) -> str | None:
         return None
     for i in range(len(schema)):
         column = schema.column(i)
-        if column.name != name:
+        if column.path != name:
             continue
         logical = getattr(column, "logical_type", None)
         if logical is None:
@@ -633,8 +650,6 @@ def _rowgroup_stat_defects(
     """
     subject = subject or f"asset '{key}'"
     covering = _covering_bboxes(parquet, geo)
-    if covering is not None and covering[0]:
-        return covering, []
     boxes = covering or _native_bboxes(parquet, geo)
     if boxes is None:
         return None, [
@@ -650,15 +665,18 @@ def _rowgroup_stat_defects(
         name
         for name in _native_geo_columns(parquet)
         if name != geo.get("primary_column")
+        and not _covering_bboxes(parquet, {**geo, "primary_column": name})
         and _native_bboxes(parquet, {"primary_column": name}) is None
     ]
     if bare:
+        # pyarrow writes no statistics for GEOGRAPHY, and the covering alone can meet PORTO-FMT-007.
+        severity = Severity.ERROR if covering is None else Severity.WARNING
         return boxes, [
             DataDefect(
                 DAT_ROWGROUP_STATS,
-                Severity.ERROR,
+                severity,
                 f"{subject} has native geospatial column(s) {', '.join(bare)} without "
-                "GeospatialStatistics in every row group",
+                "a covering or GeospatialStatistics in every row group",
                 key,
             )
         ]
@@ -711,7 +729,7 @@ def _holds_no_geometry(parquet: Any, group: int, column: Any) -> bool:
     The footer does not say so, so this reads the chunk; only for a row group with no box.
     """
     try:
-        chunk = parquet.read_row_group(group, columns=[column]).column(column)
+        chunk = _column_of(parquet.read_row_group(group, columns=[column]), column)
         if pa.types.is_dictionary(chunk.type):
             chunk = chunk.cast(chunk.type.value_type)
         if _is_text(chunk):
@@ -722,6 +740,13 @@ def _holds_no_geometry(parquet: Any, group: int, column: Any) -> bool:
     except Exception:  # an unreadable chunk does not prove the statistics
         return False
     return bool(np.all(shapely.is_missing(geometries) | shapely.is_empty(geometries)))
+
+
+def _column_of(table: Any, path: str) -> Any:
+    """The column at ``path``, which joins the names of the structs around a nested one."""
+    while path not in table.column_names and any(pa.types.is_struct(f.type) for f in table.schema):
+        table = table.flatten()
+    return table.column(path)
 
 
 def _is_text(chunk: Any) -> bool:
@@ -1115,7 +1140,7 @@ def _geometry_row_bboxes(
     if not isinstance(primary, str):
         return None
     try:
-        column = parquet.read(columns=[primary]).column(0)
+        column = _column_of(parquet.read(columns=[primary]), primary)
         geometries = _wkb_geometries(column, on_invalid="ignore")
     except Exception:
         return None

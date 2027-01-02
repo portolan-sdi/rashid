@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import struct
 import tempfile
 from collections.abc import Sequence
 from contextlib import closing
@@ -263,17 +264,149 @@ def test_one_row_group_without_statistics_makes_a_covering_unusable(tmp_path: Pa
         assert geoparquet._covering_bboxes(partial, geo) is None
 
 
-def test_an_empty_covering_does_not_excuse_a_second_geometry_column(tmp_path: Path) -> None:
+def _native(values: list[bytes]) -> Any:
+    return pa.ExtensionArray.from_storage(
+        assets._wkb_geometry_type(), pa.array(values, pa.binary())
+    )
+
+
+@pytest.mark.parametrize("first", [None, _REAL])
+def test_a_second_geometry_column_without_statistics_beside_a_covering_gets_a_warning(
+    tmp_path: Path, first: bytes | None
+) -> None:
     path = tmp_path / "a.parquet"
-    _write_covering(path, pa.array([None] * 3, pa.binary()), [None] * 3)
-    other = pa.ExtensionArray.from_storage(
-        assets._wkb_geometry_type(), pa.array([_REAL] * 3, pa.binary())
-    )
-    table = pq.read_table(path).append_column("other", other)
-    pq.write_table(
-        table, path, write_statistics=["bbox.xmin", "bbox.ymin", "bbox.xmax", "bbox.ymax"]
-    )
+    _write_covering(path, pa.array([first] * 3, pa.binary()), [None if first is None else 4.5] * 3)
+    assert ("PTL-DAT-007", "error") not in _findings(path)
+    other = _native([_REAL] * 3)
+    own = pa.array([dict.fromkeys(("xmin", "ymin", "xmax", "ymax"), 4.5)] * 3)
+    table = pq.read_table(path).append_column("other", other).append_column("box", own)
+    leaves = ["bbox.xmin", "bbox.ymin", "bbox.xmax", "bbox.ymax"]
+    for statistics, count in ((leaves, 1), (True, 0)):
+        pq.write_table(table, path, write_statistics=statistics)
+        assert ("PTL-DAT-007", "error") not in _findings(path)
+        assert _findings(path).count(("PTL-DAT-007", "warning")) == count
+    named = {corner: ["box", corner] for corner in ("xmin", "ymin", "xmax", "ymax")}
+    entry = {"encoding": "WKB", "geometry_types": [], "covering": {"bbox": named}}
+    assets.edit_geo(path, lambda geo: geo["columns"].update(other=entry))
+    table = pq.read_table(path)
+    for statistics, count in ((leaves, 1), ([*leaves, *(f"box.{c}" for c in named)], 0)):
+        pq.write_table(table, path, write_statistics=statistics)
+        assert _findings(path).count(("PTL-DAT-007", "warning")) == count
+
+
+def test_a_nested_native_column_is_found_by_its_path(tmp_path: Path) -> None:
+    path = tmp_path / "a.parquet"
+    _write_covering(path, pa.array([_REAL] * 3, pa.binary()), [4.5] * 3)
+    native = _native([_REAL] * 3)
+    leaves = [f"bbox.{corner}" for corner in ("xmin", "ymin", "xmax", "ymax")]
+    original = pq.read_table(path)
+    for name in ("footprint", "geometry"):
+        details = pa.StructArray.from_arrays([native], names=[name])
+        table = original.append_column("details", details)
+        for statistics, count in ((True, 0), (leaves, 1)):
+            pq.write_table(table, path, write_statistics=statistics)
+            assert _findings(path).count(("PTL-DAT-007", "warning")) == count
+
+
+def test_a_second_geometry_column_without_statistics_is_an_error_without_a_covering(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "a.parquet"
+    table = pa.table({"geometry": _native([_REAL] * 3), "other": _native([_REAL] * 3)})
+    pq.write_table(table, path, write_statistics=["geometry"])
     assert ("PTL-DAT-007", "error") in _findings(path)
+
+
+@pytest.mark.parametrize("value", [None, _EMPTY[1], _REAL])
+def test_a_nested_native_column_can_hold_only_empty_geometries(
+    tmp_path: Path, value: bytes | None
+) -> None:
+    path = tmp_path / "a.parquet"
+    native = pa.array([value] * 3, pa.binary())
+    nested = pa.StructArray.from_arrays([native], names=["footprint"])
+    pq.write_table(pa.table({"details": pa.StructArray.from_arrays([nested], names=["a"])}), path)
+    with pq.ParquetFile(path) as parquet:
+        found = geoparquet._holds_no_geometry(parquet, 0, "details.a.footprint")
+    assert found is (value != _REAL)
+
+
+def test_a_second_column_keeps_its_covering_when_the_key_names_no_column(tmp_path: Path) -> None:
+    path = tmp_path / "a.parquet"
+    _write_covering(path, pa.array([_REAL] * 3, pa.binary()), [4.5] * 3)
+    native = _native([_REAL] * 3)
+    table = pq.read_table(path).append_column("first", native).append_column("other", native)
+    table = table.drop_columns(["geometry"]).rename_columns({"first": "geometry"})
+    table = table.replace_schema_metadata(pq.read_schema(path).metadata)
+    pq.write_table(table, path)
+    statistics = [f"bbox.{corner}" for corner in ("xmin", "ymin", "xmax", "ymax")]
+
+    def edit(geo: dict[str, Any]) -> None:
+        geo["columns"]["other"] = geo["columns"]["geometry"]
+        geo["primary_column"] = "absent"
+
+    assets.edit_geo(path, edit)
+    pq.write_table(pq.read_table(path), path, write_statistics=[*statistics, "geometry"])
+    assert "PTL-DAT-007" not in {rule for rule, _ in _findings(path)}
+
+
+@pytest.mark.parametrize("corner", [None, 4.5])
+def test_native_statistics_come_before_an_entry_that_is_not_the_primary_one(
+    tmp_path: Path, corner: float | None
+) -> None:
+    """Its covering would hide the unordered rows, and its null CRS would skip the extent."""
+    path = tmp_path / "a.parquet"
+    points = [struct.pack("<BIdd", 1, 1, x, y) for x, y in assets.interleaved_points(400)]
+    _write_covering(path, pa.array(points, pa.binary()), [corner] * 400)
+
+    def edit(geo: dict[str, Any]) -> None:
+        geo["columns"]["geometry"]["crs"] = None
+        geo["primary_column"] = "absent"
+
+    assets.edit_geo(path, edit)
+    table = pq.read_table(path)
+    column = table.schema.get_field_index("geometry")
+    pq.write_table(table.set_column(column, "geometry", _native(points)), path)
+    found = _findings(path)
+    assert ("PTL-DAT-006", "warning") in found
+    assert {rule for rule, _ in found} <= {"PTL-DAT-006", "PTL-DAT-007", "PTL-DAT-012"}
+
+
+def test_a_covering_that_is_not_of_the_primary_entry_gives_no_extent(tmp_path: Path) -> None:
+    """Its statistics can hide a row that crosses the antimeridian."""
+    path = tmp_path / "a.parquet"
+    points = [struct.pack("<BIdd", 1, 1, x, 0.5) for x in (179.5, 15.0)]
+    boxes = [(179.0, 0.0, -179.0, 1.0), (10.0, 0.0, 20.0, 1.0)]
+    assets.write_geoparquet(path, points=[(179.5, 0.5), (15.0, 0.5)], bboxes=boxes)
+    assets.edit_geo(path, lambda geo: geo.update(primary_column="absent"))
+    table = pq.read_table(path)
+    column = table.schema.get_field_index("geometry")
+    leaves = [f"bbox.{corner}" for corner in ("xmin", "ymin", "xmax", "ymax")]
+    table = table.set_column(column, "geometry", _native(points))
+    pq.write_table(table, path, write_statistics=leaves)
+    with AssetFiles(Locator(is_remote=False, source=str(path))) as files:
+        found = geoparquet.check_geoparquet("data", files)
+        spatial = geoparquet.geo_from_parquet(files)
+    assert "PTL-DAT-007" not in {d.rule_id for d in found if d.severity.value == "error"}
+    assert spatial is None or spatial.bbox is None
+
+
+def test_the_rows_of_a_nested_native_column_are_read(tmp_path: Path) -> None:
+    path = tmp_path / "a.parquet"
+    points = [struct.pack("<BIdd", 1, 1, x, y) for x, y in assets.interleaved_points(400)]
+    native = _native(points)
+    nested = pa.StructArray.from_arrays([native], names=["footprint"])
+    pq.write_table(pa.table({"details": nested}), path, row_group_size=100)
+    assert ("PTL-DAT-006", "warning") in _findings(path)
+
+
+def test_a_nested_native_column_keeps_its_crs() -> None:
+    logical = SimpleNamespace(to_json=lambda: '{"Type": "Geometry", "crs": "EPSG:3857"}')
+    column = SimpleNamespace(name="geometry", path="details.geometry", logical_type=logical)
+    schema = mock.MagicMock(column=lambda _index: column)
+    schema.__len__.return_value = 1
+    parquet = SimpleNamespace(metadata=SimpleNamespace(schema=schema))
+    (name,) = geoparquet._native_geo_columns(parquet)
+    assert geoparquet._native_crs(parquet, name) == "EPSG:3857"
 
 
 def test_a_dotted_column_name_is_not_a_nested_field(tmp_path: Path) -> None:
