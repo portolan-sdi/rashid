@@ -2151,12 +2151,17 @@ def _check_self_base(graph: CatalogGraph, base: str) -> list[Finding]:
                 fix_hint=f"set the root self link to {published}{root.path.name}",
             )
         ]
+    # A link to any file of a directory, or to the directory itself, names that directory.
+    places = {
+        location_key(_encoded_url(url))
+        for _, href in hosted
+        for url in (href, href.rpartition("/")[0])
+    }
+    if location_key(published) in places:
+        return []
     name = root.path.name
     claims = ((i, href.removesuffix(name)) for i, href in hosted if href.endswith(f"/{name}"))
-    index, claimed = next(claims, (0, base))  # a link to another file name gives no base
-    claimed_location = location_key(_encoded_url(claimed))
-    if claimed_location is not None and claimed_location == location_key(published):
-        return []
+    index, claimed = next(claims, hosted[0])
     return [
         Finding(
             rule_id=LIV_SELF_BASE,

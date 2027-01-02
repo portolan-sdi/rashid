@@ -1048,29 +1048,62 @@ def test_a_self_link_that_has_no_utf_8_form_is_a_mismatch(catalog: CatalogBuilde
     assert _ids(findings).count(LIV_SELF_BASE) == 1
 
 
-def test_the_self_base_finding_points_to_the_link_that_gives_the_base(
-    catalog: CatalogBuilder,
-) -> None:
+def _self_base_findings(catalog: CatalogBuilder, *hrefs: str) -> tuple[CatalogGraph, list[Any]]:
     root = catalog.write()
-    hrefs = ("https://old.example.org/", "https://old.example.org/catalog.json")
     links = [{"rel": "self", "href": href, "type": "application/json"} for href in hrefs]
     mutate_json(root / "catalog.json", lambda d: d["links"].extend(links))
     graph = CatalogGraph.load(root)
     findings = validate_live(graph, StatusProber(), base_url=_BASE)
-    (finding,) = [f for f in findings if f.rule_id == LIV_SELF_BASE]
+    return graph, [f for f in findings if f.rule_id == LIV_SELF_BASE]
+
+
+def test_the_self_base_finding_points_to_the_link_that_gives_the_base(
+    catalog: CatalogBuilder,
+) -> None:
+    hrefs = ("https://old.example.org/", "https://old.example.org/catalog.json")
+    graph, (finding,) = _self_base_findings(catalog, *hrefs)
     assert (
         finding.json_pointer
         == f"/links/{_link_index(graph, 'catalog.json', 'self', hrefs[1])}/href"
     )
 
 
-def test_an_absolute_self_link_with_another_file_name_is_present(catalog: CatalogBuilder) -> None:
-    """It gives no base to compare, and the rule asks only for an absolute link."""
-    root = catalog.write()
-    link = {"rel": "self", "href": f"{_BASE}/", "type": "application/json"}
-    mutate_json(root / "catalog.json", lambda d: d["links"].append(link))
-    findings = validate_live(CatalogGraph.load(root), StatusProber(), base_url=_BASE)
-    assert LIV_SELF_BASE not in _ids(findings)
+@pytest.mark.parametrize("href", [f"{_BASE}/", _BASE, f"{_BASE}/index.json", f"{_BASE}/?f=json"])
+def test_a_self_link_to_the_directory_of_the_base_is_quiet(
+    catalog: CatalogBuilder, href: str
+) -> None:
+    _graph, findings = _self_base_findings(catalog, href)
+    assert findings == []
+
+
+@pytest.mark.parametrize(
+    "href",
+    [
+        "https://old.example.org/cat/",
+        "https://old.example.org/cat",
+        "https://old.example.org",
+        "https://old.example.org/cat/index.json",
+        f"{_BASE}/other/",
+    ],
+)
+def test_a_self_link_to_another_directory_is_a_mismatch(catalog: CatalogBuilder, href: str) -> None:
+    graph, (finding,) = _self_base_findings(catalog, href)
+    assert finding.severity is Severity.WARNING
+    assert finding.json_pointer == f"/links/{_link_index(graph, 'catalog.json', 'self', href)}/href"
+    assert finding.message == (
+        f"root self link places the catalog under {href} but it is published under {_BASE}/"
+    )
+
+
+@pytest.mark.parametrize("right", [f"{_BASE}/", f"{_BASE}/catalog.json"])
+@pytest.mark.parametrize(
+    "wrong", ["https://old.example.org/", "https://old.example.org/catalog.json"]
+)
+def test_one_self_link_that_gives_the_base_is_enough_in_any_order(
+    catalog: CatalogBuilder, right: str, wrong: str
+) -> None:
+    for hrefs in ((right, wrong), (wrong, right)):
+        assert _self_base_findings(catalog, *hrefs)[1] == []
 
 
 def test_caller_base_wins_over_the_self_link(catalog: CatalogBuilder) -> None:
