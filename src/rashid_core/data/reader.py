@@ -179,7 +179,9 @@ class _HttpRangeFile(io.RawIOBase):
         else:
             data = _store.get_range(self._url, self._pos, end)
             if end >= self._size - PARQUET_TAIL:
-                self._tail = (self._pos, data)
+                # A long footer is read in two blocks, and only the first has the last bytes.
+                rest = tail[end - start :] if start <= end else b""
+                self._tail = (self._pos, data + rest)
         n = len(data)
         buffer[:n] = data
         self._pos += n

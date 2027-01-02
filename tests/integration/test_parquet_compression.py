@@ -19,8 +19,8 @@ import pyarrow.parquet as pq
 
 from rashid_core import _trace, validate
 from rashid_core._media import PARQUET_MEDIA_TYPE
-from rashid_core.data.formats._codecs import is_uncompressed
 from rashid_core.data.formats._files import AssetFiles
+from rashid_core.data.formats._footer import is_uncompressed
 from rashid_core.data.reader import Locator
 from rashid_core.ids import DAT_COMPRESSION, DAT_GEOPARQUET_VERSION
 from rashid_core.model import Finding, Severity
@@ -79,10 +79,11 @@ def test_one_compressed_column_is_enough(tmp_path: Path) -> None:
     assert _found(tmp_path) == []
 
 
-def _footer(meta: Any) -> bytes:
+def _footer(meta: Any) -> tuple[bytes, Any]:
+    """The footer without the magic bytes and the length, and what pyarrow reads from it."""
     stream = io.BytesIO()
     meta.write_metadata_file(stream)
-    return stream.getvalue()[4:-8]  # without the magic bytes and the length
+    return stream.getvalue()[4:-8], pq.read_metadata(stream)
 
 
 def test_a_codec_in_a_later_row_group_is_enough(tmp_path: Path) -> None:
@@ -92,10 +93,10 @@ def test_a_codec_in_a_later_row_group_is_enough(tmp_path: Path) -> None:
         pq.write_table(pa.table({"value": [1]}), path, compression=codec)
         footers.append(pq.read_metadata(path))
     merged, compressed = footers
-    assert is_uncompressed(_footer(merged))
+    assert is_uncompressed(*_footer(merged))
     merged.append_row_groups(compressed)
     assert merged.num_row_groups == 2
-    assert not is_uncompressed(_footer(merged))
+    assert not is_uncompressed(*_footer(merged))
 
 
 @pytest.mark.parametrize("groups", [0, 1])
@@ -154,9 +155,11 @@ def test_the_other_checks_of_the_file_still_run(tmp_path: Path) -> None:
     assert counts["parquet.opens"] == 1
 
 
-@pytest.mark.parametrize("columns", [1, 1500])
-def test_a_remote_footer_is_not_fetched_again(https_server: HttpsServer, columns: int) -> None:
-    """A footer longer than the first block that pyarrow reads has a request of its own."""
+@pytest.mark.parametrize(("columns", "requests"), [(1, 2), (1500, 3)])
+def test_a_remote_footer_is_not_fetched_again(
+    https_server: HttpsServer, columns: int, requests: int
+) -> None:
+    """One HEAD and one GET; a footer longer than the first block has a second GET."""
     stream = io.BytesIO()
     table = pa.table({f"column{i}": [1] for i in range(columns)})
     pq.write_table(table, stream, compression="none")
@@ -164,20 +167,18 @@ def test_a_remote_footer_is_not_fetched_again(https_server: HttpsServer, columns
     https_server.routes["/data.parquet"] = Route(body=data)
     located = Locator(is_remote=True, source=https_server.url("data.parquet"))
     with AssetFiles(located) as files:
-        files.parquet()
-        opened = len(https_server.seen)
         length = int.from_bytes(data[-8:-4], "little")
         assert files.footer() == data[-8 - length : -8]
-        assert len(https_server.seen) == opened
+        assert len(https_server.seen) == requests
 
 
 def test_a_replaced_path_does_not_change_the_footer(tmp_path: Path) -> None:
     path = tmp_path / "data.parquet"
     pq.write_table(pa.table({"v": [1]}), path, compression="none")
     with AssetFiles(Locator(is_remote=False, source=str(path))) as files:
-        files.parquet()
+        footer = files.footer()
         files.located = Locator(is_remote=False, source=str(tmp_path / "gone.parquet"))
-        assert is_uncompressed(files.footer())
+        assert files.footer() == footer
 
 
 def _set_codec(path: Path, codec: int) -> None:

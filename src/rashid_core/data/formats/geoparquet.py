@@ -18,8 +18,8 @@ from rashid_core._stac import has_table_columns, roles_of
 from rashid_core.catalog import Node
 from rashid_core.data._results import DataDefect
 from rashid_core.data.checks import has_data_asset, unchecked
-from rashid_core.data.formats._codecs import is_uncompressed
 from rashid_core.data.formats._files import NOT_READ, AssetFiles, error_text
+from rashid_core.data.formats._footer import UnsafeFooterError
 from rashid_core.data.formats.spatial import (
     BBOX_2D,
     BBOX_3D,
@@ -102,25 +102,32 @@ def check_geoparquet(
     return defects
 
 
+def _check_compression(key: str, files: AssetFiles, *, subject: str) -> list[DataDefect]:
+    if not files.uncompressed:
+        return []
+    return [
+        DataDefect(
+            DAT_COMPRESSION,
+            Severity.WARNING,
+            f"{subject} is not compressed: the codec of every column is UNCOMPRESSED",
+            key,
+            fix_hint="write the file again with a compression codec; the spec recommends zstd",
+        )
+    ]
+
+
 def _check_structure(
     key: str, files: AssetFiles, defects: list[DataDefect], *, subject: str, rows: bool
 ) -> None:
     try:
         parquet = files.parquet()
+    except UnsafeFooterError:
+        raise  # the file opens, so no other check reports it
     except Exception:  # unreadable Parquet: format/checksum checks own it
         return
 
     geo = geo_metadata(parquet)
-    if is_uncompressed(files.footer()):
-        defects.append(
-            DataDefect(
-                DAT_COMPRESSION,
-                Severity.WARNING,
-                f"{subject} is not compressed: the codec of every column is UNCOMPRESSED",
-                key,
-                fix_hint="write the file again with a compression codec; the spec recommends zstd",
-            )
-        )
+    defects.extend(_check_compression(key, files, subject=subject))
     if isinstance(geo, _MalformedGeo):
         defects.append(unreadable_spatial_metadata(key, geo.message, subject=subject))
         return

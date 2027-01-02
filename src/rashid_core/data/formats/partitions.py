@@ -12,15 +12,17 @@ from urllib.parse import quote
 
 from rashid_core import _store
 from rashid_core._href import bucket_glob, is_absolute_href, is_https_href, shown_text, split_href
-from rashid_core._stac import assets_of
+from rashid_core._stac import assets_of, is_source_asset
 from rashid_core.catalog import CatalogGraph, Node
 from rashid_core.data._results import DataDefect
 from rashid_core.data.checks import unchecked
 from rashid_core.data.formats import _files
 from rashid_core.data.formats._files import AssetFiles
+from rashid_core.data.formats._footer import UnsafeFooterError
 from rashid_core.data.formats.columns import partition_columns
 from rashid_core.data.formats.geoparquet import check_geoparquet, partitioned_vector_columns
 from rashid_core.data.reader import BUCKET_PROBE, AssetReader, Locator, check_ended
+from rashid_core.data.storage import expected_format
 from rashid_core.ids import DAT_ORDERING, DAT_PARTITION_SCHEMA, DAT_STORAGE_SCHEME, DAT_UNAVAILABLE
 from rashid_core.model import Severity, json_pointer
 
@@ -62,7 +64,7 @@ def check_partitions(
         return [], []
     already_read = _asset_paths(node, reader)
     sources = [
-        (match, Locator(is_remote=False, source=str(path)), str(path) in already_read)
+        (match, Locator(is_remote=False, source=str(path)), already_read.get(str(path)))
         for match, path in files
     ]
     collection, found = _read_partitions(node, sources, rows=None, reader=reader)
@@ -71,20 +73,21 @@ def check_partitions(
 
 def _read_partitions(
     node: Node,
-    sources: list[tuple[str, Locator, bool]],
+    sources: list[tuple[str, Locator, bool | None]],
     *,
     rows: set[str] | None,
     reader: AssetReader,
 ) -> tuple[list[DataDefect], list[DataDefect]]:
     """Collection-level findings and per-file findings for ``sources``.
 
-    A source is ``(name, locator, declared)``; ``rows`` limits ordering-check reads (None: all).
+    ``rows`` limits ordering-check reads (None: all).
     """
+    # The last item of a source is its value in `_asset_paths`, or None when no asset has the file.
     schemas: list[tuple[str, dict[str, str]]] = []
     found: list[DataDefect] = []
     documented: list[DataDefect] | None = None  # None until one file says whether it is vector
     declared_columns: list[DataDefect] | None = None
-    for match, located, declared in sources:
+    for match, located, checked in sources:
         check_ended(reader)
         try:
             with AssetFiles(located) as opened:
@@ -96,7 +99,7 @@ def _read_partitions(
                     declared_columns = partition_columns(node, parquet, match)
                 if documented is None:
                     documented = partitioned_vector_columns(node, parquet)
-                if not declared:
+                if checked is None:
                     found.extend(
                         check_geoparquet(
                             match,
@@ -106,6 +109,8 @@ def _read_partitions(
                         )
                     )
         except Exception as exc:  # one odd file must not hide the others' findings
+            if checked and isinstance(exc, UnsafeFooterError):
+                continue  # the asset's own checks report it
             found.append(unchecked(f"partition file '{match}'", match, shown_text(str(exc), match)))
     collection = (documented or []) + (declared_columns or [])
     return collection + _partition_schema_defects(schemas), found
@@ -195,8 +200,8 @@ def _check_sample(
                 f" files and the rows of {len(rows)}{stopped}",
             )
         )
-    sources = [
-        (key, Locator(is_remote=True, source=access.base + quote(key, safe="/"), size=size), False)
+    sources: list[tuple[str, Locator, bool | None]] = [
+        (key, Locator(is_remote=True, source=access.base + quote(key, safe="/"), size=size), None)
         for key, size in footers
     ]
     collection, found = _read_partitions(node, sources, rows=rows, reader=reader)
@@ -373,16 +378,22 @@ def _partition_schema_defects(schemas: list[tuple[str, dict[str, str]]]) -> list
     return defects
 
 
-def _asset_paths(node: Node, reader: AssetReader) -> set[str]:
-    """Local paths the per-asset loop already reads, so a wide glob does not fault a file twice."""
-    paths: set[str] = set()
+def _asset_paths(node: Node, reader: AssetReader) -> dict[str, bool]:
+    """Local paths the per-asset loop reads, so a wide glob does not fault a file twice.
+
+    The value says whether that loop runs the Parquet checks on the file.
+    """
+    paths: dict[str, bool] = {}
     for _pointer, _key, asset in assets_of(node):
         href = asset.get("href")
         if not isinstance(href, str) or not href:
             continue
         located = _located(node, href, reader)
         if located is not None and not located.is_remote:
-            paths.add(located.source)
+            media_type = asset.get("type")
+            parquet = isinstance(media_type, str) and expected_format(media_type) == "parquet"
+            checked = parquet and not is_source_asset(asset)
+            paths[located.source] = checked or paths.get(located.source, False)
     return paths
 
 

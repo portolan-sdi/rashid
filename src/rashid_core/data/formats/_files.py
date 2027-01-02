@@ -16,6 +16,7 @@ import rasterio
 
 from rashid_core import _store, _trace
 from rashid_core._href import shown_text
+from rashid_core.data.formats._footer import is_uncompressed
 from rashid_core.data.reader import PARQUET_TAIL, Locator
 
 
@@ -51,6 +52,7 @@ class AssetFiles:
         self.located = located
         # The row-group boxes that the GeoParquet check found; a group without them costs a read.
         self.row_boxes: Any = NOT_READ
+        self.uncompressed = False  # set by ``parquet``
         self._parquet: Any = None
         self._parquet_error: Exception | None = None
         self._handle: Any = None
@@ -64,6 +66,7 @@ class AssetFiles:
         if self._parquet is None:
             try:
                 self._handle, self._parquet = _parquet_file(self.located)
+                self.uncompressed = is_uncompressed(self.footer(), self._parquet.metadata)
             except Exception as exc:
                 self._parquet_error = exc
                 raise
@@ -71,7 +74,10 @@ class AssetFiles:
 
     def footer(self) -> bytes:
         """The Parquet footer. A remote handle holds it from the open, so it sends no request."""
-        length = self.parquet().metadata.serialized_size
+        self.parquet()
+        self._handle.seek(-PARQUET_TAIL, io.SEEK_END)
+        # ``serialized_size`` leaves out the signature of a file with encrypted columns.
+        length = int.from_bytes(self._handle.read(PARQUET_TAIL)[:4], "little")
         self._handle.seek(-PARQUET_TAIL - length, io.SEEK_END)
         return bytes(self._handle.read(length))
 

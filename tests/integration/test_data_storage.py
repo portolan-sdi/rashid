@@ -424,26 +424,32 @@ def test_unordered_rows_flag_dat_006(tmp_path: Path) -> None:
     assert "the largest boxes are row groups" in message
 
 
+@pytest.mark.parametrize("is_sorted", [True, False])
 def test_many_row_groups_use_only_footer_for_ordering(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, is_sorted: bool
 ) -> None:
     """At the floor the row-group boxes decide and no row is read (PORTO-FMT-050)."""
     path = tmp_path / "footer_only.parquet"
-    points = assets.hilbert_sorted(assets.scattered_points(6000))
+    points = assets.scattered_points(6000)
+    points = assets.hilbert_sorted(points) if is_sorted else points
     assets.write_geoparquet(path, points=points, row_group_size=100)
     parquet = pq.ParquetFile(path)
     assert parquet.metadata.num_row_groups == 60
+
+    reads: list[int] = []
 
     class _FooterOnlyParquet:
         metadata = parquet.metadata
         schema_arrow = parquet.schema_arrow
 
         def read(self, *_args: object, **_kwargs: object) -> None:
+            reads.append(1)
             raise AssertionError("PTL-DAT-006 read row data")
 
     monkeypatch.setattr(pq, "ParquetFile", lambda source: _FooterOnlyParquet())
 
-    assert _gpq(path) == []
+    assert [defect.rule_id for defect in _gpq(path)] == ([] if is_sorted else [DAT_ORDERING])
+    assert reads == []
 
 
 @pytest.mark.parametrize("groups", [8, 10, 13])
