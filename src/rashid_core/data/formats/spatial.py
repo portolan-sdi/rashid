@@ -5,12 +5,17 @@ from __future__ import annotations
 import math
 import re
 import struct
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import Any
 
 from pyproj import CRS, Transformer
 from pyproj.exceptions import ProjError
+from pyproj.network import (  # type: ignore[attr-defined]
+    is_network_enabled,
+    set_network_enabled,
+)
 
 from rashid_core._media import is_overview_asset
 from rashid_core._stac import is_integer, is_mirror_asset, roles_of
@@ -45,6 +50,17 @@ _POLE_LATITUDE = 90 - 1e-6
 
 # Longitude is a circle. Boxes are compared unrolled: east >= west, and east can pass 180.
 _TURN = 360.0
+
+
+@contextmanager
+def no_grid_downloads() -> Iterator[None]:
+    """Turn off the network of PROJ, in every thread."""
+    allowed = is_network_enabled()
+    set_network_enabled(active=False)
+    try:
+        yield
+    finally:
+        set_network_enabled(active=allowed)
 
 
 @dataclass(frozen=True)

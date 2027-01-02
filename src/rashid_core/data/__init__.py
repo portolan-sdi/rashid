@@ -8,6 +8,7 @@ from __future__ import annotations
 import threading
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from functools import partial
 
 from rashid_core import _trace
@@ -52,6 +53,18 @@ def default_validator(graph: CatalogGraph | None = None, *, deep_raster: bool = 
     from rashid_core.data.formats import checks
 
     return partial(checks.check_node, graph=graph, deep_raster=deep_raster)
+
+
+@contextmanager
+def no_grid_downloads() -> Iterator[None]:
+    """Keep PROJ from fetching datum grids, which ``PROJ_NETWORK=ON`` allows."""
+    try:
+        from rashid_core.data.formats import spatial
+    except ImportError:  # no geospatial stack, so no PROJ
+        yield
+        return
+    with spatial.no_grid_downloads():
+        yield
 
 
 def validate_data(

@@ -194,7 +194,7 @@ def test_a_collection_that_was_not_read_keeps_the_report(
     """The report says why, which an unknown id would hide."""
     root = _catalog(tmp_path / "c")
     (root / "roads" / "collection.json").write_text(text, encoding="utf-8")
-    options = ["--collection", "roads", "--json"]
+    options = ["--collection", "roads", "--offline", "--json"]
     result = CliRunner().invoke(main, ["check", str(root), *options])
     assert result.exit_code == 1
     found = [f for f in json.loads(result.output)["findings"] if f["severity"] == "error"]

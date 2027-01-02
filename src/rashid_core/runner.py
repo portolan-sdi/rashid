@@ -7,6 +7,7 @@ import difflib
 import logging
 import tempfile
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import nullcontext
 from itertools import chain
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -26,6 +27,7 @@ from rashid_core._not_checked import (
     collections_not_read,
     disabled_rules,
     files_not_read,
+    schemas_not_fetched,
     schemas_not_used,
 )
 from rashid_core._profile import declared_schema_uris
@@ -33,7 +35,7 @@ from rashid_core.catalog import ROOT_CATALOG, UNREADABLE, CatalogGraph
 from rashid_core.config import RulesConfig
 from rashid_core.data import ReaderFactory as DataReaderFactory
 from rashid_core.data import Validator as DataValidator
-from rashid_core.data import validate_data
+from rashid_core.data import no_grid_downloads, validate_data
 from rashid_core.data.reader import FilesystemHttpReader, LocalOnlyReader
 from rashid_core.extensions import validate_extensions
 from rashid_core.ids import DAT_RASTER_BASE, GEN_MISSING_ROOT, GEN_PARTIAL_TREE, GEN_UNPARSEABLE
@@ -91,6 +93,9 @@ class ValidationOptions:
     #: Collection ids; the data and live passes check only these collections and their items.
     #: Every other check still covers the whole catalog, and an unknown id raises ``ValueError``.
     collections: Sequence[str] = ()
+    #: Send no request; raises ``ValueError`` with a URL, ``live``, or ``schema_allow_network``.
+    #: A reader or a validator of your own has to keep to it itself.
+    offline: bool = False
     #: Decode every full-resolution COG block for ``PTL-DAT-024``; reads each raster in full.
     deep_raster: bool = False
     #: Probe hosting for range and CORS; ``None`` means on for a catalog URL, off on disk.
@@ -175,7 +180,11 @@ def _optional_passes(
             f
             for f in _stage(
                 "extensions",
-                lambda: validate_extensions(graph, allow_network=options.schema_allow_network),
+                lambda: validate_extensions(
+                    graph,
+                    allow_network=options.schema_allow_network,
+                    offline=options.offline,
+                ),
             )
             if f.rule_id not in config.disabled
         )
@@ -199,9 +208,8 @@ def _optional_passes(
         data_checks -= {DAT_RASTER_BASE}
     if options.data and not config.disabled >= data_checks:
         ran.append("data")
-        findings.extend(
-            f
-            for f in _stage(
+        with no_grid_downloads() if options.offline else nullcontext():
+            found = _stage(
                 "data",
                 lambda: validate_data(
                     graph,
@@ -210,8 +218,7 @@ def _optional_passes(
                     deep_raster=options.deep_raster,
                 ),
             )
-            if f.rule_id not in config.disabled
-        )
+        findings.extend(f for f in found if f.rule_id not in config.disabled)
     if _runs_live(config, options):
         ran.append("live")
         findings.extend(
@@ -241,6 +248,15 @@ def _stage(name: str, run: Callable[[], Iterable[Finding]]) -> list[Finding]:
     return found
 
 
+def _offline(options: ValidationOptions, *, url_mode: bool) -> ValidationOptions:
+    """The options with a reader that sends no request."""
+    if url_mode or options.live or options.schema_allow_network:
+        raise ValueError("offline allows no catalog URL, no live pass, and no schema_allow_network")
+    if options.data_reader_factory in (None, FilesystemHttpReader):
+        return dataclasses.replace(options, data_reader_factory=LocalOnlyReader)
+    return options
+
+
 def validate(
     catalog_path: Path | str,
     *,
@@ -261,6 +277,8 @@ def validate(
         raise ValueError("live_strict needs the live pass, so set live to True")
     if options.collections and not (options.data or options.live):
         raise ValueError("collections limits the data and live passes, and neither of them is on")
+    if options.offline:
+        options = _offline(options, url_mode=url_mode)
     if url_mode:
         return _validate_url(str(catalog_path), config, options)
 
@@ -519,7 +537,8 @@ def _validate_graph(
         data=DataCoverage(scope),
         not_checked=[
             *collections_not_read(graph, ran),
-            *files_not_read(graph, scope, disabled=options.data),
+            *files_not_read(graph, scope, disabled=options.data, offline=options.offline),
+            *(schemas_not_fetched(graph) if options.offline and "extensions" in ran else ()),
             *schemas_not_used(graph, structural=options.structural, extensions=options.extensions),
             *disabled_rules(config, rules),
         ],

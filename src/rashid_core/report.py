@@ -117,7 +117,7 @@ class DataCoverage:
 class NotChecked:
     """Something that a run left out: how many of what, and the option or the fact behind it.
 
-    The report schema defines each field; ``names`` holds rule ids, ``total`` counts collections.
+    The report schema defines each field; ``names`` holds ids or URIs, ``total`` a count.
     """
 
     what: str

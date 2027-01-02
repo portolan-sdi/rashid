@@ -12,14 +12,16 @@ from rashid_core._stac import asset_refers_to_self, assets_of
 from rashid_core.catalog import Absence, CatalogGraph
 from rashid_core.config import RulesConfig
 from rashid_core.data.reader import LocalOnlyReader
-from rashid_core.extensions import declared_extensions
+from rashid_core.extensions import declared_extensions, unfetched_schemas
 from rashid_core.ids import STR_UNAVAILABLE
 from rashid_core.registry import CHECKS, check_ids
 from rashid_core.report import NotChecked
 from rashid_core.rule import Rule
 
 
-def files_not_read(graph: CatalogGraph, scope: str | None, *, disabled: bool) -> list[NotChecked]:
+def files_not_read(
+    graph: CatalogGraph, scope: str | None, *, disabled: bool, offline: bool
+) -> list[NotChecked]:
     """The files that the data pass left out; ``disabled`` says that no data rule was enabled."""
     found: list[NotChecked] = []
     if scope == "none":
@@ -30,10 +32,11 @@ def files_not_read(graph: CatalogGraph, scope: str | None, *, disabled: bool) ->
             NotChecked("partition_globs", globs, reason),
         ]
     elif scope == "local":
+        reason = "offline" if offline else "local_scope"
         assets, globs = LocalOnlyReader(graph).count_unread()
         found += [
-            NotChecked("remote_assets", assets, "local_scope"),
-            NotChecked("remote_partition_globs", globs, "local_scope"),
+            NotChecked("remote_assets", assets, reason),
+            NotChecked("remote_partition_globs", globs, reason),
         ]
     absences = Counter(graph.absences.values())
     for absence in (Absence.IGNORED, Absence.POINTER, Absence.SPARSE):
@@ -58,6 +61,12 @@ def collections_not_read(graph: CatalogGraph, ran: Sequence[str]) -> list[NotChe
         NotChecked("collection_ids", len(graph.unmatched), "not_found", graph.unmatched),
     ]
     return [entry for entry in found if entry.count]
+
+
+def schemas_not_fetched(graph: CatalogGraph) -> list[NotChecked]:
+    """The extension schemas that an offline run did not fetch."""
+    uris = unfetched_schemas(graph)
+    return [NotChecked("extension_schemas", len(uris), "offline", uris)] if uris else []
 
 
 def schemas_not_used(

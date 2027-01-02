@@ -181,7 +181,7 @@ A `PTL-ZAR` check gives a warning at most, also for a MUST requirement. `rashid_
 
 rashid checks every catalog against the requirements of the newest Portolan profile version that it bundles. `rashid --version` lists the bundled versions and the portolan-spec commit they come from. A root catalog can declare an older or a newer version. Then `PTL-CNF-005` gives one information finding on the root. The finding states the declared version and the version that rashid applies.
 
-The `validator` block of the `--json` report gives the same facts. Its fields are `bundled_profiles`, `applied_profile`, `declared_profile`, `spec_commit`, and `passes`. The `$schema` field names the JSON Schema of the report, and `report_version` gives its version. Each GitHub release of rashid carries that schema as `rashid-report-v1.1.0.schema.json`, and the wheel carries it too. The `data` block says which files the data pass could read: `scope` is `all`, `local`, or `none`. With a reader or a validator of your own, it is null, because rashid does not know what it reads. The `not_checked` list says what the run left out. Each entry gives `what`, a `count`, a `reason`, `names`, which holds the ids of the rules that a `RulesConfig` disables, and `total`, which is the number of collections when `--collection` leaves some out. The text report gives the same facts in the lines that start with `Not checked:`. `passed` and the exit code do not depend on this list. The `live` block is present when the live pass ran. It says for how many declared assets the host served the file, had no such file, denied access, or did not answer, and how many were not probed. Its `hosting` field gives the publish base, the time of the check, and whether each hosting check ran on every file, on a sample, or not at all. The text report gives the same counts in its last line. The `$schema` URI resolves only after the specification site publishes the schema.
+The `validator` block of the `--json` report gives the same facts. Its fields are `bundled_profiles`, `applied_profile`, `declared_profile`, `spec_commit`, and `passes`. The `$schema` field names the JSON Schema of the report, and `report_version` gives its version. Each GitHub release of rashid carries that schema as `rashid-report-v1.1.0.schema.json`, and the wheel carries it too. The `data` block says which files the data pass could read: `scope` is `all`, `local`, or `none`. With a reader or a validator of your own, it is null, because rashid does not know what it reads. The `not_checked` list says what the run left out. Each entry gives `what`, a `count`, a `reason`, `names`, which holds the ids of the rules that a `RulesConfig` disables or the URIs of the schemas that `--offline` leaves out, and `total`, which is the number of collections when `--collection` leaves some out. The text report gives the same facts in the lines that start with `Not checked:`. `passed` and the exit code do not depend on this list. The `live` block is present when the live pass ran. It says for how many declared assets the host served the file, had no such file, denied access, or did not answer, and how many were not probed. Its `hosting` field gives the publish base, the time of the check, and whether each hosting check ran on every file, on a sample, or not at all. The text report gives the same counts in its last line. The `$schema` URI resolves only after the specification site publishes the schema.
 
 The `--schema` pass is different. It validates each object against the schema of the version that the root declares. It uses a bundled copy when one exists. Otherwise it fetches the schema with `--schema-allow-network`, or it uses a schema from `--schema-map`.
 
@@ -204,16 +204,19 @@ These checks read no data file, so `--no-data` and `--data-scope local` keep the
 
 ## Network Cost
 
-Only the data and live passes use the network by default for a directory. A catalog URL adds the crawl, and turns the live pass on. Only the data pass transfers asset bytes.
+For a directory, only the extension pass and the data pass use the network by default. `--live` adds the live pass. A catalog URL adds the crawl, and turns the live pass on. Only the data pass transfers asset bytes.
 
 | Pass | Requests | Data transferred |
 |---|---|---|
 | Crawl (catalog URL only) | One GET for each document that a `child`, `item`, or JSON `alternate` link points to, plus two for the `AGENTS.md` and `README.md` beside each catalog and collection. rashid sends up to 8 requests at a time and stops at 10000 documents. | The STAC JSON and Markdown of the tree. |
 | Metadata | None | Catalog JSON from the local tree. |
 | Structural | None | Nothing. The core schemas ship in the wheel. |
+| Extensions | One GET for each declared version of a registered extension whose schema the package does not include. With `--schema-allow-network`, also one for each extension that the registry does not list. `--no-data` does not change this. | One schema document for each request. |
 | Schema | Only with `--schema-allow-network` | One schema document when the package does not include the requested version. |
 | Data | Zero or more requests for each remote asset | Asset bytes, as described below. |
 | Live | At most nine requests for each host with a partial-read asset, and two for each other host, when the first asset answers without a redirect. Each redirect adds a request, and when the first does not answer or denies access, rashid tries up to five other assets of the same kind, and for a partial-read asset then up to five of the other assets. Also one HEAD for each distinct asset URL. With a publish base, one HEAD for each distinct link target under the base that the crawl did not fetch. For a catalog URL, this includes the relative links in `README.md` and `AGENTS.md`. Also one HEAD for each `via`, `canonical`, `license`, or `describedby` URL on another host, for at most 64 URLs, and one GET to confirm each `404` or `410`. | Response headers and a few bytes for the range checks. |
+
+Use [`--offline`](#run-without-requests) to send no request.
 
 Most data checks read only the required bytes at known offsets. Examples include a COG header, a Parquet footer, or one geometry column. These checks use HTTP range requests or `/vsicurl/`.
 
@@ -268,6 +271,12 @@ Two settings omit the data pass instead of limiting it:
 - A `RulesConfig` that disables every rule from `PTL-DAT-001` through `PTL-DAT-023`, every rule from `PTL-DAT-025` through `PTL-DAT-027`, `PTL-DAT-030`, `PTL-MIR-004`, and every `PTL-ZAR` rule except `PTL-ZAR-003`, skips the pass. With `--deep-raster`, the list must also include `PTL-DAT-024`.
 
 If you disable only some data rules, the pass still runs and suppresses only those findings.
+
+## Run Without Requests
+
+`--offline` sends no request. The data pass reads only the files in the catalog directory, as with `--data-scope local`. The extension pass does not fetch the schema of an extension version that the package lacks. PROJ does not download datum grids, also when `PROJ_NETWORK` is `ON`. The report lists the remote assets and the schemas as not checked, and they do not fail the run.
+
+The option is a usage error with a catalog URL, `--live`, or `--schema-allow-network`. In Python, set `ValidationOptions(offline=True)`. A reader or a validator of your own must itself send no request.
 
 ## Limit File and Hosting Checks to Collections
 

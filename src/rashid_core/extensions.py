@@ -105,11 +105,23 @@ def _declared(node: Node) -> list[str]:
     return [uri for uri in declared if isinstance(uri, str) and not SCHEMA_URI_PATTERN.match(uri)]
 
 
+def _is_fetched(uri: str) -> bool:
+    """True for a registered extension at a version whose schema the package does not have."""
+    return registered_at_other_version(uri) is not None and uri not in vendored_extension_schemas()
+
+
+def unfetched_schemas(graph: CatalogGraph) -> tuple[str, ...]:
+    """The schema URIs that an offline run leaves out, sorted."""
+    return tuple(sorted(uri for uri in declared_extensions(graph) if _is_fetched(uri)))
+
+
 def _targets(
-    graph: CatalogGraph, allow_network: bool, unvalidated: dict[str, int]
+    graph: CatalogGraph, allow_network: bool, offline: bool, unvalidated: dict[str, int]
 ) -> Iterator[SchemaTarget]:
     for node in schema_nodes(graph):
         for uri in _declared(node):
+            if offline and _is_fetched(uri):
+                continue  # The report lists it as not checked.
             entry = registered_extension(uri) or registered_at_other_version(uri)
             if entry is None and not allow_network:
                 unvalidated[uri] = unvalidated.get(uri, 0) + 1
@@ -123,6 +135,7 @@ def validate_extensions(
     validator: ExtensionValidator | None = None,
     *,
     allow_network: bool = False,
+    offline: bool = False,
 ) -> list[Finding]:
     """Validate every object against the extension schemas it declares (``PTL-EXT-001``).
 
@@ -148,7 +161,7 @@ def validate_extensions(
     result = _PASS.run(
         validator,
         lambda: default_validator(allow_network=allow_network),
-        _targets(graph, allow_network, unvalidated),
+        _targets(graph, allow_network, offline, unvalidated),
         recover=recover,
     )
     findings = result.findings
@@ -178,7 +191,9 @@ def validate_extensions(
             ),
             path=".",
             fix_hint=(
-                "pass --schema-allow-network to fetch and validate this schema, "
+                "propose the extension for the profile's registry"
+                if offline
+                else "pass --schema-allow-network to fetch and validate this schema, "
                 "or propose the extension for the profile's registry"
             ),
             actual=uri,
