@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import socket
 import ssl
 from collections.abc import Callable
@@ -9,6 +10,7 @@ from datetime import timedelta
 from importlib.metadata import version
 from pathlib import Path, PurePosixPath
 from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -501,3 +503,16 @@ def test_urllib_refuses_a_redirect_to_a_url_with_a_password(https_server: HttpsS
         _store.get(https_server.url("old.json?v=1"))
     assert "secret" not in str(raised.value)
     assert len(https_server.seen) == 1
+
+
+@pytest.mark.parametrize("target", ["http://h/x", "https://user:secret@h/x"])
+def test_a_refused_redirect_leaves_no_socket_open(https_server: HttpsServer, target: str) -> None:
+    https_server.routes["/moved.json?v=1"] = Route(status=302, headers={"Location": target})
+    with pytest.raises(_store.StoreError, match="refused") as raised:
+        _store.get(https_server.url("moved.json?v=1"))
+    # The error keeps the frames alive, so no collection closes the socket for us.
+    sockets = [s for s in gc.get_objects() if isinstance(s, ssl.SSLSocket)]
+    clients = [s for s in sockets if s.fileno() != -1 and not s.server_side]
+    port = urlsplit(https_server.url("")).port
+    assert raised.value.status is None
+    assert [s for s in clients if s.getpeername()[1] == port] == []

@@ -261,6 +261,8 @@ def _build_opener(*, follow: bool, public: bool = False) -> OpenerDirector:
         def redirect_request(  # noqa: PLR0913, PLR0917 - stdlib HTTPRedirectHandler override keeps its signature
             self, req: Request, fp: Any, code: int, msg: str, headers: Any, newurl: str
         ) -> Request | None:
+            if has_credentials(newurl) or not is_https_href(newurl):
+                fp.close()  # urllib closes the answer only after it accepts a redirect.
             if has_credentials(newurl):
                 raise StoreError(
                     f"redirect to a URL with a user name or a password refused: {shown_url(newurl)}"
