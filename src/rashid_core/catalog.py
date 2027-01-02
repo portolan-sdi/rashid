@@ -317,20 +317,25 @@ class CatalogGraph:
         root = self.root
         if root is None:
             return []
-        raw = root.data.get("links")
         found: list[Node] = []
-        for link in raw if isinstance(raw, list) else []:
-            if not isinstance(link, dict):
-                continue
-            if link.get("rel") != "alternate" or link.get("type") != "application/json":
-                continue
-            href = link.get("href")
-            if not isinstance(href, str):
-                continue
-            target = self.resolve_link(root, href)
+        for path, href in self._alternate_targets(root):
+            target = self._object_at(path, href)
             if target is not None and target.kind == "catalog" and target is not root:
                 found.append(target)
         return found
+
+    def _alternate_targets(self, root: Node) -> Iterator[tuple[PurePosixPath, str]]:
+        """(path, href) of each JSON ``alternate`` link of the root catalog that leads into the tree."""
+        for link in _links(root):
+            href = link.get("href")
+            if link.get("rel") != "alternate" or link.get("type") != "application/json":
+                continue
+            if not isinstance(href, str):
+                continue
+            # Not path_of: it asks for the language root, which these links decide.
+            path = self.crawled_path(href) or self._path_below(root, root, href)[1]
+            if path is not None:
+                yield path, href
 
     def language_root_of(self, node: Node) -> Node | None:
         """The root catalog of the language tree ``node`` sits in.
@@ -595,9 +600,15 @@ class CatalogGraph:
 
     def _structural_path(self, node: Node, href: str) -> tuple[bool, PurePosixPath | None]:
         """(whether the published prefix places the link, its path in the tree if it has one)."""
+        root = self.language_root_of(node) if is_absolute_href(href) else None
+        return self._path_below(root, node, href)
+
+    def _path_below(
+        self, root: Node | None, node: Node, href: str
+    ) -> tuple[bool, PurePosixPath | None]:
+        """:meth:`_structural_path` under the published prefix of a known language root."""
         if not is_absolute_href(href):
             return True, self.local_path(node, href)
-        root = self.language_root_of(node)
         # A root can have thousands of links, and each call reads them all.
         key = root.path if root is not None else None
         if key not in self._self_bases:
@@ -784,14 +795,8 @@ class CatalogGraph:
     def _find_lost_translations(self) -> set[PurePosixPath]:
         root = self.root
         found: set[PurePosixPath] = set()
-        for link in _links(root) if root is not None else ():
-            href = link.get("href")
-            if link.get("rel") != "alternate" or link.get("type") != "application/json":
-                continue
-            target = (
-                self.path_of(root, href) if root is not None and isinstance(href, str) else None
-            )
-            if target is None or target.name != ROOT_CATALOG.name:
+        for target, _href in self._alternate_targets(root) if root is not None else ():
+            if target.name != ROOT_CATALOG.name:
                 continue
             node = self.nodes.get(target)
             lost = target in self.unread or (node is not None and node.parse_error is not None)
