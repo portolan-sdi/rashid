@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import json
@@ -9,6 +10,7 @@ import sys
 import threading
 from collections import Counter
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -382,6 +384,174 @@ def test_an_unknown_hash_function_is_still_named(https_server: HttpsServer, tmp_
     findings = validate_data(_graph(tmp_path, {"x": asset}), download_budget=5)
 
     assert [(f.rule_id, f.severity) for f in findings] == [("PTL-DAT-001", Severity.INFO)]
+
+
+def _b64(data: bytes) -> str:
+    return base64.b64encode(data).decode()
+
+
+_BODY = _png(200)
+_SHA = hashlib.sha256(_BODY).digest()
+_SHA512 = hashlib.sha512(_BODY).digest()
+_OTHER = hashlib.sha256(b"other").digest()
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"x-amz-checksum-sha256": _b64(_SHA)},
+        {"x-amz-checksum-sha256": _b64(_SHA), "x-amz-checksum-type": "FULL_OBJECT"},
+        {"Repr-Digest": f"sha-256=:{_b64(_SHA)}:"},
+        {"Repr-Digest": f"sha-512=:{_b64(_SHA512)}:, sha-256=:{_b64(_SHA)}:"},
+        {"x-amz-checksum-sha256": _b64(_SHA), "Repr-Digest": f"sha-256=:{_b64(_SHA)}:"},
+        {"x-amz-checksum-sha256": _b64(_SHA), "Content-Encoding": "aws-chunked"},
+    ],
+)
+def test_a_digest_from_the_host_settles_the_checksum_with_no_get(
+    https_server: HttpsServer, tmp_path: Path, headers: dict[str, str]
+) -> None:
+    """A mismatch is the error that a download gives; only the reason in the message differs."""
+    right = _asset(https_server, "a.csv", _BODY, type="text/csv")
+    wrong = {**right, "file:checksum": "1220" + _OTHER.hex()}
+    https_server.routes["/a.csv"].headers.update(headers)
+    graph = _graph(tmp_path, {"right": right, "wrong": wrong})
+
+    (found,) = validate_data(graph, download_budget=0)
+
+    assert {s.method for s in https_server.seen} == {"HEAD"}
+    assert https_server.seen[0].headers["x-amz-checksum-mode"] == "ENABLED"
+    assert "sha-256" in https_server.seen[0].headers["want-repr-digest"]
+    (downloaded,) = validate_data(graph)
+    assert replace(found, message="") == replace(downloaded, message="")
+    assert found.rule_id == "PTL-DAT-001"
+    assert found.severity is Severity.ERROR
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"ETag": f'"{_SHA.hex()}"'},
+        {"ETag": _b64(_SHA)},
+        {"x-amz-checksum-sha256": _b64(_SHA), "x-amz-checksum-type": "COMPOSITE"},
+        {"x-amz-checksum-sha256": f"{_b64(_SHA)}-3"},
+        {"x-amz-checksum-sha256": _b64(_SHA), "Content-Encoding": "gzip"},
+        {"Repr-Digest": f"sha-256=:{_b64(_SHA)}:", "Content-Encoding": "br"},
+        {"x-amz-checksum-sha256": _b64(_SHA), "Repr-Digest": f"sha-256=:{_b64(_OTHER)}:"},
+        {"Repr-Digest": f"sha-256=:{_b64(_SHA)}:, sha-512"},
+        {"Repr-Digest": f"sha-256={_b64(_SHA)}"},
+        {"Repr-Digest": f'sha-512=:{_b64(_SHA512)}:;x=", sha-256=:{_b64(_SHA)}:;y"'},
+        {"Repr-Digest": f"sha-256=:{_b64(_SHA[:20])}:"},
+        {"Repr-Digest": f"sha-256=:{_b64(_SHA)}:, md5=:A=:"},
+        {"Repr-Digest": f"sha-256=:{_b64(_SHA)}:,"},
+        {"Repr-Digest": f"sha-256=:{_b64(_SHA)}:;q=1"},
+        {
+            "x-amz-checksum-sha256": _b64(_SHA),
+            "Repr-Digest": f'sha-256=:{_b64(_OTHER)}:;note="a, b"',
+        },
+        {"Content-Digest": f"sha-256=:{_b64(_SHA)}:"},
+        {"x-amz-checksum-sha256": _b64(_SHA), "Content-Range": "bytes 0-9/200"},
+        {"x-amz-checksum-crc64nvme": "AAAAAAAAAAA="},
+        {"Repr-Digest": f"sha-512=:{_b64(_SHA512)}:"},
+    ],
+)
+def test_a_header_that_is_no_digest_of_the_object_leaves_the_checksum_deferred(
+    https_server: HttpsServer, tmp_path: Path, headers: dict[str, str]
+) -> None:
+    for checksum in (_SHA, _OTHER):
+        asset = _asset(https_server, "a.csv", _BODY, type="text/csv")
+        asset["file:checksum"] = "1220" + checksum.hex()
+        https_server.routes["/a.csv"].headers.update(headers)
+
+        (note,) = validate_data(_graph(tmp_path, {"a": asset}), download_budget=0)
+
+        assert "1 asset(s) not fully checked" in note.message
+
+
+def test_only_the_last_answer_of_a_redirect_gives_the_digest(
+    https_server: HttpsServer, tmp_path: Path
+) -> None:
+    asset = _asset(https_server, "a.csv", _BODY, type="text/csv")
+    stated = {"x-amz-checksum-sha256": _b64(_SHA)}
+    for name, here, there in (("first", stated, {}), ("last", {}, stated)):
+        moved = {"Location": https_server.url(f"{name}-b"), **here}
+        https_server.routes[f"/{name}-a"] = Route(302, headers=moved)
+        https_server.routes[f"/{name}-b"] = Route(body=_BODY, headers=there)
+    assets = {n: {**asset, "href": https_server.url(f"{n}-a")} for n in ("first", "last")}
+
+    (note,) = validate_data(_graph(tmp_path, assets), download_budget=0)
+
+    assert "#/assets/first" in note.message
+    assert "#/assets/last" not in note.message
+
+
+def test_a_signed_url_that_refuses_the_digest_headers_is_asked_without_them(
+    https_server: HttpsServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S3 answers 403 to an x-amz header that the signature does not cover."""
+    asset = _asset(https_server, "a.csv?X-Amz-Signature=secret", _BODY, type="text/csv")
+    asset["file:size"] += 1
+    real = _store.head
+
+    def signed(url: str, extra: dict[str, str] | None = None) -> dict[str, str]:
+        if extra:
+            raise _store.StoreError("HEAD returned 403", 403)
+        return real(url, extra)
+
+    monkeypatch.setattr(_store, "head", signed)
+    findings = validate_data(_graph(tmp_path, {"a": asset}), download_budget=0)
+
+    assert [f.rule_id for f in findings] == ["PTL-DAT-002", "PTL-DAT-000"]
+    assert "secret" not in "".join(f.message for f in findings)
+
+
+def test_a_settled_checksum_needs_no_range(https_server: HttpsServer, tmp_path: Path) -> None:
+    asset = _asset(https_server, "a.csv", _BODY, type="text/csv")
+    del asset["file:size"]
+    https_server.routes["/a.csv"].headers["x-amz-checksum-sha256"] = _b64(_SHA)
+    https_server.routes["/a.csv"].length = https_server.routes["/a.csv"].honor_range = False
+    assert validate_data(_graph(tmp_path, {"a": asset}), download_budget=0) == []
+    assert {s.method for s in https_server.seen} == {"HEAD"}
+
+
+def test_a_read_past_the_budget_keeps_the_digest_of_a_head_with_no_length(
+    https_server: HttpsServer, tmp_path: Path
+) -> None:
+    asset = _asset(https_server, "a.csv", _BODY, **{"type": "text/csv", "file:size": 50})
+    asset["file:checksum"] = "1220" + _OTHER.hex()
+    https_server.routes["/a.csv"].headers["x-amz-checksum-sha256"] = _b64(_SHA)
+    https_server.routes["/a.csv"].length = False
+    for budget in (0, 60):
+        findings = validate_data(_graph(tmp_path, {"a": asset}), download_budget=budget)
+        assert [f.rule_id for f in findings] == ["PTL-DAT-001", "PTL-DAT-002"]
+
+
+@pytest.mark.parametrize("budget", [0, 250])
+def test_a_compressed_get_refutes_the_digest_of_the_head(
+    https_server: HttpsServer, tmp_path: Path, budget: int
+) -> None:
+    asset = _asset(https_server, "a.csv", _BODY, type="text/csv")
+    stated = {"x-amz-checksum-sha256": _b64(_OTHER)}
+    https_server.routes["HEAD /a.csv"] = Route(headers=stated, length=False)
+    compressed = Route(body=b"z" * 300, headers={"Content-Encoding": "gzip"})
+    https_server.routes["/a.csv"] = compressed
+    (note,) = validate_data(_graph(tmp_path, {"a": asset}), download_budget=budget)
+    assert note.rule_id == "PTL-DAT-000"
+
+
+def test_a_digest_does_not_hide_an_unread_format(https_server: HttpsServer, tmp_path: Path) -> None:
+    asset = _asset(https_server, "a.png", _BODY)
+    del asset["file:size"]
+    stated = {"x-amz-checksum-sha256": _b64(_SHA)}
+    https_server.routes["HEAD /a.png"] = Route(headers=stated, length=False)
+    https_server.routes["GET /a.png"] = Route(416)
+    assert "#/assets/a" in _note(validate_data(_graph(tmp_path, {"a": asset}), download_budget=0))
+
+
+def test_a_digest_does_not_hide_an_unknown_size(https_server: HttpsServer, tmp_path: Path) -> None:
+    asset = _asset(https_server, "a.csv", _BODY, type="text/csv")
+    https_server.routes["/a.csv"].headers["x-amz-checksum-sha256"] = _b64(_SHA)
+    https_server.routes["/a.csv"].length = https_server.routes["/a.csv"].honor_range = False
+    assert "1 asset(s)" in _note(validate_data(_graph(tmp_path, {"a": asset}), download_budget=0))
 
 
 def test_reads_are_chosen_in_path_order_and_a_later_small_one_still_fits(

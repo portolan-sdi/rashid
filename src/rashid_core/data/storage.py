@@ -150,6 +150,18 @@ def verify_stated_size(
     ]
 
 
+def verify_stated_digest(
+    key: str, asset: dict[str, Any], stated: dict[int, bytes]
+) -> list[DataDefect] | None:
+    """Compare ``file:checksum`` with a digest from the host, or None when it states none."""
+    decoded = decode_multihash(asset.get("file:checksum"))
+    if decoded is None or decoded[0] not in stated:
+        return None
+    digest = stated[decoded[0]]
+    why = f"declared {_HASH_ALGOS[decoded[0]]} digest differs from the one that the host states"
+    return [] if digest == decoded[1] else [_digest_mismatch(key, why, digest, decoded[1])]
+
+
 def unknown_hash(key: str, asset: dict[str, Any]) -> list[DataDefect]:
     """The information finding for a checksum whose hash function rashid cannot compute."""
     decoded = decode_multihash(asset.get("file:checksum"))
@@ -260,19 +272,22 @@ def _verify_checksum(
             )
         ]
     if hasher.digest() != decoded[1]:
-        return [
-            DataDefect(
-                DAT_CHECKSUM,
-                Severity.ERROR,
-                f"asset '{key}' file:checksum does not match the bytes "
-                f"(declared {hasher.name} digest differs from recomputed)",
-                key,
-                "file:checksum",
-                expected=hasher.digest().hex(),
-                actual=decoded[1].hex(),
-            )
-        ]
+        why = f"declared {hasher.name} digest differs from recomputed"
+        return [_digest_mismatch(key, why, hasher.digest(), decoded[1])]
     return []
+
+
+def _digest_mismatch(key: str, why: str, digest: bytes, declared: bytes) -> DataDefect:
+    message = f"asset '{key}' file:checksum does not match the bytes ({why})"
+    return DataDefect(
+        DAT_CHECKSUM,
+        Severity.ERROR,
+        message,
+        key,
+        "file:checksum",
+        expected=digest.hex(),
+        actual=declared.hex(),
+    )
 
 
 def _verify_size(key: str, declared: Any, count: int) -> list[DataDefect]:

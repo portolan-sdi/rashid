@@ -24,6 +24,7 @@ from rashid_core._stac import (
 )
 from rashid_core.catalog import CatalogGraph, Node
 from rashid_core.data._results import DataDefect
+from rashid_core.data.digests import WANT_DIGEST, server_digests
 from rashid_core.data.reader import AssetReader, Locator, can_limit, plan_of
 from rashid_core.data.storage import (
     check_bytes,
@@ -34,11 +35,15 @@ from rashid_core.data.storage import (
     reads_whole,
     unknown_hash,
     unread,
+    verify_stated_digest,
     verify_stated_size,
 )
 
 # HEADs sent at once for the assets that declare no size.
 _WORKERS = 32
+
+# A presigned URL can refuse a header that its signature does not cover.
+_UNSIGNED = {HTTPStatus.BAD_REQUEST, HTTPStatus.FORBIDDEN}
 
 # One asset: the path of its object, and its key.
 _Asset = tuple[PurePosixPath, str]
@@ -112,11 +117,14 @@ class _Want:
 
 
 def _head(url: str) -> dict[str, str]:
-    """The headers of a HEAD, or none for a host that does not answer."""
-    try:
-        return _store.head(url, {})
-    except (OSError, ValueError):  # the read of the asset reports it
-        return {}
+    """The headers of a HEAD that asks for a digest, or none for a host that does not answer."""
+    for extra in (WANT_DIGEST, {}):
+        try:
+            return _store.head(url, extra)
+        except (OSError, ValueError) as exc:  # the read of the asset reports it
+            if getattr(exc, "status", None) not in _UNSIGNED:
+                break
+    return {}
 
 
 def _length(headers: dict[str, str]) -> int | None:
@@ -237,6 +245,7 @@ class _Start:
     size: int | None = None
     reached: bool = False  # whether the host has the file, as far as rashid knows
     whole: bool = False  # whether the format takes a full read, as the host ignores ranges
+    unsure: bool = False  # whether the answer was compressed, or gave no size of the file
 
 
 def _read_start(
@@ -244,7 +253,8 @@ def _read_start(
 ) -> _Start:
     try:
         length = _length(plan.heads.get(name, {}))
-        return _Start(*check_head(name[1], expected, url, length=length), reached=True)
+        defects, size = check_head(name[1], expected, url, length=length)
+        return _Start(defects, size, reached=True, unsure=size is None)
     except OSError as exc:
         empty = getattr(exc, "status", None) == HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE
         if empty and _length(plan.head(name, url)) == 0:
@@ -271,11 +281,16 @@ def _check_in_part(  # noqa: PLR0913 - what to check, and what the full read fou
     past = size = None  # the bytes that a GET gave, and the size that it stated
     if stopped is not None:
         past, size = (None, None) if stopped.unsure else (stopped.limit, stopped.size)
+        headers = (
+            {} if stopped.unsure or stated is not None else headers
+        )  # the GET refuted the HEAD
         stated = None
+    digest = verify_stated_digest(name[1], asset, server_digests(headers))
     if expected is not None or (
         reads_whole(asset) and (declared not in {None, stated} or not start.reached)
     ):
         start = _read_start(plan, name, expected, url=url, reached=start.reached)
+        digest = None if start.unsure else digest  # the GET gave other bytes than the HEAD states
     if start.size is not None and start.size > plan.rasters.get(name, start.size):
         plan.larger.add(name)
         plan.rasters.pop(name)
@@ -283,15 +298,18 @@ def _check_in_part(  # noqa: PLR0913 - what to check, and what the full read fou
         larger = start.size is not None and (past is None or start.size > past)
         size = start.size if larger else size
     elif start.size == stated or (start.size is None and declared in {None, stated}):
-        size = stated  # otherwise no GET confirms it, and some hosts state a wrong one
+        size = stated
+    else:
+        digest = None  # no GET confirms the length of the HEAD, and some hosts state a wrong one
     unsized = declared is not None and size is None and (past is None or past < declared)
-    deferred = start.reached and has_checksum(asset)
+    deferred = start.reached and digest is None and has_checksum(asset)
     if deferred or start.whole or (start.reached and unsized):
         plan.withheld.add(name)
     if not reads_whole(asset) and _length(plan.heads.get(name, {})) is None:
         plan.unsized.add(name)
     return [
         *unknown_hash(name[1], asset),
+        *(digest or ()),
         *verify_stated_size(name[1], asset, size, past=past),
         *start.defects,
     ]
