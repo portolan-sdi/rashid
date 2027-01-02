@@ -514,7 +514,7 @@ _PASS_CHECKS: tuple[CheckInfo, ...] = (
     CheckInfo(
         ids.DAT_RASTER_BASE,
         "the full-resolution pixels of a COG decode and hold the data that its overviews show"
-        " (--deep-raster)",
+        " (full scan only)",
         Severity.ERROR,
         ("PORTO-FMT-023", "PORTO-FMT-025"),
         stage="data",
@@ -844,6 +844,9 @@ def _build(
 
 
 CHECKS: Mapping[str, CheckInfo] = MappingProxyType(_build())
+
+#: The data checks that read each file in full. They run only with ``ValidationOptions(full_scan=True)``.
+SCAN_CHECKS = frozenset({ids.DAT_RASTER_BASE})
 
 
 def check_ids(stage: PassName, *, enables_pass_only: bool = False) -> frozenset[str]:

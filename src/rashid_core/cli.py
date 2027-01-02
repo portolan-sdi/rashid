@@ -326,10 +326,11 @@ def _usage_error(error: type[ValueError], option: str) -> Iterator[None]:
     "extension version is not fetched. The report lists them as not checked.",
 )
 @click.option(
-    "--deep-raster",
+    "--full-scan",
     is_flag=True,
     help="Also decode every full-resolution block of each COG, to find a raster that lost its "
-    "pixels but kept its overviews. Slow: reads each raster in full, also over the network.",
+    "pixels but kept its overviews. Slow: reads each raster in full, also over the network. "
+    "Does not run by default.",
 )
 @click.option(
     "--live/--no-live",
@@ -377,7 +378,7 @@ def check(  # noqa: PLR0913, PLR0917 - Click passes one argument per CLI option
     data_scope: str,
     collections: tuple[str, ...],
     offline: bool,
-    deep_raster: bool,
+    full_scan: bool,
     live: bool | None,
     live_base_url: str | None,
     live_strict: bool,
@@ -396,8 +397,8 @@ def check(  # noqa: PLR0913, PLR0917 - Click passes one argument per CLI option
         raise click.UsageError("--schema-map requires --schema.")
     if list_all and force_summary:
         raise click.UsageError("--all and --summary ask for opposite things.")
-    if deep_raster and not data:
-        raise click.UsageError("--deep-raster and --no-data ask for opposite things.")
+    if full_scan and not data:
+        raise click.UsageError("--full-scan and --no-data ask for opposite things.")
     _check_scope_options(
         catalog, data=data, data_scope=data_scope, live=live, by_collection=bool(collections)
     )
@@ -417,7 +418,7 @@ def check(  # noqa: PLR0913, PLR0917 - Click passes one argument per CLI option
                 data_reader_factory=LocalOnlyReader if data_scope == "local" else None,
                 collections=collections,
                 offline=offline,
-                deep_raster=deep_raster,
+                full_scan=full_scan,
                 live=live,
                 live_base_url=live_base_url,
                 live_strict=live_strict,

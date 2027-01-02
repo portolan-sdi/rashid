@@ -427,7 +427,7 @@ def _base_lost_under_its_overviews(root: Path) -> ValidationOptions:
         with rasterio.open(path, "r+", IGNORE_COG_LAYOUT_BREAK="YES") as out:
             out.write(np.zeros((1, out.height, out.width), dtype="uint8"))
 
-    return replace(_rewrite(_raster_item(root), write), deep_raster=True)
+    return replace(_rewrite(_raster_item(root), write), full_scan=True)
 
 
 # Byte rewrites that each break one storage rule, in the shapes the storage tests use.

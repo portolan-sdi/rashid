@@ -86,7 +86,7 @@ class _Run:
 
     reader: AssetReader
     graph: CatalogGraph | None
-    deep_raster: bool
+    full_scan: bool
 
 
 def check_node(
@@ -94,13 +94,13 @@ def check_node(
     reader: AssetReader,
     graph: CatalogGraph | None = None,
     *,
-    deep_raster: bool = False,
+    full_scan: bool = False,
 ) -> list[DataDefect]:
     """Verify every asset on ``node`` against its declared metadata.
 
     Without ``graph``, the item-mirror check, which needs the object's children, is skipped.
     """
-    run = _Run(reader, graph, deep_raster)
+    run = _Run(reader, graph, full_scan)
     results = DataResults()
     bounds: list[Wgs84Bounds] = []
     extent_complete = True
@@ -184,7 +184,7 @@ def _check_asset(
         if expected == "tiff":
             defects.extend(check_raster(key, asset, located, files))
             defects.extend(check_display(node, key, asset, files))
-            if run.deep_raster:
+            if run.full_scan:
                 ask = partial(check_ended, run.reader)
                 defects.extend(check_base_pixels(key, files, check_ended=ask))
         if expected == "parquet":

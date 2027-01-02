@@ -45,14 +45,14 @@ Validator = Callable[[Node, AssetReader], list[DataDefect]]
 ReaderFactory = Callable[[CatalogGraph], AssetReader]
 
 
-def default_validator(graph: CatalogGraph | None = None, *, deep_raster: bool = False) -> Validator:
+def default_validator(graph: CatalogGraph | None = None, *, full_scan: bool = False) -> Validator:
     """Build the byte-verifying validator, importing the geospatial deps lazily.
 
     ``graph`` lets ``PTL-DAT-016`` read the collection's items; without it that check is skipped.
     """
     from rashid_core.data.formats import checks
 
-    return partial(checks.check_node, graph=graph, deep_raster=deep_raster)
+    return partial(checks.check_node, graph=graph, full_scan=full_scan)
 
 
 @contextmanager
@@ -72,7 +72,7 @@ def validate_data(
     validator: Validator | None = None,
     *,
     reader_factory: ReaderFactory | None = None,
-    deep_raster: bool = False,
+    full_scan: bool = False,
 ) -> list[Finding]:
     """Verify every asset's bytes against its declared metadata, as ``PTL-DAT-*`` findings.
 
@@ -83,7 +83,7 @@ def validate_data(
     nodes = [node for node in graph.checked(*_DATA_KINDS) if node.parse_error is None]
     if validator is None:
         try:
-            validator = default_validator(graph, deep_raster=deep_raster)
+            validator = default_validator(graph, full_scan=full_scan)
         except ImportError:
             validator = partial(checks.check_node, graph=graph)
             unavailable = [
@@ -140,7 +140,7 @@ class _PassEnded(BaseException):
 class _EndableReader:
     """``reader``, until ``ended`` is set; then every call and chunk raises.
 
-    GDAL's own ``/vsicurl`` reads bypass it. ``--deep-raster``, the long one, asks between blocks.
+    GDAL's own ``/vsicurl`` reads bypass it. A full scan, the long one, asks between blocks.
     """
 
     def __init__(self, reader: AssetReader, ended: threading.Event) -> None:
