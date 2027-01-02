@@ -88,9 +88,12 @@ def test_crawl_filesystem_safety(candidate: str) -> None:
 
 
 def test_graph_and_crawl_keep_their_path_policies() -> None:
-    # Graph rejects a root-level dots prefix; the crawl rejects separators
-    # that could escape the temporary tree on Windows. Preserve both policies.
-    assert relative_path(".", "..hidden/a") is None
+    # The crawl also rejects separators that could escape the temporary tree on Windows.
+    assert relative_path(".", "..hidden/a") == "..hidden/a"
+    assert relative_path("roads", "../..a.md") == "..a.md"
+    assert relative_path(".", "..") is None
+    assert relative_path(".", "..\\a") is None
+    assert relative_path("roads", "../../a") is None
     assert safe_crawl_path("..hidden/a") == "..hidden/a"
     assert relative_path("roads", "../catalog.json") == "catalog.json"
     assert relative_path("roads", "https://h/a") is None

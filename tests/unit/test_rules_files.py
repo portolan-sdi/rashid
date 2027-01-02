@@ -665,3 +665,15 @@ def test_a_guide_link_with_the_wrong_case_gets_the_name(catalog: CatalogBuilder)
     assert finding.fix_hint == (
         "correct each link, or remove it; one file is 'docs/a b.md', with other letter case"
     )
+
+
+def test_a_file_name_that_starts_with_two_dots_is_in_the_catalog(catalog: CatalogBuilder) -> None:
+    root = _guide(catalog, "[a](../..notes.md) [b](../../..notes.md)")
+    (root / "..notes.md").write_text("Text.", encoding="utf-8")
+    for href in ("./..notes.md", "../..notes.md"):
+        _append_link(root / "catalog.json", {"rel": "about", "href": href})
+    report = validate(root)
+    [link] = findings_for(report, "PTL-LNK-006")
+    assert "'../..notes.md'" in link.message
+    [guide] = findings_for(report, "PTL-FIL-006")
+    assert guide.message.endswith("1 link names no file in the catalog: '../../..notes.md'")

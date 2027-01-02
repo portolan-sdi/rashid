@@ -265,7 +265,7 @@ def store_member_href(href: str, member: str) -> str:
 
 def _relative_join(directory: str, path: str) -> str | None:
     joined = posixpath.normpath(posixpath.join(directory, path))
-    if joined == "." or joined.startswith(".."):
+    if joined in {".", ".."} or joined.startswith(("../", "..\\")):
         return None
     return joined
 
