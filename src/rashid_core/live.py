@@ -466,6 +466,9 @@ def _targets_by_host(
     base = normalize_live_base(base_url) if base_url is not None else None
     by_host: dict[str, list[_Target]] = {}
     seen: set[str] = set()
+    streamed = {
+        _probe_url(graph, node, href, base) for node, _index, href, _type in _pmtiles_links(graph)
+    }
 
     def add(node: Node, href: str, *, new_url_only: bool = False, **fields: Any) -> None:
         url = _probe_url(graph, node, href, base)
@@ -474,6 +477,7 @@ def _targets_by_host(
         if new_url_only and url in seen:
             return
         seen.add(url)
+        fields["partial_read"] = fields["partial_read"] or url in streamed
         by_host.setdefault(href_host(url), []).append(
             _Target(node=node, url=url, owned=base is not None, strict=strict, **fields)
         )

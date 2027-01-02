@@ -2708,6 +2708,23 @@ def test_a_denied_document_leaves_the_host_to_the_next_one(
     assert any("denied access with 403" in f.message for f in findings)
 
 
+@pytest.mark.parametrize("fragment", ["", "#map"])
+def test_an_asset_without_a_type_is_read_in_ranges_when_a_pmtiles_link_names_it(
+    catalog: CatalogBuilder, fragment: str
+) -> None:
+    url = f"{_BASE}x.bin"
+
+    class _Whole(FakeProber):
+        def get_range(self, url: str) -> ProbeResponse:
+            return replace(super().get_range(url), status=200)
+
+    link = {"rel": "pmtiles", "href": url + fragment}
+    catalog.collection("roads", assets={"x": {"href": url}}, links=[link])
+    graph = CatalogGraph.load(catalog.write())
+    findings = validate_live(graph, _Whole(), base_url=_BASE)
+    assert [f.rule_id for f in findings if f.severity is Severity.ERROR] == [LIV_RANGE]
+
+
 @pytest.mark.parametrize("href", ["https:cdn.example/x.zarr", "https://:8443/x.zarr"])
 def test_a_zarr_href_without_a_host_is_not_asked(catalog: CatalogBuilder, href: str) -> None:
     graph = _graph_with_store(catalog, href)
