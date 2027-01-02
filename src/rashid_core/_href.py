@@ -415,10 +415,27 @@ def live_host_href(directory: str, href: str, base: str | None) -> str | None:
         if publish is not None and href_host(href) != href_host(str(base)):
             return None
         return href
-    if base is None:
-        return None
-    target = request_target(directory, href)
-    return base + target if target is not None else None
+    named = containment_href(href)
+    if base is None or not named or request_target(directory, href) is None:
+        return None  # An empty path names the document itself.
+    path = _resolved_path(directory, named)
+    return base + path + href_suffix(href) if path else None
+
+
+def _resolved_path(directory: str, path: str) -> str | None:
+    """RFC 3986 section 5.2.4: no dot segments, but each empty segment and the last slash stay."""
+    parts = [part for part in directory.split("/") if part != "."]
+    steps = path.split("/")
+    for step in steps:
+        if step == "..":
+            if not parts:
+                return None
+            parts.pop()
+        elif step != ".":
+            parts.append(step)
+    if steps[-1] in (".", "..") and parts:
+        parts.append("")
+    return posixpath.sep.join(parts)
 
 
 def resolve_live_base(

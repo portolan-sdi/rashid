@@ -76,6 +76,8 @@ def test_structural_prefix_allows_non_https_self_bases() -> None:
     assert crawl_prefix("http://h/cat/", "", "http://h/cat/a") is None
     assert structural_prefix("https://h/cat/a", None) is None
     assert live_host_href("roads", "./a", None) is None
+    assert live_host_href("roads", "#license", "https://h/cat/") is None
+    assert live_host_href("roads", "?v=1", "https://h/cat/") is None
     assert live_host_href("roads", "https://h/a", None) == "https://h/a"
     assert live_host_href("roads", "https://H/a", "https://h/cat/") == "https://H/a"
 

@@ -671,6 +671,28 @@ def _nested_tree(catalog: CatalogBuilder) -> CatalogGraph:
     return CatalogGraph.load(catalog.write())
 
 
+@pytest.mark.parametrize(
+    ("href", "url"),
+    [
+        ("./docs/", "docs/"),
+        ("./docs/.", "docs/"),
+        ("./docs/a/..", "docs/"),
+        ("./docs//a.md", "docs//a.md"),
+        ("./docs/../a.md?v=1", "a.md?v=1"),
+        ("./roads/./a.md", "roads/a.md"),
+    ],
+)
+def test_a_link_is_asked_as_it_is_written(catalog: CatalogBuilder, href: str, url: str) -> None:
+    """A host can serve ``docs/`` and answer 404 for ``docs``."""
+    root = catalog.write()
+    mutate_json(
+        root / "catalog.json", lambda data: data["links"].append({"rel": "about", "href": href})
+    )
+    prober = StatusProber()
+    validate_live(CatalogGraph.load(root), prober, base_url=_BASE)
+    assert f"{_BASE}/{url}" in prober.head_calls
+
+
 def _link_findings(findings: list) -> list:
     return [f for f in findings if f.rule_id == LIV_LINK_TARGET]
 
