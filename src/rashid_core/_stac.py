@@ -13,6 +13,7 @@ from typing import Any, Literal, TypeGuard
 from urllib.parse import quote
 
 from rashid_core._href import (
+    decoded_path,
     href_host,
     is_absolute_href,
     is_iri_reference,
@@ -580,10 +581,8 @@ def is_mirror_asset(asset: dict[str, object]) -> bool:
 
     The data pass routes a mirror through ``PORTO-FMT-042`` on top of ``PORTO-FMT-043``.
     """
-    href = asset.get("href")
-    return MIRROR_ROLE in roles_of(asset) or (
-        isinstance(href, str) and href.rsplit("/", 1)[-1] == MIRROR_FILENAME
-    )
+    name = decoded_path(asset.get("href")).rpartition("/")[2]
+    return MIRROR_ROLE in roles_of(asset) or name == MIRROR_FILENAME
 
 
 # Version-tolerant prefix of the partition extension's schema URI, matching

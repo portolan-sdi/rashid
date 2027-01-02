@@ -8,6 +8,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 
+from rashid_core._href import decoded_path
 from rashid_core._media import TIFF_SUFFIXES, is_raster_data_asset
 from rashid_core._stac import assets_of, is_partitioned, mirror_assets, roles_of
 from rashid_core.catalog import CatalogGraph, Node
@@ -231,16 +232,14 @@ def _name_some(names: list[str], limit: int = 3) -> str:
 
 
 def _declared_filenames(node: Node) -> set[str]:
-    """Basenames of every href the collection's own assets declare.
+    """Decoded basenames of every href the collection's own assets declare.
 
     Role is ignored: a kept GeoTIFF (PORTO-FMT-035) or an alternate (PORTO-CORE-031) is declared too.
     """
-    declared: set[str] = set()
-    for _pointer, _key, asset in assets_of(node):
-        href = asset.get("href")
-        if isinstance(href, str) and href:
-            declared.add(href.rsplit("/", 1)[-1])
-    return declared
+    return {
+        decoded_path(asset.get("href")).rpartition("/")[2]
+        for _pointer, _key, asset in assets_of(node)
+    }
 
 
 def _undeclared_scene_files(node: Node, graph: CatalogGraph) -> list[str]:
