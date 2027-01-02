@@ -570,7 +570,7 @@ _PASS_CHECKS: tuple[CheckInfo, ...] = (
     ),
     CheckInfo(
         ids.DAT_GEOMETRY_BOUNDS,
-        "the bbox of a file and of its STAC object holds every coordinate (full scan only)",
+        "the bbox of a file, of its row groups, and of its STAC object holds every coordinate (full scan only)",
         Severity.WARNING,
         ("PORTO-FMT-004",),
         stage="data",

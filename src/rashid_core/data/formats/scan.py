@@ -22,13 +22,19 @@ from rashid_core.data._results import UNREAD, DataDefect
 from rashid_core.data.checks import unchecked
 from rashid_core.data.formats._files import AssetFiles, error_text
 from rashid_core.data.formats.geoparquet import (
+    _Boxes,
+    _column_index,
     _column_of,
+    _covering_bboxes,
+    _covering_leaf_indices,
     _describes_primary,
     _geo_crs,
     _is_binary,
     _MalformedGeo,
+    _native_bboxes,
     _native_geo_columns,
     _native_primary,
+    _primary_entry,
     _resolve_native_crs,
     geo_metadata,
 )
@@ -128,8 +134,11 @@ class _Bounds:
     tolerance: float
     turn: float | None  # the length of the longitude circle, None for a projected CRS
     crs: CRS | None = None  # of the file, when the bbox is in WGS84 and the file is not
+    groups: dict[int, list[float]] | None = None  # the bbox of each row group, if they differ
+    covering: bool = False  # whether the boxes are those of a bbox covering
     outside: int = 0
     example: tuple[int, float, float] | None = None
+    shown: list[float] = field(default_factory=list)  # the bbox that the example is outside
     _transformer: Transformer | None = field(init=False, default=None)
 
     def __post_init__(self) -> None:
@@ -140,15 +149,20 @@ class _Bounds:
                 self.crs, CRS.from_epsg(_WGS84), always_xy=True
             )
 
-    def _misses(self, x: _Floats, y: _Floats) -> Any:
+    def _misses(self, x: _Floats, y: _Floats, owners: Any) -> Any:
         """Which points are not in the bbox. NaN is no coordinate, so it is never outside."""
         west, south, east, north = self.bbox
         slack = self.tolerance
         out = (y < south - slack) | (y > north + slack)
         if self.turn is None:
             return out | (x < west - slack) | (x > east + slack)
+        if self.covering:
+            # A reader compares the plain numbers of a covering. GeoParquet says that it does not
+            # apply to a geometry that crosses the antimeridian.
+            beside = (x < west - slack) | (x > east + slack)
+            return out | (beside & ~_can_cross(x, owners, self.turn) if beside.any() else beside)
         width = (east - west + (self.turn if east < west else 0)) + 2 * slack
-        out |= np.isinf(x)
+        out |= np.isinf(x) & ((x < west) | (x > east))
         if width >= self.turn:
             return out
         with np.errstate(invalid="ignore"):
@@ -168,15 +182,30 @@ class _Bounds:
             unplaced[batch.owners[failed & known]] = True
             x, y = np.where(failed, np.nan, x), np.where(failed, np.nan, y)
             at_pole = np.abs(y) >= _POLE_LATITUDE  # all meridians meet there
-        out = self._misses(np.where(at_pole, np.nan, x), y)
+        out = self._misses(np.where(at_pole, np.nan, x), y, batch.owners)
         outside = np.zeros(len(batch.placed), dtype=bool)
         outside[batch.owners[out]] = True
         rows = batch.rows(outside)
         if rows.size and self.example is None:
             at = np.flatnonzero(out & (batch.owners == batch.index[rows[0]]))[0]
             self.example = (first_row + int(rows[0]), float(x[at]), float(y[at]))
+            self.shown = self.bbox
         self.outside += len(rows)
         return unplaced
+
+
+def _can_cross(x: _Floats, owners: Any, turn: float) -> Any:
+    """For each coordinate, whether its geometry can cross the antimeridian.
+
+    Its range then has half a turn inside it, or is wider than that when its parts are split.
+    """
+    x = np.where(np.isfinite(x), x, np.nan)
+    low, high = np.full(owners.max() + 1, np.inf), np.full(owners.max() + 1, -np.inf)
+    np.fmin.at(low, owners, x)
+    np.fmax.at(high, owners, x)
+    half = turn / 2
+    past = ((low < half) & (high > half)) | ((low < -half) & (high > -half))
+    return (past | (high - low > half))[owners]
 
 
 @dataclass
@@ -187,12 +216,15 @@ class _Column:
     encoding: str
     declared: list[str]  # empty when the types are not known
     bounds: list[_Bounds]
+    skipped: dict[str, str]  # the statistics that are not all compared, how many are, and why
     found: dict[str, tuple[int, int]] = field(default_factory=dict)  # count and first row
     read: int = 0  # rows, which is fewer than the file has when a read failed
     lost: int = 0
     first_lost: int | None = None
+    empty: int = 0  # rows that are null or have no coordinate
 
-    def add(self, batch: _Batch, first_row: int) -> None:
+    def add(self, batch: _Batch, first_row: int, group: int) -> None:
+        self.empty += len(batch.index) - len(batch.rows(batch.placed | batch.lost))
         named = np.zeros(len(batch.lost), dtype=bool)
         for code, name in enumerate(batch.names):
             if name is None:  # text or other bytes can have a different header in each row
@@ -208,6 +240,10 @@ class _Column:
         # Without a bbox, only the type of a geometry matters, and its header is enough.
         lost = batch.lost.copy() if self.bounds else batch.lost & ~named
         for bounds in self.bounds:
+            if bounds.groups is not None:
+                if group not in bounds.groups:
+                    continue  # the statistics say that the row group has no geometry
+                bounds.bbox = bounds.groups[group]
             lost |= bounds.add(batch, first_row)
         rows = batch.rows(lost)
         if rows.size:
@@ -229,14 +265,20 @@ def check_geometries(
         return []
     total = parquet.metadata.num_rows
     defects: list[DataDefect] = []
-    for column in _columns(node, parquet):
+    with AT_ONCE:  # the boxes of a row group can need its rows
+        check_ended()
+        columns = list(_columns(node, files))
+    for column in columns:
+        defects += _skipped_defects(key, column, subject)
+        if not (column.bounds or column.declared):
+            continue  # nothing to compare the rows with
         try:
             with AT_ONCE:
-                for first_row, values in _batches(files, parquet, column.name):
+                for group, first_row, values in _batches(files, parquet, column.name):
                     check_ended()
                     batch = _batch(values, column.encoding)
                     column.read += len(batch.index)
-                    column.add(batch, first_row)
+                    column.add(batch, first_row, group)
         except _UnknownEncodingError as exc:
             message = f"{subject} geometry column '{column.name}' was not scanned: {exc}"
             claim = f"layout of {column.name}"
@@ -262,8 +304,9 @@ def check_geometries(
     return defects
 
 
-def _columns(node: Node, parquet: Any) -> Iterator[_Column]:
+def _columns(node: Node, files: AssetFiles) -> Iterator[_Column]:
     """The geometry columns that the metadata states something about."""
+    parquet = files.parquet()
     geo = geo_metadata(parquet)
     if isinstance(geo, _MalformedGeo):
         return
@@ -281,16 +324,32 @@ def _columns(node: Node, parquet: Any) -> Iterator[_Column]:
         # The geo key can have an entry for the primary column that says nothing about it.
         by_key = name in entries and (described or name != primary)
         crs = _crs(parquet, {**geo, "primary_column": name}, described=by_key)
-        listed = entry.get("geometry_types")
-        types = (
-            [name for name in listed if isinstance(name, str)] if isinstance(listed, list) else []
-        )
+        types = _listed_types(entry)
         bounds = [_file_bounds(name, entry, crs)]
         if crs is not None and name == primary:
             bounds.append(_catalog_bounds(node, crs))
+        by_group, skipped = _group_bounds(files, {**geo, "primary_column": name}, crs)
+        bounds += by_group
         claims = [claim for claim in bounds if claim is not None]
-        if claims or types:
-            yield _Column(name, str(entry.get("encoding", "WKB")), types, claims)
+        if claims or types or skipped:
+            encoding = str(entry.get("encoding", "WKB"))
+            yield _Column(name, encoding, types, claims, skipped)
+
+
+def _listed_types(entry: dict[str, Any]) -> list[str]:
+    listed = entry.get("geometry_types")
+    return [name for name in listed if isinstance(name, str)] if isinstance(listed, list) else []
+
+
+def _skipped_defects(key: str, column: _Column, subject: str) -> Iterator[DataDefect]:
+    for what, problem in column.skipped.items():
+        yield DataDefect(
+            DAT_GEOMETRY_BOUNDS,
+            Severity.INFO,
+            f"{subject} has {what} statistics for column '{column.name}', and {problem}",
+            key,
+            claim=f"unusable {what} statistics of {column.name}",
+        )
 
 
 def _crs(parquet: Any, geo: dict[str, Any], *, described: bool) -> CRS | None:
@@ -317,14 +376,76 @@ def _file_bounds(name: str, entry: dict[str, Any], crs: CRS | None) -> _Bounds |
     if not all(map(math.isfinite, corners)):
         return None
     label = f"the bbox of column '{name}' in the geo metadata"
+    tolerance, turn = _scale(crs, corners)
+    return _Bounds(label, corners, tolerance, turn)
+
+
+def _scale(crs: CRS | None, numbers: list[float]) -> tuple[float, float | None]:
+    """The tolerance in the unit of ``crs``, and the length of its longitude circle if it has one."""
     if crs is None:  # the rows and the bbox still share one, and small numbers can be degrees
-        small = max(map(abs, corners)) <= _TURN
-        return _Bounds(label, corners, *((_UNKNOWN_TOL, _TURN) if small else (_LENGTH_TOL, None)))
+        small = max(map(abs, numbers), default=0) <= _TURN
+        return (_UNKNOWN_TOL, _TURN) if small else (_LENGTH_TOL, None)
     unit = crs.axis_info[0].unit_conversion_factor if crs.axis_info else 1.0
     if not crs.is_geographic:
-        return _Bounds(label, corners, _LENGTH_TOL / unit, None)
+        return _LENGTH_TOL / unit, None
     degrees = math.degrees(unit)
-    return _Bounds(label, corners, _BBOX_TOL / degrees, _TURN / degrees)
+    return _BBOX_TOL / degrees, _TURN / degrees
+
+
+def _group_bounds(
+    files: AssetFiles, geo: dict[str, Any], crs: CRS | None
+) -> tuple[list[_Bounds], dict[str, str]]:
+    """The boxes that let a reader skip a row group, and why some of them cannot be compared."""
+    name = geo["primary_column"]
+    bounds: list[_Bounds] = []
+    skipped: dict[str, str] = {}
+    for read, what in ((_covering_bboxes, "covering"), (_native_bboxes, "native")):
+        label = f"the {what} statistics of its row group for column '{name}'"
+        covering = what == "covering"
+        found, problem = _read_boxes(read, files, geo)
+        boxes = dict(zip(found[1], found[0], strict=True)) if found else {}
+        groups = {number: list(box) for number, box in boxes.items() if not np.isnan(box).any()}
+        if len(groups) < len(boxes):
+            problem = "a box has a side that is not a number"
+        elif found is None and not problem:
+            problem = _why_no_boxes(files.parquet(), geo, what)
+        if problem:
+            amount = "not all" if groups else "none"
+            skipped[what] = f"{amount} of them were compared with the rows: {problem}"
+        if groups:
+            finite = [side for box in groups.values() for side in box if math.isfinite(side)]
+            tolerance, turn = _scale(crs, finite)
+            bounds.append(_Bounds(label, [], tolerance, turn, groups=groups, covering=covering))
+    return bounds, skipped
+
+
+def _why_no_boxes(parquet: Any, geo: dict[str, Any], what: str) -> str:
+    """Why a covering, or native statistics in some row group, give no boxes. Empty without them."""
+    meta = parquet.metadata
+    if not meta.num_rows:
+        return ""
+    no_box = "a row group has no usable box"
+    if what == "covering":
+        if _primary_entry(geo).get("covering") is None:
+            return ""
+        named = _covering_leaf_indices(parquet, geo) is not None
+        return no_box if named else "the covering does not name four number columns of the file"
+    leaf = _column_index(meta).get(geo["primary_column"])
+    some = leaf is not None and any(
+        getattr(meta.row_group(i).column(leaf), "geo_statistics", None) is not None
+        for i in range(meta.num_row_groups)
+    )
+    return no_box if some else ""
+
+
+def _read_boxes(
+    read: Callable[[Any, dict[str, Any]], _Boxes | None], files: AssetFiles, geo: dict[str, Any]
+) -> tuple[_Boxes | None, str]:
+    """The boxes, or why they cannot be read."""
+    try:
+        return read(files.parquet(), geo), ""
+    except Exception as exc:
+        return None, error_text(exc, files) or type(exc).__name__
 
 
 def _catalog_bounds(node: Node, crs: CRS) -> _Bounds | None:
@@ -337,8 +458,8 @@ def _catalog_bounds(node: Node, crs: CRS) -> _Bounds | None:
     return _Bounds(label, bbox, _BBOX_TOL, _TURN, None if wgs84 else crs)
 
 
-def _batches(files: AssetFiles, parquet: Any, name: str) -> Iterator[tuple[int, Any]]:
-    """The values of a column and the number of their first row, a bounded amount at a time."""
+def _batches(files: AssetFiles, parquet: Any, name: str) -> Iterator[tuple[int, int, Any]]:
+    """The row group, the first row, and the values of each batch of a column."""
     plain = files.parquet_stream()
     leaves = (parquet.schema.column(j) for j in range(len(parquet.schema)))
     is_binary = any(leaf.path == name and leaf.physical_type == "BYTE_ARRAY" for leaf in leaves)
@@ -369,7 +490,7 @@ def _batches(files: AssetFiles, parquet: Any, name: str) -> Iterator[tuple[int, 
                 values = _column_of(pa.Table.from_batches([batch]), name)
             except KeyError:  # structs are opened, but a row of a list has many geometries
                 raise _UnknownEncodingError("it is inside a list or a map") from None
-            yield first_row, values
+            yield number, first_row, values
             first_row += batch.num_rows
 
 
@@ -473,6 +594,7 @@ def _type_defects(key: str, column: _Column, scanned: str, subject: str) -> list
     if not column.declared or not others:
         return []
     shown = [f"{count} {name}, first in row {row}" for name, (count, row) in others.items()]
+    empty = f"; {column.empty} are null or empty" if column.empty else ""
     more = f"; and {len(shown) - _SHOWN} more types" if len(shown) > _SHOWN else ""
     return [
         DataDefect(
@@ -480,7 +602,7 @@ def _type_defects(key: str, column: _Column, scanned: str, subject: str) -> list
             Severity.WARNING,
             f"{subject} declares the geometry types {', '.join(column.declared)} for column"
             f" '{column.name}', but {sum(count for count, _ in others.values())} of {scanned}"
-            f" hold others: {'; '.join(shown[:_SHOWN])}{more} (rows count from 0)",
+            f" hold others: {'; '.join(shown[:_SHOWN])}{more} (rows count from 0{empty})",
             key,
             expected=sorted(column.found),
             actual=column.declared,
@@ -504,7 +626,7 @@ def _bounds_defects(key: str, column: _Column, scanned: str, subject: str) -> li
                 DAT_GEOMETRY_BOUNDS,
                 Severity.WARNING,
                 f"{subject} has {bounds.outside} of {scanned} with a coordinate outside"
-                f" {bounds.label}, {format_bbox(bounds.bbox)}; for example, row {row} (counted"
+                f" {bounds.label}, {format_bbox(bounds.shown)}; for example, row {row} (counted"
                 f" from 0) has the point {x:.4f}, {y:.4f}",
                 key,
                 fix_hint="compute the bbox from the geometries, or correct these rows",

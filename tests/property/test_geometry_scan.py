@@ -63,7 +63,12 @@ def _wkb(row: Any) -> bytes | None:
 
 
 def _scan(
-    array: pa.Array, entry: dict[str, Any], item: list[float] | None = None, *, size: int = 8 << 20
+    array: pa.Array,
+    entry: dict[str, Any],
+    item: list[float] | None = None,
+    *,
+    size: int = 8 << 20,
+    covering: pa.Array | None = None,
 ) -> list[DataDefect]:
     """What the scan says about a file of ``array``, read in batches of ``size`` bytes."""
     geo = {
@@ -71,7 +76,8 @@ def _scan(
         "primary_column": "geometry",
         "columns": {"geometry": {"encoding": "WKB", "geometry_types": [], **entry}},
     }
-    table = pa.table({"geometry": array}).replace_schema_metadata({"geo": json.dumps(geo)})
+    columns = {"geometry": array} if covering is None else {"geometry": array, "bbox": covering}
+    table = pa.table(columns).replace_schema_metadata({"geo": json.dumps(geo)})
     data = {} if item is None else {"bbox": item}
     node = Node(PurePosixPath("i.json"), Path("i.json"), "item", "i", data)
     with TemporaryDirectory() as tmp, mock.patch.object(scan, "_BATCH_BYTES", size):
@@ -180,3 +186,24 @@ def test_geoarrow_points_and_wkb_points_give_the_same_findings(
     kind = pa.struct([("x", pa.float64()), ("y", pa.float64())])
     arrow = pa.array([None if p is None else {"x": p[0], "y": p[1]} for p in points], kind)
     assert _scan(pa.array(wkb, pa.binary()), entry) == _scan(arrow, {**entry, "encoding": "point"})
+
+
+@given(
+    points=st.lists(st.one_of(st.none(), st.tuples(_lon, _lat)), min_size=1, max_size=20),
+    moved=st.sets(st.integers(0, 19)),
+)
+def test_the_rows_outside_the_statistics_of_their_row_group_are_counted(
+    points: list[tuple[float, float] | None], moved: set[int]
+) -> None:
+    """Row groups hold five rows. A moved row lies north of each box, which the covering keeps."""
+    corners = ("xmin", "ymin", "xmax", "ymax")
+    boxes = [None if p is None else dict(zip(corners, (*p, *p), strict=True)) for p in points]
+    covering = pa.array(boxes, pa.struct([(corner, pa.float64()) for corner in corners]))
+    entry = {"covering": {"bbox": {corner: ["bbox", corner] for corner in corners}}}
+    placed = [
+        None if p is None else shapely.to_wkb(shapely.Point(p[0], 95 if i in moved else p[1]))
+        for i, p in enumerate(points)
+    ]
+    defects = _scan(pa.array(placed, pa.binary()), entry, covering=covering)
+    wrong = [i for i in sorted(moved) if i < len(points) and points[i] is not None]
+    assert _count(defects, DAT_GEOMETRY_BOUNDS) == len(wrong)

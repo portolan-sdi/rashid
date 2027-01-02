@@ -399,6 +399,200 @@ def test_a_second_geometry_column_has_its_own_bbox(tmp_path: Path) -> None:
     assert "column 'label'" in finding.message
 
 
+def _with_covering(root: Path, lines: list[str], boxes: list[Any]) -> Path:
+    """Rows of ``lines`` whose covering holds ``boxes``, two in each row group."""
+    corners = ("xmin", "ymin", "xmax", "ymax")
+    paths = {corner: ["bbox", corner] for corner in corners}
+    _with_geometry(root, [_wkb(line) for line in lines], covering={"bbox": paths})
+    kind = pa.struct([(corner, pa.float32()) for corner in corners])
+    values = [None if box is None else dict(zip(corners, box, strict=True)) for box in boxes]
+    table = pq.read_table(_file(root)).append_column("bbox", pa.array(values, kind))
+    pq.write_table(table, _file(root), row_group_size=2)
+    _declare(root, [-180, -90, 180, 90])
+    return root
+
+
+def test_a_covering_that_a_row_does_not_fit_is_reported(tmp_path: Path) -> None:
+    """A reader that skips the row group by its statistics does not find the row."""
+    lines = ["LINESTRING (5 51, 6 52)"] * 5
+    boxes: list[Any] = [(5, 51, 6, 52)] * 5
+    assert _findings(_with_covering(tmp_path, lines, boxes), DAT_GEOMETRY_BOUNDS) == []
+    boxes[2:4] = [(5, 51, 5.5, 52)] * 2
+    (finding,) = _findings(_with_covering(tmp_path, lines, boxes), DAT_GEOMETRY_BOUNDS)
+    assert finding.severity is Severity.WARNING
+    assert (
+        "2 of 5 rows with a coordinate outside the covering statistics of its row group for column"
+        " 'geometry', [5.0000, 51.0000, 5.5000, 52.0000]; for example, row 2 (counted from 0)"
+    ) in finding.message
+
+
+def test_a_covering_does_not_apply_to_a_row_across_the_antimeridian(tmp_path: Path) -> None:
+    split = "MULTILINESTRING ((179 0, 180 1), (-180 1, -179 2))"
+    root = _with_covering(tmp_path, ["POINT (10 1)", split], [(10, 1, 10, 1), (179, 0, -179, 2)])
+    assert _findings(root, DAT_GEOMETRY_BOUNDS) == []
+
+
+@pytest.mark.parametrize("line", ["LINESTRING (-170 1, 170 1)", "LINESTRING (-170 60, 170 60)"])
+def test_only_the_longitude_of_a_wide_row_is_left_out(tmp_path: Path, line: str) -> None:
+    """The antimeridian says nothing about latitude, where a reader skips the row group too."""
+    root = _with_covering(tmp_path, [line], [(10, 0, 20, 2)])
+    found = _findings(root, DAT_GEOMETRY_BOUNDS)
+    assert len(found) == ("60" in line)
+
+
+def test_a_covering_is_compared_as_plain_numbers(tmp_path: Path) -> None:
+    """A reader that filters on -170 does not find 190, although both are one meridian."""
+    root = _with_covering(tmp_path, ["POINT (-170 1)"], [(190, 1, 190, 1)])
+    assert "1 of 1 rows" in _findings(root, DAT_GEOMETRY_BOUNDS)[0].message
+
+
+@pytest.mark.parametrize("half", [180, 200])
+@pytest.mark.parametrize("side", [1, -1])
+def test_a_row_in_one_piece_across_the_antimeridian_is_left_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, half: int, side: int
+) -> None:
+    """GeoParquet then asks for a covering whose xmin is larger than its xmax. 200 is in grads."""
+    if half == 200:
+        monkeypatch.setattr(scan, "_geo_crs", lambda _geo: CRS.from_epsg(4807))
+    line = f"LINESTRING ({side * (half - 1)} 1, {side * (half + 1)} 1)"
+    lines = [line, f"POINT ({side * 170} 1)"]
+    boxes = [(half - 1, 1, 1 - half, 1), (side * 170, 1, side * 170, 1)]
+    assert _findings(_with_covering(tmp_path, lines, boxes), DAT_GEOMETRY_BOUNDS) == []
+    lines[0] = f"LINESTRING ({side * (half - 2)} 1, {side * (half - 1)} 1)"
+    found = _findings(_with_covering(tmp_path, lines, boxes), DAT_GEOMETRY_BOUNDS)
+    assert ["covering statistics" in f.message for f in found] == [True]
+
+
+def test_the_other_sides_of_a_box_without_an_end_are_compared(tmp_path: Path) -> None:
+    lines = ["POINT (5 51)", "POINT (7 51)", "POINT (5 51)"]
+    boxes = [(5, 51, 5, float("inf"))] * 2 + [(7, 51, 7, 51)]
+    (finding,) = _findings(_with_covering(tmp_path, lines, boxes), DAT_GEOMETRY_BOUNDS)
+    assert "2 of 3 rows" in finding.message
+
+
+def test_native_statistics_that_a_row_does_not_fit_are_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = parquet_item(tmp_path)
+    assets.write_native_geoparquet(_file(root), points=[(5.0, 51.0), (6.0, 51.0)])
+    _declare(root, [-180, -90, 180, 90])
+    assert _findings(root, DAT_GEOMETRY_BOUNDS) == []
+    monkeypatch.setattr(scan, "_native_bboxes", lambda *_: ([(5.0, 51.0, 5.0, 51.0)], [0]))
+    (finding,) = _findings(root, DAT_GEOMETRY_BOUNDS)
+    assert "1 of 2 rows with a coordinate outside the native statistics" in finding.message
+
+
+@pytest.mark.parametrize("what", ["covering", "native"])
+def test_statistics_that_cannot_be_read_are_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, what: str
+) -> None:
+    """Other checks read them only for the primary column, and the native ones not always."""
+
+    def fail(*_: Any) -> None:
+        raise OSError("damaged")
+
+    root = _with_covering(tmp_path, ["POINT (5 51)"], [(5, 51, 5, 51)])
+    assert _findings(root, DAT_GEOMETRY_BOUNDS) == []
+    monkeypatch.setattr(scan, f"_{what}_bboxes", fail)
+    (finding,) = _findings(root, DAT_GEOMETRY_BOUNDS)
+    assert finding.severity is Severity.INFO
+    assert (
+        f"{what} statistics for column 'geometry', and none of them were compared with the rows:"
+        " damaged"
+    ) in finding.message
+
+
+@pytest.mark.parametrize("types", [["Point"], []])
+def test_a_covering_without_a_usable_box_is_reported_for_a_second_column(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, types: list[str]
+) -> None:
+    """Its rows are read only if the metadata says something else to compare them with."""
+    read: list[str] = []
+    batches = scan._batches
+
+    def watched(files: AssetFiles, parquet: Any, name: str) -> Any:
+        read.append(name)
+        return batches(files, parquet, name)
+
+    monkeypatch.setattr(scan, "_batches", watched)
+    root = _with_covering(tmp_path, ["POINT (5 51)"], [(5, 51, 5, 51)])
+    table = pq.read_table(_file(root))
+    pq.write_table(table.append_column("label", table["geometry"]), _file(root))
+    paths = {corner: ["absent", corner] for corner in ("xmin", "ymin", "xmax", "ymax")}
+    entry = {"encoding": "WKB", "geometry_types": types, "covering": {"bbox": paths}}
+    assets.edit_geo(_file(root), lambda geo: geo["columns"].update(label=entry))
+    (finding,) = _findings(root, DAT_GEOMETRY_BOUNDS)
+    assert (
+        "covering statistics for column 'label', and none of them were compared" in finding.message
+    )
+    assert finding.message.endswith("the covering does not name four number columns of the file")
+    assert read == ["geometry", "label"][: 1 + len(types)]
+
+
+@pytest.mark.parametrize("groups", [0, 1])
+def test_a_covering_of_a_file_without_rows_is_not_reported(tmp_path: Path, groups: int) -> None:
+    root = _with_covering(tmp_path, ["POINT (5 51)"], [(5, 51, 5, 51)])
+    empty = pq.read_table(_file(root)).slice(0, 0)
+    with pq.ParquetWriter(_file(root), empty.schema) as writer:
+        if groups:
+            writer.write_table(empty)
+    assert pq.read_metadata(_file(root)).num_row_groups == groups
+    assert _findings(root, DAT_GEOMETRY_BOUNDS) == []
+
+
+def test_native_statistics_of_only_some_row_groups_are_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = parquet_item(tmp_path)
+    assets.write_native_geoparquet(_file(root), points=[(5.0, 51.0)])
+    _declare(root, [-180, -90, 180, 90])
+    monkeypatch.setattr(scan, "_native_bboxes", lambda *_: None)
+    (finding,) = _findings(root, DAT_GEOMETRY_BOUNDS)
+    assert "native statistics for column 'geometry', and none of them were" in finding.message
+
+
+@pytest.mark.parametrize(("usable", "amount"), [(0, "none"), (1, "not all")])
+def test_a_box_that_is_not_a_number_is_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, usable: int, amount: str
+) -> None:
+    root = _with_covering(tmp_path, ["POINT (5 51)"] * 4, [(5, 51, 5, 51)] * 4)
+    boxes = [(5.0, float("nan"), 5.0, 51.0), (5.0, 51.0, 5.0, 51.0)][: usable + 1]
+    monkeypatch.setattr(scan, "_covering_bboxes", lambda *_: (boxes, [*range(usable + 1)]))
+    (finding,) = _findings(root, DAT_GEOMETRY_BOUNDS)
+    assert finding.message.endswith(
+        f"{amount} of them were compared with the rows: a box has a side that is not a number"
+    )
+
+
+def test_one_row_group_without_a_box_leaves_the_others_uncompared(tmp_path: Path) -> None:
+    """The info says so, because the first group does not fit its box."""
+    lines = ["POINT (5 51)"] * 4
+    root = _with_covering(tmp_path, lines, [(7, 51, 7, 51)] * 2 + [None] * 2)
+    (finding,) = _findings(root, DAT_GEOMETRY_BOUNDS)
+    assert finding.severity is Severity.INFO
+    assert finding.message.endswith(
+        "none of them were compared with the rows: a row group has no usable box"
+    )
+
+
+def test_native_statistics_without_an_end_hold_an_infinite_point(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    inf = float("inf")
+    root = parquet_item(tmp_path)
+    assets.write_native_geoparquet(_file(root), points=[(5.0, 51.0), (inf, 51.0)])
+    monkeypatch.setattr(scan, "_native_bboxes", lambda *_: ([(5.0, 51.0, inf, 51.0)], [0]))
+    messages = [f.message for f in _findings(root, DAT_GEOMETRY_BOUNDS)]
+    assert not any("native statistics" in message for message in messages)
+
+
+def test_empty_rows_are_counted_beside_the_types(tmp_path: Path) -> None:
+    rows = [_wkb(text) for text in (_HERE, None, "POINT EMPTY", "POINT (5 52)")]
+    root = _with_geometry(tmp_path, rows, geometry_types=["Polygon"])
+    (finding,) = _findings(root, DAT_GEOMETRY_TYPES)
+    assert "2 Point, first in row 0 (rows count from 0; 2 are null or empty)" in finding.message
+
+
 def test_each_partition_file_is_scanned(tmp_path: Path) -> None:
     builder = CatalogBuilder(tmp_path)
     builder.collection("roads", assets={}, **{"partition:glob": "parts/*.parquet"})
