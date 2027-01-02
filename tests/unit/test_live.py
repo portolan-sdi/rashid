@@ -2741,6 +2741,19 @@ def test_strict_without_the_live_pass_is_refused(
         validate(catalog.write(), options=ValidationOptions(live=live, live_strict=True))
 
 
+def test_the_store_past_the_limit_is_named_as_not_checked(catalog: CatalogBuilder) -> None:
+    kind = "application/vnd.zarr; version=3"
+    assets = {
+        f"z{i:03}": {"href": f"https://h.example/{i:03}.zarr", "type": kind}
+        for i in range(_MAX_ZARR_PROBES + 1)
+    }
+    catalog.collection("roads", assets=assets)
+    findings = validate_live(CatalogGraph.load(catalog.write()), FakeProber())
+    (limit,) = [f for f in findings if "the pass probes" in f.message]
+    assert limit.json_pointer == f"/assets/z{_MAX_ZARR_PROBES:03}/href"
+    assert "this store and the ones after it were not checked" in limit.message
+
+
 def test_strict_asks_the_stores_of_the_publish_host_first(catalog: CatalogBuilder) -> None:
     kind = "application/vnd.zarr; version=3"
     hrefs = [f"https://up.example/{i}.zarr" for i in range(_MAX_ZARR_PROBES)] + ["./own.zarr"]

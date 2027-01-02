@@ -2084,7 +2084,7 @@ def _check_zarr_cors(
                 node,
                 key,
                 f"the catalog declares {len(stores)} Zarr stores and the pass probes"
-                f" {_MAX_ZARR_PROBES}; the stores after this one were not checked",
+                f" at most {_MAX_ZARR_PROBES}; this store and the ones after it were not checked",
             )
         )
     return findings
