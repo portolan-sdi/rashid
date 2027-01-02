@@ -1236,25 +1236,30 @@ def test_default_head_falls_back_to_urllib(
     assert request.get_method() == "HEAD"
 
 
-def test_default_head_does_not_ask_a_dead_host_twice(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A transport failure has no answer to read again; urllib would only wait again."""
+def test_default_head_asks_a_dead_host_once_more(monkeypatch: pytest.MonkeyPatch) -> None:
+    """obstore does not say which host of a redirect failed, so urllib asks once, without a retry."""
     dead = _store.StoreError("HEAD https://data.example.org/x: error sending request")
 
     def fail(url: str) -> int:  # noqa: ARG001 - replacement HEAD probe accepts a URL
         raise dead
 
     requests: list[Request] = []
+
+    def refuse(request: Request, *, timeout: float) -> None:  # noqa: ARG001 - network opener signature
+        requests.append(request)
+        raise OSError("connection refused")
+
     monkeypatch.setattr(_store, "head_size", fail)
-    monkeypatch.setattr(_store._probe_opener(), "open", _recorder(requests))
+    monkeypatch.setattr(_store._probe_opener(), "open", refuse)
 
     with pytest.raises(_store.StoreError, match="error sending request") as raised:
         _DefaultProber().head(_URL)
     assert raised.value is dead
-    assert requests == []
+    assert len(requests) == 1
 
 
 def test_default_head_reports_a_dead_host_once(catalog: CatalogBuilder) -> None:
-    """The real prober against a closed port: one PTL-LIV-000, no urllib retry."""
+    """The real prober against a closed port: one PTL-LIV-000."""
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]

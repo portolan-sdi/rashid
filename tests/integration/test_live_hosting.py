@@ -2,24 +2,33 @@
 
 from __future__ import annotations
 
+import socket
 from collections.abc import Iterator
+from typing import Any
+from urllib.error import URLError
+from urllib.request import Request
 
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from rashid_core import validate_live
+from rashid_core import _store, validate_live
+from rashid_core._href import containment_href, href_host
 from rashid_core._media import PARQUET_MEDIA_TYPE
 from rashid_core.catalog import CatalogGraph
 from rashid_core.ids import (
     LIV_CORS_ORIGIN,
     LIV_CORS_PREFLIGHT,
     LIV_HEAD_LENGTH,
+    LIV_LINK_TARGET,
     LIV_NOT_SERVED,
     LIV_OFF_HTTPS,
+    LIV_RANGE,
     LIV_UNAVAILABLE,
+    ZAR_CORS,
 )
 from rashid_core.live import ProbeResponse, _DefaultProber
+from rashid_core.model import Severity
 from tests._https import HttpsServer, Route, serving
 from tests.conftest import CatalogBuilder
 from tests.integration.test_live_redirects import _check
@@ -136,7 +145,7 @@ def test_two_heads_that_redirect_to_two_bad_places_fail_apart(host: HttpsServer)
 
     rules = [f.rule_id for f in _check(host.url("x"))]
 
-    assert rules == [LIV_OFF_HTTPS, LIV_UNAVAILABLE]
+    assert rules == [LIV_OFF_HTTPS, LIV_CORS_ORIGIN]
 
 
 def test_a_plain_head_that_drops_hides_no_cross_origin_failure(
@@ -261,3 +270,248 @@ def test_get_and_head_must_both_permit_the_read(
     rules = [f.rule_id for f in _check(module_host.url("x"))]
 
     assert rules == ([] if get == head == "*" else [LIV_CORS_ORIGIN])
+
+
+# --- a redirect to a host that is down ---------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def dead_url() -> Iterator[str]:
+    """A URL on a port that refuses connections: it is bound and nothing listens."""
+    with socket.socket() as closed:
+        closed.bind(("127.0.0.1", 0))
+        yield f"https://127.0.0.1:{closed.getsockname()[1]}/x?sig=secret"
+
+
+def _moved(location: str, **headers: str) -> Route:
+    return Route(status=302, headers={**_POLICY, "Location": location, **headers})
+
+
+def test_a_dead_redirect_target_keeps_the_answers_of_the_publish_host(
+    host: HttpsServer, dead_url: str
+) -> None:
+    """The redirect denies the read, its target is down, and the next asset is still checked."""
+    host.routes["/a"] = _moved(dead_url, **{"Access-Control-Allow-Origin": "https://else.org"})
+    host.routes["/x"] = Route(body=_BODY, headers=_without("Accept-Ranges"))
+
+    findings = _check(host.url("a"), host.url("x"))
+
+    rules = [f.rule_id for f in findings]
+    assert rules == [LIV_UNAVAILABLE, LIV_CORS_ORIGIN, LIV_RANGE]
+    named = containment_href(dead_url)
+    assert f"redirects to {named}, which failed" in findings[0].message
+    assert all("secret" not in f.message for f in findings)
+
+
+def test_a_dead_redirect_target_is_connected_to_once(
+    host: HttpsServer, dead_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every asset behind it is named, and each costs its own host one HEAD."""
+    for path in ("/a", "/b", "/c"):
+        host.routes[path] = _moved(dead_url)
+    sent: list[str] = []
+    send = _store._send_probe
+
+    def record(request: Request) -> tuple[int, Any]:
+        sent.append(href_host(request.full_url))
+        return send(request)
+
+    monkeypatch.setattr(_store, "_send_probe", record)
+
+    findings = _check(*(host.url(name) for name in "abc"))
+
+    assert ["asset 'a" in f.message for f in findings] == [True, False, True, True]
+    assert "did not run" in findings[1].message
+    assert sorted(s.path for s in host.seen if s.method == "HEAD") == ["/a", "/b", "/c"]
+    assert sent.count(href_host(dead_url)) == 1
+
+
+@pytest.mark.parametrize(
+    ("target", "error"),
+    [("", URLError("refused")), ("localhost", ConnectionResetError("connection reset"))],
+    ids=["same-host", "one-file-of-another-host"],
+)
+def test_one_failed_redirect_does_not_condemn_a_host_that_is_up(
+    host: HttpsServer, monkeypatch: pytest.MonkeyPatch, target: str, error: OSError
+) -> None:
+    base = host.base.replace("127.0.0.1", target) if target else ""
+    host.routes["/a"] = _moved(f"{base}/broken")
+    host.routes["/b"] = _moved(f"{base}/x")
+    send = _store._send_probe
+
+    def drop(request: Request) -> tuple[int, Any]:
+        if request.full_url.endswith("/broken"):
+            raise error
+        return send(request)
+
+    monkeypatch.setattr(_store, "_send_probe", drop)
+    prober = _DefaultProber()
+
+    assert prober.get_range(host.url("a")).failed is not None
+    assert prober.get_range(host.url("b")).status == 206
+
+
+def test_a_dead_target_is_named_when_the_get_failed_otherwise(
+    host: HttpsServer, dead_url: str
+) -> None:
+    host.routes["/x"] = Route(status=503)
+    host.routes["HEAD /x"] = _moved(dead_url)
+
+    findings = _check(host.url("x"))
+
+    assert sum("returned 503" in f.message for f in findings) == 1
+    assert sum("which failed" in f.message for f in findings) == 1
+
+
+def test_a_busy_head_is_named_when_the_get_met_a_dead_target(
+    host: HttpsServer, dead_url: str
+) -> None:
+    host.routes["/x"] = _moved(dead_url)
+    host.routes["HEAD /x"] = Route(status=503)
+
+    findings = _check(host.url("x"))
+
+    assert sum("returned 503" in f.message for f in findings) == 1
+    assert sum("which failed" in f.message for f in findings) == 1
+
+
+def test_two_heads_that_meet_two_dead_targets_are_named_apart(
+    host: HttpsServer, dead_url: str
+) -> None:
+    other = dead_url.replace("127.0.0.1", "localhost")
+    host.routes["HEAD /x"] = _moved(dead_url)
+    host.routes["HEAD /x"].with_origin = _moved(other)
+
+    messages = [f.message for f in _check(host.url("x"))]
+
+    assert sum("https://localhost:" in message for message in messages) == 1
+    assert sum("which failed" in message for message in messages) == 2
+
+
+def test_an_asset_behind_a_dead_target_does_not_stop_the_next(
+    host: HttpsServer, dead_url: str
+) -> None:
+    """The ranged GET goes to another asset, so only the HEAD meets the dead target."""
+    host.routes["/b"] = _moved(dead_url)
+    host.routes["/c"] = Route(status=404)
+
+    findings = _check(host.url("x"), host.url("b"), host.url("c"))
+
+    assert [f.rule_id for f in findings] == [LIV_UNAVAILABLE, LIV_NOT_SERVED]
+
+
+def test_a_zarr_store_behind_a_dead_target_is_not_judged(
+    host: HttpsServer, dead_url: str, catalog: CatalogBuilder
+) -> None:
+    host.routes["/t.zarr/zarr.json"] = _moved(dead_url)
+    store = {"href": host.url("t.zarr"), "type": "application/vnd.zarr; version=3"}
+    catalog.collection("roads", assets={"a": {**store, "roles": ["data"]}})
+
+    findings = validate_live(CatalogGraph.load(catalog.write()))
+
+    (finding,) = [f for f in findings if f.rule_id == ZAR_CORS]
+    assert finding.severity is Severity.INFO
+    assert "was not checked" in finding.message
+
+
+def test_a_link_behind_a_dead_target_is_unreachable_not_broken(
+    host: HttpsServer, dead_url: str, catalog: CatalogBuilder
+) -> None:
+    host.routes["/AGENTS.md"] = _moved(dead_url)
+    host.routes["/catalog.json"] = Route(body=b"{}", headers=dict(_POLICY))
+
+    findings = validate_live(CatalogGraph.load(catalog.write()), base_url=host.base)
+
+    broken = [f.message for f in findings if f.rule_id == LIV_LINK_TARGET]
+    assert len(broken) == 1
+    assert "README.md" in broken[0]
+    assert any("AGENTS.md" in f.message and "which failed" in f.message for f in findings)
+
+
+@pytest.mark.parametrize(("crawled", "broken"), [(404, True), (200, False)])
+def test_a_link_that_the_crawl_found_missing_stays_an_error(
+    host: HttpsServer, dead_url: str, catalog: CatalogBuilder, crawled: int, *, broken: bool
+) -> None:
+    catalog.collection(
+        "roads",
+        assets={"a": {"href": host.url("t.pmtiles"), "type": "application/vnd.pmtiles"}},
+        links=[{"rel": "pmtiles", "href": host.url("t.pmtiles")}],
+    )
+    host.routes["/t.pmtiles"] = _moved(dead_url)
+
+    findings = validate_live(
+        CatalogGraph.load(catalog.write()),
+        base_url=host.base,
+        known_statuses={host.url("t.pmtiles"): crawled},
+    )
+
+    named = [f for f in findings if f.rule_id == LIV_LINK_TARGET and "t.pmtiles" in f.message]
+    assert bool(named) is broken
+
+
+def test_a_cross_origin_head_behind_a_dead_target_is_unreachable(
+    host: HttpsServer, dead_url: str
+) -> None:
+    host.routes["HEAD /x-origin"] = _moved(dead_url)
+
+    findings = _check(host.url("x"), prober=_OriginFails())
+
+    assert [f.rule_id for f in findings] == [LIV_UNAVAILABLE]
+    assert "a cross-origin HEAD of" in findings[0].message
+
+
+def test_a_head_redirect_that_denies_the_read_is_reported_beside_its_dead_target(
+    host: HttpsServer, dead_url: str
+) -> None:
+    host.routes["HEAD /x"] = _moved(dead_url, **{"Access-Control-Allow-Origin": "https://else.org"})
+
+    rules = [f.rule_id for f in _check(host.url("x"))]
+
+    assert rules == [LIV_CORS_ORIGIN, LIV_UNAVAILABLE]
+
+
+def test_a_redirect_target_that_answers_again_is_asked_again(host: HttpsServer) -> None:
+    dead = {href_host(host.url("")): "connection refused"}
+    _store.probe(host.url("x"), "GET", {}, dead=dead)
+    assert dead == {}
+
+
+@given(chain=st.lists(st.sampled_from(["*", None]), min_size=1, max_size=4))
+def test_a_dead_end_never_hides_the_redirect_that_blocks_the_read(
+    module_host: HttpsServer, dead_url: str, chain: list[str | None]
+) -> None:
+    """Whatever the length of the chain, the dead target is named and the first bad hop too."""
+    _reset(module_host)
+    for index, allow in enumerate(chain):
+        last = index == len(chain) - 1
+        route = _moved(dead_url if last else f"/{index + 1}")
+        if allow is None:
+            del route.headers["Access-Control-Allow-Origin"]
+        module_host.routes[f"/{index}"] = route
+
+    findings = _check(module_host.url("0"), media_type="image/png")
+
+    blocked = [f.message for f in findings if f.rule_id == LIV_CORS_ORIGIN]
+    assert len(blocked) == (1 if None in chain else 0)
+    assert all(module_host.url(str(chain.index(None))) in message for message in blocked)
+    assert any("which failed" in f.message for f in findings)
+
+
+@pytest.mark.parametrize("status", [503, None])
+def test_a_file_that_is_busy_once_is_served_also_on_a_host_with_a_dead_redirect(
+    host: HttpsServer, dead_url: str, status: int | None
+) -> None:
+    host.routes["/moved"] = _moved(dead_url)
+    host.routes["/y"] = host.routes["/x"]
+
+    class _BusyOnce(_DefaultProber):
+        def _send(self, url: str, method: str, headers: dict[str, str]) -> ProbeResponse:
+            if "/y" not in url:
+                return super()._send(url, method, headers)
+            if status is None:
+                raise OSError("connection reset")
+            return ProbeResponse(status, {})
+
+    prober = _BusyOnce()
+    assert prober.head(host.url("moved")).failed is not None
+    assert prober.head(host.url("y")).status == 200

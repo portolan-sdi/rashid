@@ -11,18 +11,20 @@ import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from functools import cache
 from http import HTTPStatus
 from itertools import chain
 from typing import TYPE_CHECKING, Any
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 
 from rashid_core import _trace
 from rashid_core._href import (
+    containment_href,
     has_credentials,
+    href_host,
     iri_to_uri,
     is_https_href,
     object_location,
@@ -210,7 +212,7 @@ _MAX_REDIRECTS = 20
 class Hop:
     """One answer of a probe's redirect chain, and the request that got it.
 
-    ``stopped`` says why a browser gives up at this redirect instead of following it.
+    ``stopped`` says why a browser gives up at this redirect, and ``failed`` why its target did not answer.
     """
 
     url: str
@@ -218,6 +220,7 @@ class Hop:
     status: int
     headers: list[tuple[str, str]]
     stopped: str | None = None
+    failed: str | None = None
 
 
 def _send_probe(request: Request) -> tuple[int, Any]:
@@ -242,16 +245,53 @@ def _next_url(url: str, location: str, followed: int) -> tuple[str | None, str |
     return target, None
 
 
-def probe(url: str, method: str, headers: dict[str, str], *, exact: bool = False) -> list[Hop]:
+def _send_hop(request: Request, hops: list[Hop], dead: dict[str, str]) -> tuple[int, Any] | None:
+    """One answer of a chain; None, with the reason on the last of ``hops``, when its target is down.
+
+    ``dead`` maps each other host that did not answer to its error, so nobody waits for it twice.
+    """
+    host = href_host(request.full_url)
+    if not hops:
+        sent = _send_probe(request)
+        dead.pop(host, None)  # it answers again
+        return sent
+    answered = {href_host(hop.url) for hop in hops}
+    reason = None if host in answered else dead.get(host)
+    if reason is None:
+        try:
+            return _send_probe(request)
+        except Exception as exc:  # urllib raises many types; the message is what matters
+            reason = str(exc)
+            # A URLError means that no answer came; a reset or any other error can concern one file.
+            down = isinstance(exc, URLError) and not isinstance(exc.reason, ConnectionResetError)
+            if down and host not in answered:
+                dead[host] = reason
+    failed = f"{containment_href(request.full_url)}, which failed: {reason}"
+    hops[-1] = replace(hops[-1], failed=failed)
+    return None
+
+
+def probe(
+    url: str,
+    method: str,
+    headers: dict[str, str],
+    *,
+    exact: bool = False,
+    dead: dict[str, str] | None = None,
+) -> list[Hop]:
     """Every answer to one probe: each https redirect it followed, then the last one.
 
     An ``Origin`` becomes ``null`` once the chain changes origin, as Fetch says. Nothing is retried.
     """
     hops: list[Hop] = []
+    dead = {} if dead is None else dead
     while True:
         request = _request(url, method, headers, exact=exact or bool(hops))
         url = request.full_url  # a relative Location resolves against the URL sent
-        status, answered = _send_probe(request)
+        answer = _send_hop(request, hops, dead)
+        if answer is None:
+            return hops
+        status, answered = answer
         target, stopped = None, None
         location = answered.get("location")
         # A preflight never follows a redirect, and no probe follows one off https.

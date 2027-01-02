@@ -9,6 +9,7 @@ import logging
 import re
 from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from http import HTTPStatus
 from itertools import chain, islice
@@ -110,6 +111,7 @@ class ProbeResponse:
     origin: str | None = _PROBE_ORIGIN  # the Origin sent, which a redirect can change to "null"
     redirects: tuple[ProbeResponse, ...] = ()  # each redirect followed to get here, in order
     stopped: str | None = None  # why a browser gives up at this redirect
+    failed: str | None = None  # the target of this redirect that did not answer, and why
 
     def header(self, name: str) -> str | None:
         return self.headers.get(name.lower())
@@ -123,10 +125,12 @@ class ProbeResponse:
         return self.status in (HTTPStatus.NOT_FOUND, HTTPStatus.GONE)
 
     def unreachable(self) -> bool:
-        """The host throttled the request or failed to answer it, which settles nothing.
+        """The host, or the target of its redirect, did not answer the request, which settles nothing.
 
         A 501 settles it: the host does not support the request.
         """
+        if self.failed is not None:
+            return True
         if self.status == HTTPStatus.NOT_IMPLEMENTED:
             return False
         return (
@@ -263,7 +267,12 @@ def _lower_headers(items: Any) -> dict[str, str]:
 
 
 def _probe_response(
-    url: str, method: str, headers: dict[str, str], *, exact: bool = False
+    url: str,
+    method: str,
+    headers: dict[str, str],
+    *,
+    exact: bool = False,
+    dead: dict[str, str] | None = None,
 ) -> ProbeResponse:
     """The last answer of a probe, holding the redirects before it. A 4xx or 5xx is an answer too."""
     hops = [
@@ -273,8 +282,9 @@ def _probe_response(
             url=hop.url,
             origin=hop.origin,
             stopped=hop.stopped,
+            failed=hop.failed,
         )
-        for hop in _store.probe(url, method, headers, exact=exact)
+        for hop in _store.probe(url, method, headers, exact=exact, dead=dead)
     ]
     return replace(hops[-1], redirects=tuple(hops[:-1]))
 
@@ -282,20 +292,42 @@ def _probe_response(
 class _DefaultProber:
     """The default prober, https only: GET and preflight over urllib, HEADs over pooled obstore.
 
-    A HEAD obstore cannot return in full is resent over urllib; a transport failure is not resent.
+    A HEAD obstore cannot return in full is resent over urllib, which tells a dead redirect apart.
     """
 
+    def __init__(self) -> None:
+        self._dead: dict[str, str] = {}  # a redirect target's host -> its transport error
+        self._detours: set[str] = set()  # hosts that redirect to a dead one
+
     def get_range(self, url: str) -> ProbeResponse:
-        return _probe_response(url, "GET", {"Range": "bytes=0-0", "Origin": _PROBE_ORIGIN})
+        return self._send(url, "GET", {"Range": "bytes=0-0", "Origin": _PROBE_ORIGIN})
 
     def head(self, url: str) -> ProbeResponse:
+        if href_host(url) in self._detours:
+            # One request tells which target is down, where obstore would retry it.
+            with suppress(Exception):  # the HEAD below reports a host that is down
+                answer = self._send(url, "HEAD", {})
+                if answer.failed is not None or not answer.unreachable():
+                    return answer
         try:
             size = _store.head_size(url)
         except _store.StoreError as exc:
-            if exc.status is None and not exc.refused:
-                raise
-            return _probe_response(url, "HEAD", {})
-        return ProbeResponse(status=200, headers={"content-length": str(size)})
+            failure = None if exc.status is not None or exc.refused else exc
+        else:
+            return ProbeResponse(status=200, headers={"content-length": str(size)})
+        if failure is not None:
+            # obstore does not say whether this host failed or the target of its redirect.
+            try:
+                return self._send(url, "HEAD", {})
+            except Exception:
+                raise failure from None
+        return self._send(url, "HEAD", {})
+
+    def _send(self, url: str, method: str, headers: dict[str, str]) -> ProbeResponse:
+        answer = _probe_response(url, method, headers, dead=self._dead)
+        if answer.failed is not None:
+            self._detours.add(href_host(url))
+        return answer
 
     def preflight(self, url: str) -> ProbeResponse:
         return self._options(url, _PROBE_ORIGIN, exact=False)
@@ -306,7 +338,7 @@ class _DefaultProber:
 
     def request(self, method: str, url: str, headers: dict[str, str]) -> ProbeResponse:
         """One cross-origin request with ``headers``, sent once and never retried."""
-        return _probe_response(url, method, {"Origin": _PROBE_ORIGIN, **headers})
+        return self._send(url, method, {"Origin": _PROBE_ORIGIN, **headers})
 
     def _options(self, url: str, origin: str, *, exact: bool) -> ProbeResponse:
         headers = {
@@ -510,6 +542,9 @@ def _unanswered(target: _Target, response: ProbeResponse, probe: str) -> Finding
         return _check_reads(target, response.chain())[0]
     # A query can hold a signature, so the message leaves it out.
     url = containment_href(target.url)
+    if response.failed is not None:
+        detour = f"{target.subject}: {probe} {url} redirects to {response.failed}"
+        return _unavailable(f"{detour}; unreachable", str(target.node.path))
     answered = f"{target.subject}: {probe} {url} returned {response.status}"
     if response.not_served():
         return Finding(
@@ -648,7 +683,7 @@ def _ask(
 
 def _failure(answer: ProbeResponse) -> tuple[object, ...]:
     """What a finding says about an answer that is not the file."""
-    return answer.status, answer.stopped, answer.off_https()
+    return answer.status, answer.failed, answer.stopped, answer.off_https()
 
 
 def _check_head_cors(rep: _Target, prober: Prober, heads: _HeadCache) -> list[Finding]:
@@ -665,7 +700,7 @@ def _check_head_cors(rep: _Target, prober: Prober, heads: _HeadCache) -> list[Fi
     settled = held is not None and (held.no_answer() or held.access_denied())
     reported = same and (rep.partial_read or settled)
     followed = answer.redirects
-    if answer.stopped is not None:
+    if not (answer.failed is None and answer.stopped is None):
         followed = tuple(replace(hop, stopped=None) for hop in answer.chain())
     blocked = _check_reads(rep, followed, "HEAD")
     if reported:
@@ -901,7 +936,7 @@ def _check_heads(
     host: str,
     targets: list[_Target],
     heads: _HeadCache,
-    reported: tuple[_Target, Finding] | None = None,
+    reported: tuple[_Target, Finding, str | None] | None = None,
 ) -> list[Finding]:
     """HEAD each distinct URL once, but check every target against it.
 
@@ -927,6 +962,7 @@ def _check_heads(
             reported is None
             or reported[0] is not target
             or reported[1].rule_id != unanswered.rule_id
+            or reported[2] != response.failed
         ):
             findings.append(unanswered)
     return findings
@@ -937,7 +973,8 @@ def _unranged(rep: _Target, ranged: ProbeResponse) -> list[Finding]:
     unanswered = _unanswered(rep, ranged, "a ranged GET of")
     if unanswered is None:
         return []
-    blocked = [] if unanswered.rule_id == LIV_CORS_ORIGIN else _check_reads(rep, ranged.redirects)
+    followed = ranged.redirects if ranged.failed is None else ranged.chain()
+    blocked = [] if unanswered.rule_id == LIV_CORS_ORIGIN else _check_reads(rep, followed)
     return [unanswered, *blocked]
 
 
@@ -1008,7 +1045,9 @@ def _check_host(
         findings = _check_server(first, probed, prober, heads)
         findings.extend(_check_heads(host, targets, heads))
         return findings
-    head_findings = _check_heads(host, targets, heads, reported=(first, probed.unanswered[0]))
+    head_findings = _check_heads(
+        host, targets, heads, reported=(first, probed.unanswered[0], probed.ranged.failed)
+    )
     findings = list(probed.unanswered)
     if host in heads.failed:
         findings.extend(_range_refused(first, probed.ranged, heads))
@@ -1113,6 +1152,12 @@ def _check_links(
         if _store.is_success(status):
             continue
         held = heads.response(target.url)
+        subject = f"link rel:{target.rel!r} href '{containment_href(target.href)}'"
+        if held is not None and held.failed is not None and status == held.status:
+            if target.url not in probed:
+                message = f"{subject}: HEAD redirects to {held.failed}; unreachable"
+                findings.append(_unavailable(message, str(target.node.path)))
+            continue
         location = None if held is None else held.off_https()
         # A crawl's own answer can differ from the asset HEAD, which alone was reported.
         missing = ProbeResponse(status, {}).not_served()
@@ -1124,7 +1169,7 @@ def _check_links(
                 _off_https_finding(
                     target.node,
                     pointer=json_pointer("links", target.index, "href"),
-                    subject=f"link rel:{target.rel!r} href '{containment_href(target.href)}'",
+                    subject=subject,
                     result=_ProbeRedirect("HEAD", target.url, location),
                 )
             )
@@ -1134,8 +1179,7 @@ def _check_links(
                 rule_id=LIV_LINK_TARGET,
                 severity=Severity.ERROR,
                 message=(
-                    f"link rel:{target.rel!r} href '{containment_href(target.href)}': HEAD {containment_href(target.url)}"
-                    f" returned {status}, expected 2xx"
+                    f"{subject}: HEAD {containment_href(target.url)} returned {status}, expected 2xx"
                 ),
                 path=str(target.node.path),
                 object_id=target.node.id,
@@ -1249,7 +1293,14 @@ def _check_zarr_cors(stores: list[tuple[Node, str, str]], prober: Prober) -> lis
                 _zarr_unjudged(node, key, f"the Zarr CORS probe of {named} failed: {_reason(exc)}")
             )
             continue
-        block = _cors_block(response.redirects)
+        block = _cors_block(response.redirects if response.failed is None else response.chain())
+        if block is None and response.failed is not None:
+            detail = (
+                f"the Zarr CORS probe of {named} redirects to {response.failed},"
+                " so the store's cross-origin policy was not checked"
+            )
+            findings.append(_zarr_unjudged(node, key, detail))
+            continue
         unread = response.status >= HTTPStatus.BAD_REQUEST or response.off_https() is not None
         if block is None and unread:
             findings.append(
