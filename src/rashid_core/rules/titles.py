@@ -8,6 +8,7 @@ from collections.abc import Iterable
 from pathlib import PurePosixPath
 from typing import Any
 
+from rashid_core._href import shown_value
 from rashid_core._stac import indexed_links_of
 from rashid_core.catalog import CatalogGraph, Node
 from rashid_core.model import Finding, Severity, json_pointer
@@ -110,7 +111,7 @@ class LinkTitleRule(Rule):
             if not isinstance(title, str) or not title.strip():
                 yield self.finding(
                     node,
-                    f"link rel:'{rel}' href '{link.get('href')}' has no title",
+                    f"link rel:'{rel}' href '{shown_value(link.get('href'))}' has no title",
                     json_pointer=json_pointer("links", index, "title"),
                     fix_hint="add a title to the link, matching the title of the object it"
                     " points at",

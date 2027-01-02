@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 
-from rashid_core._href import BUCKET_SCHEMES, bucket_glob, split_href
+from rashid_core._href import BUCKET_SCHEMES, bucket_glob, shown_url, split_href
 from rashid_core._stac import PARTITION_EXTENSION_PREFIX, declared_extensions, is_partitioned
 from rashid_core.catalog import CatalogGraph, Node
 from rashid_core.model import Finding, Severity, json_pointer
@@ -109,25 +109,27 @@ class PartitionGlobSchemeRule(Rule):
         host = parsed.hostname if parsed is not None else None
         scheme = parsed.scheme.lower() if parsed is not None else ""
         # A one-letter scheme is a Windows drive letter, not a URL scheme.
+        shown = shown_url(glob)
+        hidden = "" if shown == glob else "; a part of it is not shown"
         unlistable = len(scheme) <= 1 or scheme in (*_UNLISTABLE, *BUCKET_SCHEMES)
         if unlistable or not host:
             yield self.finding(
                 node,
                 "partition:glob is not an absolute URL that clients can list, such as"
                 " s3://bucket/path; a relative path, a file URL, or an HTTP URL cannot"
-                " be listed",
+                f" be listed{hidden}",
                 json_pointer=json_pointer("partition:glob"),
                 fix_hint=_GLOB_HINT,
-                actual=glob,
+                actual=shown,
             )
         else:
             yield self.finding(
                 node,
-                f"partition:glob uses scheme '{scheme}'; readers support s3, gs, and az",
+                f"partition:glob uses scheme '{scheme}'; readers support s3, gs, and az{hidden}",
                 severity=Severity.WARNING,
                 json_pointer=json_pointer("partition:glob"),
                 fix_hint=_GLOB_HINT,
-                actual=glob,
+                actual=shown,
             )
 
 

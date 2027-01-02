@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator
 from pathlib import PurePosixPath
 
+from rashid_core._href import shown_url, shown_value
 from rashid_core.catalog import CatalogGraph, Node
 from rashid_core.model import Finding, Severity, json_pointer
 from rashid_core.rule import Rule
@@ -117,9 +118,9 @@ class VersionChainRule(Rule):
                     findings.append(
                         self.finding(
                             node,
-                            f"{rel} href {href!r} does not resolve to a STAC resource",
+                            f"{rel} href {shown_value(href)!r} does not resolve to a STAC resource",
                             json_pointer=pointer,
-                            actual=href if isinstance(href, str) else None,
+                            actual=shown_url(href) if isinstance(href, str) else None,
                         )
                     )
                     continue

@@ -144,7 +144,7 @@ def crawl(
             result.statuses[url] = outcome.status
             if not outcome.ok:
                 if _store.is_unreachable(outcome.status):
-                    result.lose(url, path, f"GET {url} returned {outcome.status}")
+                    result.lose(url, path, f"GET {_href.shown_url(url)} returned {outcome.status}")
                 elif rel == path:  # The answer for one query says nothing about another.
                     result.absent.add(path)
                 continue

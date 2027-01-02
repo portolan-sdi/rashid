@@ -382,7 +382,7 @@ def test_an_href_with_a_lone_surrogate_is_reported_and_not_requested(
     fetcher, prober = DirFetcher(root), FakeProber()
     options = ValidationOptions(fetcher=fetcher, live_prober=prober, data=False)
     findings = validate(_ROOT_URL, options=options).findings
-    assert [f.rule_id for f in findings if f.actual == href] == ["PTL-LNK-006"]
+    assert [f.rule_id for f in findings if f.actual == href.partition("?")[0]] == ["PTL-LNK-006"]
     assert not [url for url in fetcher.calls + prober.head_calls if "broken" in url]
 
 

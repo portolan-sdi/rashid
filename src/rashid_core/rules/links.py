@@ -6,7 +6,7 @@ from collections.abc import Callable, Iterable
 from functools import cache, partial
 from typing import Any
 
-from rashid_core._href import containment_href, is_absolute_href, is_iri_reference, names_directory
+from rashid_core._href import is_absolute_href, is_iri_reference, names_directory, shown_url
 from rashid_core._media import is_data_link
 from rashid_core._stac import (
     STRUCTURAL_RELS,
@@ -165,24 +165,25 @@ class StructuralLinkTypeRule(Rule):
 
 def _unresolved_message(node: Node, graph: CatalogGraph, rel: str, href: str) -> tuple[str, str]:
     """Distinguish missing files from files that are not STAC objects."""
+    shown = shown_url(href)
     resolved = graph.local_path(node, href)
     if resolved is not None and graph.is_lost_symlink(resolved):
-        message = f"link rel:'{rel}' href '{href}' names a symlink to no file"
+        message = f"link rel:'{rel}' href '{shown}' names a symlink to no file"
         hint = "replace the symlink with the file"
     elif resolved is not None and graph.file_exists(resolved) and not names_directory(href):
         message = (
-            f"link rel:'{rel}' href '{href}' resolves to a file"
+            f"link rel:'{rel}' href '{shown}' resolves to a file"
             " that is not a recognizable STAC object"
         )
         hint = "point the href at the target's catalog.json, collection.json, or item JSON"
     elif resolved is not None and graph.in_hidden_directory(resolved):
         message = (
-            f"link rel:'{rel}' href '{href}' names a file in a hidden directory,"
+            f"link rel:'{rel}' href '{shown}' names a file in a hidden directory,"
             " which rashid does not read"
         )
         hint = "move the file to a directory whose name does not start with '.'"
     else:
-        message = f"link rel:'{rel}' href '{href}' does not resolve to any file"
+        message = f"link rel:'{rel}' href '{shown}' does not resolve to any file"
         hint = (
             "correct the href to the target's path relative to this file,"
             " or restore the missing file"
@@ -290,12 +291,16 @@ class LinkResolutionRule(Rule):
         )
         for pointer, href in locations:
             if isinstance(href, str) and href and not is_iri_reference(href):
+                shown = shown_url(href)
+                hidden = (
+                    "; the fault is in a part that is not shown" if is_iri_reference(shown) else ""
+                )
                 yield self.finding(
                     node,
-                    f"href {href!r} is not a valid IRI reference",
+                    f"href {shown!r} is not a valid IRI reference{hidden}",
                     json_pointer=pointer,
                     fix_hint="percent-encode characters that RFC 3987 does not permit in an IRI reference, such as spaces",
-                    actual=href,
+                    actual=shown,
                 )
 
     def _check_file(
@@ -326,10 +331,11 @@ class LinkResolutionRule(Rule):
                 return
             if readable or rel in _VERSION_RELS:
                 return  # PTL-GEN-001 and PTL-VER-001 report the others.
-        shown = containment_href(href)  # A signed URL has its secret in the query.
-        message, hint = _unresolved_message(node, graph, rel, shown)
+        message, hint = _unresolved_message(node, graph, rel, href)
         pointer = json_pointer("links", index, "href")
-        yield self.finding(node, message, json_pointer=pointer, fix_hint=hint, actual=shown)
+        yield self.finding(
+            node, message, json_pointer=pointer, fix_hint=hint, actual=shown_url(href)
+        )
 
     def check(self, node: Node, graph: CatalogGraph) -> Iterable[Finding]:
         yield from self._invalid_hrefs(node)
@@ -361,42 +367,42 @@ class LinkResolutionRule(Rule):
                 )
                 yield self.finding(
                     node,
-                    f"link rel:'{rel}' href '{containment_href(href)}' points to the wrong object:"
+                    f"link rel:'{rel}' href '{shown_url(href)}' points to the wrong object:"
                     f" the {'root' if rel == 'root' else 'container'} of this object is"
                     f" {right}",
                     json_pointer=pointer,
                     fix_hint=f"repoint the href to {right}",
-                    actual=containment_href(href),
+                    actual=shown_url(href),
                 )
             if not judgeable or (target is None and graph.names_other_request(node, href)):
                 # The spec permits absolute structural links; without a published base from
                 # the root self link (PORTO-CORE-081) this pass cannot judge one.
                 continue
-            href = containment_href(href)  # A signed URL has its secret in the query.
+            shown = shown_url(href)
             if target is None:
                 message, hint = _unresolved_message(node, graph, rel, href)
-                yield self.finding(node, message, json_pointer=pointer, fix_hint=hint, actual=href)
+                yield self.finding(node, message, json_pointer=pointer, fix_hint=hint, actual=shown)
                 continue
             if target.parse_error is not None:
                 unreadable = target.parse_error.startswith(UNREADABLE)
                 repair = f"repair the JSON in {target.path} so it parses"
                 yield self.finding(
                     node,
-                    f"link rel:'{rel}' href '{href}' resolves to an"
+                    f"link rel:'{rel}' href '{shown}' resolves to an"
                     f" {'unreadable' if unreadable else 'unparseable'} file",
                     json_pointer=pointer,
                     fix_hint=f"let rashid read {target.path}" if unreadable else repair,
-                    actual=href,
+                    actual=shown,
                 )
                 continue
             wrong = _wrong_target(node, graph, rel, target)
             if wrong is not None:
                 yield self.finding(
                     node,
-                    f"link rel:'{rel}' href '{href}' points to the wrong object: {wrong}",
+                    f"link rel:'{rel}' href '{shown}' points to the wrong object: {wrong}",
                     json_pointer=pointer,
                     fix_hint=f"repoint the href: a rel:'{rel}' link {wrong}",
-                    actual=href,
+                    actual=shown,
                 )
 
 
@@ -476,11 +482,11 @@ class IconRelativeHrefRule(Rule):
             elif is_absolute_href(href):
                 yield self.finding(
                     node,
-                    f"logo link rel:'icon' should be relative, got '{href}'",
+                    f"logo link rel:'icon' should be relative, got '{shown_url(href)}'",
                     json_pointer=json_pointer("links", index, "href"),
                     fix_hint="copy the image into the catalog and point the href at it,"
                     " e.g. './_assets/logo.png'",
-                    actual=href,
+                    actual=shown_url(href),
                 )
 
 
@@ -524,5 +530,5 @@ class ContainmentStaysInLanguageRule(Rule):
                 json_pointer=json_pointer("links", index),
                 fix_hint="change the link to rel:'alternate' with type 'application/json'"
                 " and an hreflang naming the target's language",
-                actual=href,
+                actual=shown_url(href),
             )

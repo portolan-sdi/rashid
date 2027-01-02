@@ -166,13 +166,15 @@ class DataAssetSingleFileRule(Rule):
                 continue
             if "*" not in href and "[" not in href:
                 continue
+            shown = shown_url(href)
+            hidden = "" if {"*", "["} & {*shown} else "; the glob is in a part that is not shown"
             yield self.finding(
                 node,
-                f"data asset '{key}' href is a glob; a data asset links to one file",
+                f"data asset '{key}' href is a glob; a data asset links to one file{hidden}",
                 json_pointer=json_pointer("href", prefix=pointer),
                 fix_hint="link each file in its own asset or item, or set partition:glob"
                 " on the collection",
-                actual=href,
+                actual=shown,
             )
 
 

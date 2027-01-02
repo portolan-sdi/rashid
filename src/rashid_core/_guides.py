@@ -20,6 +20,7 @@ from rashid_core._href import (
     containment_href,
     is_absolute_href,
     is_iri_reference,
+    shown_url,
 )
 from rashid_core._markdown import without_blocks, without_comments
 from rashid_core._stac import assets_of, indexed_links_of
@@ -85,8 +86,7 @@ def guide_links(graph: CatalogGraph) -> Iterator[GuideLink]:
 
 def broken_links(links: list[GuideLink], problem: str) -> tuple[str, dict[str, Any]]:
     """The message and the data of one finding for the broken links of one guide."""
-    # A signed URL has its secret in the query.
-    named = [{"href": containment_href(link.href), "line": link.line} for link in links]
+    named = [{"href": shown_url(link.href), "line": link.line} for link in links]
     count = f"{len(named)} links name" if len(named) > 1 else "1 link names"
     first = ", ".join(f"'{link['href']}'" for link in named[:_NAMED])
     more = f", and {len(named) - _NAMED} more" if len(named) > _NAMED else ""

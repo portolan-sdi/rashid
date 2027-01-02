@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from itertools import permutations
 from pathlib import Path
 from typing import Any
@@ -1218,7 +1219,10 @@ def test_data_asset_href_with_a_glob_is_flagged(catalog: CatalogBuilder, href: s
     assert len(findings) == 1
     assert findings[0].severity is Severity.ERROR
     assert findings[0].json_pointer == "/assets/data/href"
-    assert findings[0].actual == href
+    shown = re.split(r"[?#]", href)[0]
+    assert findings[0].actual == shown
+    hidden = "*" not in shown and "[" not in shown
+    assert ("the glob is in a part that is not shown" in findings[0].message) is hidden
 
 
 def test_item_data_asset_href_with_a_glob_is_flagged(catalog: CatalogBuilder) -> None:
