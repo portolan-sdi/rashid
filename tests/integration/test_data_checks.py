@@ -6,6 +6,8 @@ Needs the ``[data]`` extra; the parquet-geo and COG checks run in ``test_data_ca
 from __future__ import annotations
 
 import hashlib
+import io
+import itertools
 import json
 import struct
 from collections.abc import Iterator
@@ -25,8 +27,11 @@ pytest.importorskip("pyarrow")
 pytest.importorskip("pyproj")
 pytest.importorskip("rasterio")
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
+import rasterio
+import rasterio.shutil
 from pyproj import CRS, Transformer
 from rasterio.errors import RasterioIOError
 
@@ -477,6 +482,111 @@ def test_collapse_keeps_one_defect_per_shared_field() -> None:
     assert [d.asset_key for d in collapsed] == ["data", "data", "extra"]
 
 
+def test_no_raster_check_opens_a_file_that_is_not_a_tiff(tmp_path: Path) -> None:
+    """A VRT with the media type of a COG can name any file or URL as its source."""
+    shape = {"width": 8, "height": 8, "count": 1, "dtype": "uint8"}
+    rasterio.open(tmp_path / "source.tif", "w", driver="GTiff", **shape).close()
+    virtual = tmp_path / "a.tif"
+    rasterio.shutil.copy(tmp_path / "source.tif", virtual, driver="VRT")
+    located = Locator(is_remote=False, source=str(virtual))
+    with AssetFiles(located) as files:
+        defects = raster.check_raster("data", {}, located, files)
+        with pytest.raises(RasterioIOError):
+            files.raster()
+    assert [(d.rule_id, d.severity) for d in defects] == [(DAT_COG, Severity.ERROR)]
+    assert "The file is not a GeoTIFF" in defects[0].message
+
+
+def _plain_tiff(path: Path, size: int = 8) -> None:
+    shape = {"width": size, "height": size, "count": 1, "dtype": "uint8"}
+    with rasterio.open(path, "w", driver="GTiff", tiled=size > 8, **shape) as target:
+        target.write(np.arange(size * size, dtype="uint8").reshape(1, size, size))
+
+
+def _check_raster(path: Path) -> list[str]:
+    located = Locator(is_remote=False, source=str(path))
+    with AssetFiles(located) as files:
+        return [d.message for d in raster.check_raster("data", {}, located, files)]
+
+
+@pytest.mark.parametrize("name", ["OVERVIEW_FILE", "overview_file"])
+@pytest.mark.parametrize("last", [b"f", b"\xff"])
+def test_overviews_that_the_file_keeps_elsewhere_are_not_opened(
+    tmp_path: Path, name: str, last: bytes
+) -> None:
+    """The file can name any URL there, and GDAL opens it with any driver."""
+    _plain_tiff(tmp_path / "a.tif")
+    with rasterio.open(tmp_path / "a.tif", "r+") as target:
+        target.update_tags(ns="OVERVIEWS", **{name: str(tmp_path / "other.tif")})
+    data = (tmp_path / "a.tif").read_bytes()
+    assert b"other.tif" in data
+    (tmp_path / "a.tif").write_bytes(data.replace(b"other.tif", b"other.ti" + last))
+    (message,) = _check_raster(tmp_path / "a.tif")
+    assert message.endswith("not a valid cloud-optimized COG: the overviews are in another file")
+
+
+@pytest.mark.parametrize(
+    ("start", "severity"),
+    [
+        (b"<VRT", Severity.ERROR),
+        (b"", Severity.ERROR),
+        (b"II*\0", Severity.INFO),
+        (None, Severity.INFO),
+    ],
+)
+def test_only_the_bytes_of_a_remote_raster_prove_another_format(
+    monkeypatch: pytest.MonkeyPatch, start: bytes | None, severity: Severity
+) -> None:
+    """GDAL says the same of a file that the host refused to send."""
+
+    def refuse(*_args: object, **_kwargs: object) -> None:
+        raise rasterio.errors.RasterioIOError(
+            "'/vsicurl/https://data.example.com/a.tif' not recognized as being in a supported file format."
+        )
+
+    def open_binary(_self: Locator) -> io.BytesIO:
+        if start is None:
+            raise OSError("HTTP 503")
+        return io.BytesIO(start)
+
+    monkeypatch.setattr(rasterio, "open", refuse)
+    monkeypatch.setattr(Locator, "open_binary", open_binary)
+    located = Locator(is_remote=True, source="https://data.example.com/a.tif")
+    with AssetFiles(located) as files:
+        (defect,) = raster.check_raster("data", {}, located, files)
+    assert defect.severity is severity
+
+
+def test_a_git_lfs_pointer_is_not_called_another_format(tmp_path: Path) -> None:
+    pointer = "version https://git-lfs.github.com/spec/v1\noid sha256:00\nsize 5\n"
+    (tmp_path / "a.tif").write_text(pointer, encoding="utf-8")
+    (message,) = _check_raster(tmp_path / "a.tif")
+    assert "could not be read as a raster (the file is a Git LFS pointer; run `git lfs pull`)" in (
+        message
+    )
+
+
+def test_files_beside_a_raster_change_no_finding(tmp_path: Path) -> None:
+    """Statistics, overviews, and a mask beside the file are no part of it."""
+    path = tmp_path / "a.tif"
+    _plain_tiff(path, 1024)
+    alone = _check_raster(path)
+    assert any("min/max/mean/stddev" in message for message in alone)
+    assert any("overviews" in message for message in alone)
+    path.with_name("a.tif.aux.xml").write_text(
+        """<PAMDataset><PAMRasterBand band="1"><Metadata>
+          <MDI key="STATISTICS_MINIMUM">0</MDI><MDI key="STATISTICS_MAXIMUM">255</MDI>
+          <MDI key="STATISTICS_MEAN">127</MDI><MDI key="STATISTICS_STDDEV">74</MDI>
+          <MDI key="STATISTICS_VALID_PERCENT">100</MDI>
+        </Metadata></PAMRasterBand></PAMDataset>""",
+        encoding="utf-8",
+    )
+    _plain_tiff(tmp_path / "half.tif", 512)
+    for name in ("a.tif.ovr", "a.tif.msk"):
+        rasterio.shutil.copy(tmp_path / "half.tif", tmp_path / name, driver="VRT")
+    assert _check_raster(path) == alone
+
+
 def test_check_raster_reader_error_is_info() -> None:
     located = Locator(is_remote=False, source="/no/such/file.tif")
     defects = raster.check_raster("data", {}, located, AssetFiles(located))
@@ -494,10 +604,11 @@ def test_a_raster_error_does_not_show_the_signature_of_the_url(
     path = located.gdal_path() if named == "url" else located.source.rpartition("/")[2]
     error = RasterioIOError(f"'{path}' not recognized, band 1: IReadBlock failed")
     fails = mock.Mock(side_effect=error)
-    monkeypatch.setattr(raster, "cog_validate", fails)
+    monkeypatch.setattr(AssetFiles, "raster", fails)
     unread = raster.check_raster("data", {}, located, AssetFiles(located))
     monkeypatch.setattr(raster, "cog_validate", lambda *_args, **_kwargs: (True, [], []))
-    monkeypatch.setattr(AssetFiles, "raster", fails)
+    later = mock.Mock(side_effect=itertools.chain([None], itertools.repeat(error)))
+    monkeypatch.setattr(AssetFiles, "raster", later)
     asset = {"classification:classes": [{"value": 1, "color_hint": "FF0000"}]}
     found = [
         d.message for d in unread + raster.check_raster("data", asset, located, AssetFiles(located))
