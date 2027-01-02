@@ -48,6 +48,7 @@ from rashid_core.data.formats.raster import (
     check_raster,
     geo_from_raster,
 )
+from rashid_core.data.formats.scan import check_geometries
 from rashid_core.data.formats.spatial import (
     Geo,
     Wgs84Bounds,
@@ -105,7 +106,7 @@ def check_node(
     bounds: list[Wgs84Bounds] = []
     extent_complete = True
     columns = DeclaredColumns(node, graph)
-    collection, partitions = check_partitions(node, reader, graph)
+    collection, partitions = check_partitions(node, reader, graph, full_scan=full_scan)
     results.extend(collection)
     for found, total in partitions:
         results.extend(found, partition_total=total)
@@ -174,6 +175,7 @@ def _check_asset(
         return None, not _has_bounds(asset)
     bounds = None
     complete = True
+    ask = partial(check_ended, run.reader)
     gdal_env = rasterio.Env(**_REMOTE_GDAL) if located.is_remote else contextlib.nullcontext()
     with gdal_env, AssetFiles(located) as files:
         if is_mirror_asset(asset):
@@ -185,7 +187,6 @@ def _check_asset(
             defects.extend(check_raster(key, asset, located, files))
             defects.extend(check_display(node, key, asset, files))
             if run.full_scan:
-                ask = partial(check_ended, run.reader)
                 defects.extend(check_base_pixels(key, files, check_ended=ask))
         if expected == "parquet":
             defects.extend(check_geoparquet(key, files))
@@ -197,6 +198,9 @@ def _check_asset(
                 node, key=key, asset=asset, expected=expected, files=files
             )
             defects.extend(consistency)
+        if expected == "parquet" and run.full_scan:
+            found = check_geometries(node, key, files, subject=f"asset '{key}'", check_ended=ask)
+            defects.extend(found)
     return bounds, complete
 
 

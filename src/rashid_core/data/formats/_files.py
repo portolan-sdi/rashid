@@ -64,6 +64,9 @@ def _raster_open(path: str, *, overview_level: int | None = None) -> Any:
     return src
 
 
+# A streamed column chunk is read in pieces of this size, not whole.
+_STREAM_BYTES = 4 << 20
+
 # The value of ``row_boxes`` before the check; None means that the file has no complete boxes.
 NOT_READ = object()
 
@@ -97,6 +100,21 @@ class AssetFiles:
                 self._parquet_error = exc
                 raise
         return self._parquet
+
+    def parquet_stream(self, *dictionaries: str) -> Any:
+        """The Parquet file again, for a read of a whole column in bounded memory.
+
+        The binary columns in ``dictionaries`` keep the dictionary that the file has.
+        """
+        meta = self.parquet().metadata
+        # With ``pre_buffer``, pyarrow would read the column chunk of a row group at once.
+        return pq.ParquetFile(
+            self._handle,
+            metadata=meta,
+            read_dictionary=[*dictionaries],
+            buffer_size=_STREAM_BYTES,
+            pre_buffer=False,
+        )
 
     def footer(self) -> bytes:
         """The Parquet footer. A remote handle holds it from the open, so it sends no request."""

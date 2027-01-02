@@ -562,6 +562,20 @@ _PASS_CHECKS: tuple[CheckInfo, ...] = (
         stage="data",
     ),
     CheckInfo(
+        ids.DAT_GEOMETRY_TYPES,
+        "the geo metadata declares the type of every geometry in the file (full scan only)",
+        Severity.WARNING,
+        ("PORTO-FMT-004",),
+        stage="data",
+    ),
+    CheckInfo(
+        ids.DAT_GEOMETRY_BOUNDS,
+        "the bbox of a file and of its STAC object holds every coordinate (full scan only)",
+        Severity.WARNING,
+        ("PORTO-FMT-004",),
+        stage="data",
+    ),
+    CheckInfo(
         ids.MIR_LAYOUT,
         "an item mirror stores the item fields in the stac-geoparquet columns",
         Severity.WARNING,
@@ -846,7 +860,7 @@ def _build(
 CHECKS: Mapping[str, CheckInfo] = MappingProxyType(_build())
 
 #: The data checks that read each file in full. They run only with ``ValidationOptions(full_scan=True)``.
-SCAN_CHECKS = frozenset({ids.DAT_RASTER_BASE})
+SCAN_CHECKS = frozenset({ids.DAT_RASTER_BASE, ids.DAT_GEOMETRY_TYPES, ids.DAT_GEOMETRY_BOUNDS})
 
 
 def check_ids(stage: PassName, *, enables_pass_only: bool = False) -> frozenset[str]:

@@ -17,7 +17,7 @@ pytest.importorskip("pyarrow")
 from hypothesis import given
 from hypothesis import strategies as st
 
-from rashid_core import _store, _trace, validate
+from rashid_core import ValidationOptions, _store, _trace, validate
 from rashid_core._href import bucket_glob
 from rashid_core.catalog import CatalogGraph, Node
 from rashid_core.data import _reads_remote
@@ -25,6 +25,7 @@ from rashid_core.data.formats import partitions
 from rashid_core.data.formats._files import glob_regex, listing_prefix
 from rashid_core.data.reader import Locator
 from rashid_core.ids import (
+    DAT_GEOMETRY_TYPES,
     DAT_GEOPARQUET_VERSION,
     DAT_PARTITION_SCHEMA,
     DAT_STORAGE_SCHEME,
@@ -150,8 +151,9 @@ def _bucket_catalog(tmp_path: Path, base: str, **fields: Any) -> Path:
     return catalog.write()
 
 
-def _dat(root: Path) -> list[Any]:
-    return [f for f in validate(root).findings if f.rule_id.startswith("PTL-DAT")]
+def _dat(root: Path, **options: Any) -> list[Any]:
+    report = validate(root, options=ValidationOptions(**options))
+    return [f for f in report.findings if f.rule_id.startswith("PTL-DAT")]
 
 
 def test_a_bucket_glob_is_listed_and_its_files_checked(
@@ -212,6 +214,22 @@ def test_a_large_listing_is_sampled(
     assert counts.get("http.ranges") == 4
     read = sorted(s.path for s in https_server.seen if s.path.startswith("/bkt/parts/"))
     assert read == [f"/bkt/parts/{n}.parquet" for n in ("p00", "p02", "p05", "p07")]
+
+
+def test_a_full_scan_says_which_rows_it_left_out(
+    https_server: HttpsServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A scan of a bucket reads the sample of rows, also when it reads each footer."""
+    wrong = {"geo_column": {"geometry_types": ["Polygon"]}}
+    _serve(https_server, tmp_path, ["a", "b", "c"], a=wrong, b=wrong, c=wrong)
+    monkeypatch.setattr(partitions, "_ROW_SAMPLE", 2)
+    root = _bucket_catalog(tmp_path, https_server.base)
+    assert not [f for f in _dat(root) if f.rule_id in {DAT_UNAVAILABLE, DAT_GEOMETRY_TYPES}]
+    found = {f.rule_id: f.message for f in _dat(root, full_scan=True)}
+    assert found[DAT_UNAVAILABLE] == (
+        "partition:glob: read the footers of 3 of 3 matched partition files and the rows of 2"
+    )
+    assert found[DAT_GEOMETRY_TYPES].startswith("2 of 2 partition files")
 
 
 @pytest.mark.parametrize(("status", "why"), [(403, "denied"), (404, "not found"), (400, "failed")])

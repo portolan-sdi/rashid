@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import posixpath
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any, TypeVar
@@ -21,10 +23,12 @@ from rashid_core.data.formats._files import AssetFiles
 from rashid_core.data.formats._footer import UnsafeFooterError
 from rashid_core.data.formats.columns import partition_columns
 from rashid_core.data.formats.geoparquet import check_geoparquet, partitioned_vector_columns
+from rashid_core.data.formats.scan import check_geometries
 from rashid_core.data.reader import BUCKET_PROBE, AssetReader, Locator, check_ended
 from rashid_core.data.storage import expected_format
 from rashid_core.ids import DAT_ORDERING, DAT_PARTITION_SCHEMA, DAT_STORAGE_SCHEME, DAT_UNAVAILABLE
 from rashid_core.model import Severity, json_pointer
+from rashid_core.registry import SCAN_CHECKS
 
 _T = TypeVar("_T")
 
@@ -49,7 +53,7 @@ def partition_files(node: Node) -> list[tuple[str, Path]]:
 
 
 def check_partitions(
-    node: Node, reader: AssetReader, graph: CatalogGraph | None = None
+    node: Node, reader: AssetReader, graph: CatalogGraph | None = None, *, full_scan: bool = False
 ) -> tuple[list[DataDefect], list[tuple[list[DataDefect], int]]]:
     """Read each partition's schema and GeoParquet checks through one handle.
 
@@ -58,7 +62,7 @@ def check_partitions(
     glob = node.data.get("partition:glob")
     target = bucket_glob(glob) if isinstance(glob, str) else None
     if target is not None:
-        return _check_bucket_glob(node, reader, graph, target)
+        return _check_bucket_glob(node, reader, graph, target, full_scan=full_scan)
     files = partition_files(node)
     if not files:
         return [], []
@@ -67,7 +71,9 @@ def check_partitions(
         (match, Locator(is_remote=False, source=str(path)), already_read.get(str(path)))
         for match, path in files
     ]
-    collection, found = _read_partitions(node, sources, rows=None, reader=reader)
+    collection, found = _read_partitions(
+        node, sources, rows=None, reader=reader, full_scan=full_scan
+    )
     return collection, [(found, len(files))]
 
 
@@ -77,16 +83,19 @@ def _read_partitions(
     *,
     rows: set[str] | None,
     reader: AssetReader,
+    full_scan: bool,
 ) -> tuple[list[DataDefect], list[DataDefect]]:
     """Collection-level findings and per-file findings for ``sources``.
 
-    ``rows`` limits ordering-check reads (None: all).
+    ``rows`` limits the files whose rows are read (None: all).
     """
     # The last item of a source is its value in `_asset_paths`, or None when no asset has the file.
     schemas: list[tuple[str, dict[str, str]]] = []
     found: list[DataDefect] = []
     documented: list[DataDefect] | None = None  # None until one file says whether it is vector
     declared_columns: list[DataDefect] | None = None
+    ask = partial(check_ended, reader)
+    scan = partial(check_geometries, node, check_ended=ask) if full_scan else None
     for match, located, checked in sources:
         check_ended(reader)
         try:
@@ -100,20 +109,23 @@ def _read_partitions(
                 if documented is None:
                     documented = partitioned_vector_columns(node, parquet)
                 if checked is None:
-                    found.extend(
-                        check_geoparquet(
-                            match,
-                            opened,
-                            subject=f"partition file '{match}'",
-                            rows=rows is None or match in rows,
-                        )
-                    )
+                    read_rows = rows is None or match in rows
+                    found += _check_file(match, opened, rows=read_rows, scan=scan)
         except Exception as exc:  # one odd file must not hide the others' findings
             if checked and isinstance(exc, UnsafeFooterError):
                 continue  # the asset's own checks report it
             found.append(unchecked(f"partition file '{match}'", match, shown_text(str(exc), match)))
     collection = (documented or []) + (declared_columns or [])
     return collection + _partition_schema_defects(schemas), found
+
+
+def _check_file(
+    match: str, opened: AssetFiles, *, rows: bool, scan: Callable[..., list[DataDefect]] | None
+) -> list[DataDefect]:
+    """The GeoParquet checks of one partition file. ``scan`` reads each row, if ``rows`` allows it."""
+    subject = f"partition file '{match}'"
+    found = check_geoparquet(match, opened, subject=subject, rows=rows)
+    return found + (scan(match, opened, subject=subject) if scan and rows else [])
 
 
 # --- bucket globs --------------------------------------------------------------
@@ -136,7 +148,12 @@ class _Bucket:
 
 
 def _check_bucket_glob(
-    node: Node, reader: AssetReader, graph: CatalogGraph | None, target: tuple[str, str, str]
+    node: Node,
+    reader: AssetReader,
+    graph: CatalogGraph | None,
+    target: tuple[str, str, str],
+    *,
+    full_scan: bool,
 ) -> tuple[list[DataDefect], list[tuple[list[DataDefect], int]]]:
     """List an ``s3://``, ``gs://``, or ``az://`` glob anonymously and check a sample of its files.
 
@@ -164,7 +181,12 @@ def _check_bucket_glob(
                 + (", and the listing stopped there" if truncated else ""),
             )
         ], []
-    return _check_sample(node, reader, access, matched, listed if truncated else None)
+    stopped_at = listed if truncated else None
+    sources: list[tuple[str, Locator, bool | None]] = [
+        (key, Locator(is_remote=True, source=access.base + quote(key, safe="/"), size=size), None)
+        for key, size in matched
+    ]
+    return _check_sample(node, reader, sources, stopped_at, full_scan=full_scan)
 
 
 def _listing_failed(
@@ -180,18 +202,20 @@ def _listing_failed(
 def _check_sample(
     node: Node,
     reader: AssetReader,
-    access: _Bucket,
-    matched: list[tuple[str, int]],
+    matched: list[tuple[str, Locator, bool | None]],
     stopped_at: int | None,
+    *,
+    full_scan: bool,
 ) -> tuple[list[DataDefect], list[tuple[list[DataDefect], int]]]:
     """Read the sampled footers and rows; one info says how much was read.
 
     ``stopped_at`` is the listing's size when it stopped at its cap.
     """
     footers = _evenly_spaced(matched, _FOOTER_SAMPLE)
-    rows = {key for key, _size in _evenly_spaced(footers, _ROW_SAMPLE)}
+    rows = {key for key, _located, _checked in _evenly_spaced(footers, _ROW_SAMPLE)}
     notes = []
-    if stopped_at is not None or len(footers) < len(matched):
+    sampled = len(footers) < len(matched) or (full_scan and len(rows) < len(matched))
+    if stopped_at is not None or sampled:
         stopped = "" if stopped_at is None else f", and the listing stopped at {stopped_at}"
         notes.append(
             _glob_note(
@@ -200,14 +224,13 @@ def _check_sample(
                 f" files and the rows of {len(rows)}{stopped}",
             )
         )
-    sources: list[tuple[str, Locator, bool | None]] = [
-        (key, Locator(is_remote=True, source=access.base + quote(key, safe="/"), size=size), None)
-        for key, size in footers
-    ]
-    collection, found = _read_partitions(node, sources, rows=rows, reader=reader)
-    ordering = [d for d in found if d.rule_id == DAT_ORDERING]
-    footer = [d for d in found if d.rule_id != DAT_ORDERING]
-    return notes + collection, [(footer, len(footers)), (ordering, len(rows))]
+    collection, found = _read_partitions(
+        node, footers, rows=rows, reader=reader, full_scan=full_scan
+    )
+    of_rows = {DAT_ORDERING, *SCAN_CHECKS}
+    by_row = [d for d in found if d.rule_id in of_rows]
+    footer = [d for d in found if d.rule_id not in of_rows]
+    return notes + collection, [(footer, len(footers)), (by_row, len(rows))]
 
 
 def _bucket_access(

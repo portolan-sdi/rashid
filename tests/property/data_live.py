@@ -430,6 +430,20 @@ def _base_lost_under_its_overviews(root: Path) -> ValidationOptions:
     return replace(_rewrite(_raster_item(root), write), full_scan=True)
 
 
+@breaks(ids.DAT_GEOMETRY_TYPES)
+def _undeclared_geometry_type(root: Path) -> ValidationOptions:
+    other = {"geometry_types": ["Polygon"]}
+    options = _rewrite(_vector(root), lambda path: assets.write_geoparquet(path, geo_column=other))
+    return replace(options, full_scan=True)
+
+
+@breaks(ids.DAT_GEOMETRY_BOUNDS)
+def _extent_without_the_data(root: Path) -> ValidationOptions:
+    box = [[10.0, 60.0, 12.0, 62.0]]
+    mutate_json(_vector(root), lambda d: d["extent"]["spatial"].update(bbox=box))
+    return replace(_LEAN, full_scan=True)
+
+
 # Byte rewrites that each break one storage rule, in the shapes the storage tests use.
 _GEOPARQUET_REWRITES: dict[str, dict[str, Any]] = {
     ids.DAT_ORDERING: {"points": assets.interleaved_points()},
