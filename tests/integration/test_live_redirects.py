@@ -235,7 +235,8 @@ def test_a_stopped_redirect_leaves_the_range_check_to_another_asset(
     findings = _check(host.url("a"), host.url("b"), prober=ServedHeads())
 
     assert [f.rule_id for f in findings] == [LIV_CORS_ORIGIN, LIV_RANGE]
-    assert "206" not in findings[1].message
+    _, _, reason = findings[1].message.partition("range requests unsupported: ")
+    assert reason == "no 'Accept-Ranges: bytes' header"  # the port of the host can hold "206"
 
 
 @pytest.mark.parametrize("rule", [LIV_CORS_ORIGIN, LIV_CORS_PREFLIGHT])
