@@ -2044,13 +2044,18 @@ def test_a_failed_connection_of_a_whole_file_keeps_the_range_refusal(
 
 
 @pytest.mark.parametrize(
-    ("dropped", "status", "refused"),
-    [("GET", 206, True), ("OPTIONS", 200, True), ("OPTIONS", 206, False)],
+    ("dropped", "status", "host_rules"),
+    [
+        ("GET", 206, [LIV_RANGE]),
+        ("OPTIONS", 200, [LIV_RANGE, LIV_CORS_ORIGIN]),
+        ("OPTIONS", 206, []),
+        ("OPTIONS", 403, [LIV_UNAVAILABLE]),
+    ],
 )
 def test_a_range_refusal_falls_once_another_file_serves_a_range(
-    catalog: CatalogBuilder, dropped: str, status: int, *, refused: bool
+    catalog: CatalogBuilder, dropped: str, status: int, host_rules: list[str]
 ) -> None:
-    """The second file settles it only when a 206 came back before the connection failed."""
+    """The second file settles it by its GET alone, whatever becomes of its preflight."""
     graph, first, second = _two_assets(catalog)
 
     class _Drops(_AnswerProber):
@@ -2064,8 +2069,8 @@ def test_a_range_refusal_falls_once_another_file_serves_a_range(
 
     gets = {first: 503} if status == 206 else {first: 503, second: status}
     findings = validate_live(graph, _Drops({}, gets=gets))
-    refusal = [LIV_RANGE] if refused else []
-    assert _ids(findings) == [LIV_UNAVAILABLE, *refusal, LIV_UNAVAILABLE]
+    refusal = [LIV_RANGE] if status == 403 else []  # a denied GET does not settle it
+    assert _ids(findings) == [LIV_UNAVAILABLE, *host_rules, LIV_UNAVAILABLE, *refusal]
 
 
 def test_a_failed_head_of_another_asset_keeps_the_range_refusal(catalog: CatalogBuilder) -> None:

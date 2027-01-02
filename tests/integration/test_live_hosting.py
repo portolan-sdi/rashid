@@ -497,6 +497,57 @@ def test_a_dead_end_never_hides_the_redirect_that_blocks_the_read(
     assert any("which failed" in f.message for f in findings)
 
 
+# --- a denied file in place of a missing one -----------------------------------------
+
+
+def test_a_denied_file_does_not_end_the_search_for_a_readable_one(host: HttpsServer) -> None:
+    host.routes["/b"] = Route(status=403)
+    host.routes["OPTIONS /b"] = Route(status=204, headers=dict(_POLICY))
+    host.routes["/x"] = Route(body=_BODY, headers=_without("Access-Control-Allow-Origin"))
+
+    rules = {f.rule_id for f in _check(host.url("missing"), host.url("b"), host.url("x"))}
+
+    assert rules == {LIV_UNAVAILABLE, LIV_CORS_ORIGIN, LIV_NOT_SERVED}
+
+
+# --- a preflight that gets no answer -------------------------------------------------
+
+
+class _DropsOptions(_DefaultProber):
+    """The host closes the connection on every OPTIONS request."""
+
+    def preflight(self, url: str) -> ProbeResponse:
+        raise OSError(f"{url} connection reset")
+
+
+@given(ranges=st.booleans(), origin=st.booleans(), exposed=st.booleans(), sized=st.booleans())
+def test_a_dropped_preflight_hides_no_answer(
+    module_host: HttpsServer, *, ranges: bool, origin: bool, exposed: bool, sized: bool
+) -> None:
+    """The findings of the GET and of each HEAD stay, and one warning is added for the preflight."""
+    _reset(module_host)
+    absent = {
+        "Accept-Ranges": ranges,
+        "Access-Control-Allow-Origin": origin,
+        "Access-Control-Expose-Headers": exposed,
+    }
+    headers = _without(*(name for name, kept in absent.items() if not kept))
+    module_host.routes["/x?sig=secret"] = Route(body=_BODY, headers=headers)
+    module_host.routes["OPTIONS /x?sig=secret"] = Route(status=204, headers=dict(_POLICY))
+    if not sized:
+        module_host.routes["HEAD /x?sig=secret"] = Route(length=False, headers=headers)
+    url = module_host.url("x?sig=secret")
+
+    answered = _check(url)
+    dropped = _check(url, prober=_DropsOptions())
+
+    (warning,) = [f for f in dropped if f not in answered]
+    assert warning.rule_id == LIV_UNAVAILABLE
+    assert "CORS preflight" in warning.message
+    assert "secret" not in warning.message
+    assert [f for f in dropped if f != warning] == answered
+
+
 @pytest.mark.parametrize("status", [503, None])
 def test_a_file_that_is_busy_once_is_served_also_on_a_host_with_a_dead_redirect(
     host: HttpsServer, dead_url: str, status: int | None

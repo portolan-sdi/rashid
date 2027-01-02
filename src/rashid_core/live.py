@@ -231,19 +231,12 @@ class _Target:
 class _HostProbe(NamedTuple):
     """One representative's ranged GET and preflight, and why the file did not answer, if so.
 
-    ``unanswered`` also holds the redirect on the way that blocks a cross-origin read.
+    ``unanswered`` also holds a redirect that blocks the read; a failed preflight is a warning.
     """
 
     ranged: ProbeResponse
-    preflighted: ProbeResponse | None
+    preflighted: ProbeResponse | Finding | None
     unanswered: list[Finding]
-
-
-class _HostDown(NamedTuple):
-    """The warning for a connection that failed, and the ranged GET if it was answered before."""
-
-    warning: Finding
-    ranged: ProbeResponse | None
 
 
 @dataclass(frozen=True)
@@ -978,28 +971,34 @@ def _unranged(rep: _Target, ranged: ProbeResponse) -> list[Finding]:
     return [unanswered, *blocked]
 
 
-def _probe_host(
-    host: str, rep: _Target, prober: Prober, heads: _HeadCache
-) -> _HostProbe | _HostDown:
+def _probe_host(host: str, rep: _Target, prober: Prober, heads: _HeadCache) -> _HostProbe | Finding:
     """The ranged GET of ``rep`` and, for a partial-read file, its preflight; or a host warning.
 
     A file read whole needs no preflight, and a GET the file did not answer leaves none to judge.
     """
     log.debug("probing host %s: range and CORS via %s", host, rep.url)
-    ranged = preflighted = None
+    _trace.count("live.range_probes")
     try:
-        _trace.count("live.range_probes")
         ranged = prober.get_range(rep.url)
-        unanswered = _unranged(rep, ranged)
-        if rep.partial_read and not unanswered:
-            _trace.count("live.preflights")
-            preflighted = prober.preflight(rep.url)
     except Exception as exc:  # an unreachable host is reported once
         log.debug("host %s failed: %s", host, exc)
         heads.failed.setdefault(host, exc)
         message = f"live probes against host '{host}' failed: {_reason(exc)}"
-        return _HostDown(_unavailable(message, str(rep.node.path)), ranged)
+        return _unavailable(message, str(rep.node.path))
+    unanswered = _unranged(rep, ranged)
+    preflighted = _preflight(rep, prober) if rep.partial_read and not unanswered else None
     return _HostProbe(ranged, preflighted, unanswered)
+
+
+def _preflight(rep: _Target, prober: Prober) -> ProbeResponse | Finding:
+    """The preflight of ``rep``, or a warning: the host answered its GET, so it is not down."""
+    _trace.count("live.preflights")
+    try:
+        return prober.preflight(rep.url)
+    except Exception as exc:  # the answers to the other requests still count
+        named = containment_href(rep.url)
+        reason = _reason(exc)
+        return _unavailable(f"CORS preflight of {named} failed: {reason}", str(rep.node.path))
 
 
 def _check_server(
@@ -1021,7 +1020,9 @@ def _check_server(
         if all(finding.rule_id != LIV_CORS_ORIGIN for finding in cors):
             cors.extend(_check_head_cors(rep, prober, heads))
         findings.extend(cors)
-    if probed.preflighted is not None:
+    if isinstance(probed.preflighted, Finding):
+        findings.append(probed.preflighted)
+    elif probed.preflighted is not None:
         findings.extend(
             _check_preflight(rep, probed.preflighted) or _check_hop_preflights(rep, ranged, prober)
         )
@@ -1039,8 +1040,8 @@ def _check_host(
     first = candidates[0]
     log.debug("probing host %s: %d target(s)", host, len(targets))
     probed = _probe_host(host, first, prober, heads)
-    if isinstance(probed, _HostDown):
-        return [probed.warning]
+    if isinstance(probed, Finding):
+        return [probed]
     if not probed.unanswered:
         findings = _check_server(first, probed, prober, heads)
         findings.extend(_check_heads(host, targets, heads))
@@ -1074,30 +1075,29 @@ def _check_stand_ins(
     findings: list[Finding] = []
     skipped = f"every {'partial-read ' if pools[1] else ''}asset on it {_NO_ANSWER}"
     refused = _range_refused(first, ranged, heads)
-    unchecked = ["range", "CORS"]
+    unchecked = {"range", "CORS"}
     for rep in chain(*(_stand_ins(heads, pool, first.url) for pool in pools)):
         probed = _probe_host(host, rep, prober, heads)
-        if isinstance(probed, _HostDown):
-            # A range that came back before the connection failed clears the refusal.
-            served = (
-                probed.ranged is not None and probed.ranged.status == HTTPStatus.PARTIAL_CONTENT
-            )
-            return [*findings, *([] if served else refused), probed.warning]
+        if isinstance(probed, Finding):
+            return [*findings, *refused, probed]
         refused = refused or _range_refused(rep, probed.ranged, heads)
         if probed.unanswered:
             findings.extend(probed.unanswered)
             skipped = f"the ranged GET of every asset tried {_NO_ANSWER}"
             continue
         findings.extend(_check_server(rep, probed, prober, heads))
+        if probed.ranged.access_denied():
+            unchecked.clear()  # the denial is a finding that says so
+            continue  # it says nothing about the host, so the next file can settle that
+        unchecked.discard("CORS")
         if rep.partial_read == first.partial_read:
             return findings
-        unchecked.remove("CORS")
         break
     if refused:
         findings.extend(refused)
-        unchecked.remove("range")
+        unchecked.discard("range")
     if unchecked:
-        what = " and ".join(unchecked)
+        what = " and ".join(sorted(unchecked, reverse=True))
         findings.append(
             _unavailable(
                 f"{what} probes against host '{host}' did not run: {skipped}",
@@ -1211,8 +1211,8 @@ def _check_metadata_host(
             subject=f"link rel:{link.rel!r} href '{containment_href(link.href)}'",
         )
         probed = _probe_host(host, rep, prober, heads)
-        if isinstance(probed, _HostDown):
-            return [*findings, probed.warning]
+        if isinstance(probed, Finding):
+            return [*findings, probed]
         if not probed.unanswered:
             return findings + _check_server(rep, probed, prober, heads)
         findings.extend(probed.unanswered)

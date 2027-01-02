@@ -122,18 +122,31 @@ def _range_fails(assets: list[_Served]) -> bool:
     if not partial:
         return False
     first, *rest = partial
-    settles = (206, 501, *_DENIED)
+    if first.ranged() in _DENIED:  # the denied file stands for the host, and no other is asked
+        return False
     # Another file answers for the host only if its HEAD did.
     tried = [first, *(s for s in rest if s.status not in (*_MISSING, *_BUSY))]
-    answer = next((s.ranged() for s in tried if s.ranged() in settles), None)
-    if answer is not None:
-        return answer == 501
-    return any(s.status == 200 and s.ranged() >= 500 for s in tried)
+    refused = False
+    for served in tried:
+        answer = served.ranged()
+        if answer in (206, 501):
+            return answer == 501
+        refused = refused or (served.status == 200 and answer >= 500)
+    return refused
 
 
 @example(assets=[_Served(True, None, 403, None, get=503)], based=True)
 @example(assets=[_Served(True, 100, 404, 100, get=503)], based=True)
 @example(assets=[_Served(True, 100, 200, 100, get=500)] * 3, based=True)
+@example(assets=[_Served(True, None, 200, 9, get=503), _Served(True, None, 403, None)], based=True)
+@example(
+    assets=[
+        _Served(True, None, 200, 9, get=503),
+        _Served(True, None, 403, None),
+        _Served(True, None, 200, 9),
+    ],
+    based=True,
+)
 @given(assets=_ASSETS, based=st.booleans())
 def test_each_asset_is_judged_by_its_status_first(assets: list[_Served], *, based: bool) -> None:
     """A missing file gives one not-served finding, and only a served file a size mismatch.
