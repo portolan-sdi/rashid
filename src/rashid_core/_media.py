@@ -167,9 +167,7 @@ def is_zarr_store_asset(asset: dict[str, Any]) -> bool:
         return False
     if media_base_type(media_type) not in _UNTYPED:
         return False
-    href = asset.get("href")
-    parsed = split_href(href) if isinstance(href, str) else None
-    return parsed is not None and parsed.path.rstrip("/").lower().endswith(ZARR_SUFFIX)
+    return decoded_path(asset.get("href")).rstrip("/").lower().endswith(ZARR_SUFFIX)
 
 
 def is_cog_media_type(value: object) -> bool:

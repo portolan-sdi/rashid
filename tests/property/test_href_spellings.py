@@ -15,6 +15,8 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
+from rashid_core._media import is_zarr_store_asset
+from rashid_core.rules.item_mirror import _names_items
 from tests.conftest import CatalogBuilder, default_asset, mutate_json
 from tests.property.permitted import FORMS
 from tests.property.respelled import METADATA_BREAKERS, RANDOMS, Found, break_one, found, respell
@@ -139,6 +141,18 @@ def test_a_mirror_is_found_in_each_spelling(tmp_path: Path, href: str) -> None:
     mirror = {**default_asset(), "href": href}
     mutate_json(root / "roads/collection.json", lambda d: d["assets"].update(items=mirror))
     assert ("PTL-MIR-002", "roads/collection.json", "/assets/items/roles", "ERROR") in found(root)
+
+
+@pytest.mark.parametrize("href", ["./a.zarr", "./a%2Ezarr", "./a%2ezarr/", "./a.zarr?v=1"])
+def test_a_zarr_store_is_found_in_each_spelling(href: str) -> None:
+    assert is_zarr_store_asset({"href": href, "roles": ["data"]})
+
+
+@pytest.mark.parametrize(
+    "href", ["./scene items.parquet", "./scene%20items.parquet", "./%69tems/a"]
+)
+def test_items_is_found_in_each_spelling(href: str) -> None:
+    assert _names_items("index", {"href": href})
 
 
 @pytest.mark.parametrize("href", ["./a%2Epmtiles", "./a.pmtiles?sig=1"])
