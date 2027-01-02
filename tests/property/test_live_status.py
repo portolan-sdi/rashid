@@ -22,6 +22,7 @@ from rashid_core.ids import (
 )
 from rashid_core.live import ProbeResponse
 from rashid_core.model import Severity
+from rashid_core.report import LiveCoverage
 from tests.conftest import CatalogBuilder
 
 pytestmark = pytest.mark.unit
@@ -102,6 +103,13 @@ def _declare(served: _Served, url: str) -> dict[str, Any]:
     if served.declared is not None:
         asset["file:size"] = served.declared
     return asset
+
+
+def _graph(assets: dict[str, Any]) -> CatalogGraph:
+    with TemporaryDirectory() as tmp:
+        catalog = CatalogBuilder(Path(tmp))
+        catalog.collection("roads", assets=assets)
+        return CatalogGraph.load(catalog.write())
 
 
 def _expected_rule(served: _Served) -> str | None:
@@ -217,3 +225,149 @@ def test_any_content_length_is_judged_and_none_raises(length: str) -> None:
     warned = [f.rule_id for f in findings if f.severity is not Severity.INFO]
     states_100 = length.endswith("100") and not length[:-3].strip("0")
     assert warned == ([] if states_100 else [LIV_HEAD_LENGTH])
+
+
+@given(
+    assets=_ASSETS,
+    elsewhere=st.integers(0, 3),
+    copies=st.integers(1, 2),
+    dies_after=st.none() | st.integers(0, 6),
+)
+def test_every_declared_asset_is_counted_once(
+    assets: list[_Served], elsewhere: int, copies: int, dies_after: int | None
+) -> None:
+    """The six outcomes add up to the declared assets, also when the host goes down on the way."""
+    files = {f"{_BASE}{index}.bin": served for index, served in enumerate(assets)}
+
+    class _Mortal(_Host):
+        asked = 0
+
+        def _ask(self) -> None:
+            self.asked += 1
+            if dies_after is not None and self.asked > dies_after:
+                raise OSError("connection reset")
+
+        def get_range(self, url: str) -> ProbeResponse:
+            self._ask()
+            return super().get_range(url)
+
+        def head(self, url: str) -> ProbeResponse:
+            self._ask()
+            return super().head(url)
+
+    declared = {
+        f"a{copy}-{i}": _declare(s, url)
+        for copy in range(copies)
+        for i, (url, s) in enumerate(files.items())
+    }
+    for index in range(elsewhere):
+        declared[f"u{index}"] = {"href": f"https://upstream.example/{index}", "roles": ["data"]}
+    coverage = LiveCoverage()
+    with TemporaryDirectory() as tmp:
+        catalog = CatalogBuilder(Path(tmp))
+        catalog.collection("roads", assets=declared)
+        graph = CatalogGraph.load(catalog.write())
+        validate_live(graph, _Mortal(files), base_url=_BASE, coverage=coverage)
+
+    assert coverage.declared == len(declared)
+    assert coverage.not_probed == elsewhere
+    assert coverage.size_checked <= len(declared) - elsewhere
+    if dies_after is None:
+        statuses = [s.status for s in assets]
+        assert coverage.absent == copies * sum(s in _MISSING for s in statuses)
+        assert coverage.denied == copies * sum(s in _DENIED for s in statuses)
+        assert coverage.unreachable >= copies * sum(s in _BUSY for s in statuses)
+        sized = [s for s in assets if s.partial_read and s.status == 200 and s.declared is not None]
+        assert coverage.size_checked == copies * sum(s.length is not None for s in sized)
+    elif dies_after == 0:
+        assert coverage.unreachable == len(declared) - elsewhere
+
+
+@pytest.mark.parametrize(
+    ("get", "head", "dropped", "outcome"),
+    [
+        (404, 503, "", "absent"),
+        (503, 404, "", "absent"),
+        (503, 403, "", "denied"),
+        (503, 405, "", "unreachable"),
+        (206, 405, "", "other"),
+        (206, 200, "", "served"),
+        (206, 200, "head", "unreachable"),
+        (404, 200, "head", "absent"),
+    ],
+)
+def test_the_worst_settled_answer_decides_the_count(
+    get: int, head: int, dropped: str, outcome: str
+) -> None:
+    url = f"{_BASE}0.bin"
+    served = _Served(partial_read=True, declared=1, status=head, length=1, get=get)
+
+    class _Drops(_Host):
+        def head(self, url: str) -> ProbeResponse:
+            if dropped:
+                raise OSError("connection reset")
+            return super().head(url)
+
+    coverage = LiveCoverage()
+    with TemporaryDirectory() as tmp:
+        catalog = CatalogBuilder(Path(tmp))
+        catalog.collection("roads", assets={"a": _declare(served, url)})
+        graph = CatalogGraph.load(catalog.write())
+    validate_live(graph, _Drops({url: served}), base_url=_BASE, coverage=coverage)
+    assert (getattr(coverage, outcome), coverage.declared) == (1, 1)
+
+
+def test_a_denied_head_outweighs_a_get_that_drops() -> None:
+    """The denied file stands in for the missing one, so it is asked for a range too."""
+
+    class _Drops(_Host):
+        def get_range(self, url: str) -> ProbeResponse:
+            if url.endswith("1.bin"):
+                raise OSError("connection reset")
+            return super().get_range(url)
+
+    answers = {f"{_BASE}{index}.bin": status for index, status in enumerate([404, 403])}
+    files = {
+        url: _Served(partial_read=True, declared=1, status=status, length=1)
+        for url, status in answers.items()
+    }
+    graph = _graph({f"a{i}": _declare(s, url) for i, (url, s) in enumerate(files.items())})
+    coverage = LiveCoverage()
+    validate_live(graph, _Drops(files), base_url=_BASE, coverage=coverage)
+    assert (coverage.absent, coverage.denied) == (1, 1)
+
+
+@pytest.mark.parametrize("second", [206, 503])
+def test_one_file_settles_whether_the_host_serves_ranges(second: int) -> None:
+    """A refusal counts when it stands, and not when the next file serves a range."""
+    files = {
+        f"{_BASE}{index}.bin": _Served(True, 1, 200, 1, get=get)
+        for index, get in enumerate([503, second])
+    }
+    graph = _graph({f"a{i}": _declare(s, url) for i, (url, s) in enumerate(files.items())})
+    coverage = LiveCoverage()
+    validate_live(graph, _Host(files), base_url=_BASE, coverage=coverage)
+    assert coverage.range_checked == 1
+
+
+def test_a_second_run_leaves_no_count_of_the_first() -> None:
+    url = f"{_BASE}x"
+    served = _Served(partial_read=True, declared=9, status=200, length=9)
+    graph, coverage = _graph({"a": _declare(served, url)}), LiveCoverage()
+    for _ in range(2):
+        validate_live(graph, _Host({url: served}), base_url=_BASE, coverage=coverage)
+    assert (coverage.served, coverage.size_checked, coverage.declared) == (1, 1, 1)
+
+    validate_live(_graph({}), _Host({}), coverage=coverage)
+    assert coverage == LiveCoverage()
+
+
+def test_a_size_of_true_is_no_size_to_compare() -> None:
+    served = _Served(partial_read=True, declared=True, status=200, length=1)
+    coverage = LiveCoverage()
+    validate_live(
+        _graph({"a": _declare(served, f"{_BASE}a")}),
+        _Host({f"{_BASE}a": served}),
+        coverage=coverage,
+    )
+    assert coverage.size_checked == 0

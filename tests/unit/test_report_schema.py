@@ -13,7 +13,7 @@ from jsonschema import Draft202012Validator
 from rashid_core import ValidationOptions, _profile, validate
 from rashid_core.cli import main
 from rashid_core.report import REPORT_SCHEMA_URI, REPORT_VERSION
-from tests.conftest import PORTOLAN_URI, CatalogBuilder, mutate_json
+from tests.conftest import PORTOLAN_URI, CatalogBuilder, default_asset, mutate_json
 
 pytestmark = pytest.mark.unit
 
@@ -55,6 +55,19 @@ def test_a_report_with_findings_matches_the_schema(catalog: CatalogBuilder) -> N
     report = _cli_report(["check", "--json", "--schema", str(root)])
     assert report["findings"]
     Draft202012Validator(_schema()).validate(report)
+
+
+def test_a_live_report_states_its_coverage(catalog: CatalogBuilder) -> None:
+    """The block follows the schema, and its text form says the same."""
+    catalog.collection("roads", assets={"data": default_asset()})
+    root = str(catalog.write())
+    report = _cli_report(["check", "--json", "--no-data", "--live", root])
+    Draft202012Validator(_schema()).validate(report)
+    assert report["live"]["assets"]["declared"] == report["live"]["assets"]["not_probed"] == 1
+
+    text = CliRunner().invoke(main, ["check", "--no-data", "--live", root]).output
+    assert "Live: 1 asset(s) declared: 1 not probed." in text
+    assert "live" not in _cli_report(["check", "--json", "--no-data", root])
 
 
 def test_the_schema_rejects_a_report_without_the_validator_block(catalog: CatalogBuilder) -> None:

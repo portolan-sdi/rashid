@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from rashid_core import _package, _profile
@@ -34,8 +34,35 @@ class RuleSummary:
         }
 
 
+@dataclass
+class LiveCoverage:
+    """What the live pass learned about each declared asset; every asset counts in one of six.
+
+    ``size_checked`` and ``range_checked`` count the assets whose size or ranges were judged too.
+    """
+
+    served: int = 0
+    absent: int = 0
+    denied: int = 0
+    unreachable: int = 0
+    other: int = 0
+    not_probed: int = 0
+    size_checked: int = 0
+    range_checked: int = 0
+
+    @property
+    def declared(self) -> int:
+        """Every asset that a readable collection or item declares."""
+        answered = self.served + self.absent + self.denied + self.other
+        return answered + self.unreachable + self.not_probed
+
+    def to_dict(self) -> dict[str, Any]:
+        """Convert to a JSON-serializable dict."""
+        return {"assets": {"declared": self.declared, **asdict(self)}}
+
+
 # The JSON Schema of Report.to_dict(), shipped at _schemas/report/<version>/.
-REPORT_VERSION = "1.0.0"
+REPORT_VERSION = "1.1.0"
 REPORT_SCHEMA_URI = f"https://schemas.portolan-sdi.org/rashid/report/v{REPORT_VERSION}/schema.json"
 
 # Loudest first: errors before warnings before infos.
@@ -46,13 +73,14 @@ _SEVERITY_RANK = {Severity.ERROR: 0, Severity.WARNING: 1, Severity.INFO: 2}
 class Report:
     """Aggregate of all findings from one validation run, plus the ``passes`` that ran.
 
-    ``declared_profile`` is the Portolan schema URI the root declares, when it declares exactly one.
+    ``declared_profile`` is the one schema URI the root declares; ``live`` is set by a live pass.
     """
 
     findings: list[Finding] = field(default_factory=list)
     files_checked: int = 0
     declared_profile: str | None = None
     passes: tuple[str, ...] = ()
+    live: LiveCoverage | None = None
 
     @property
     def passed(self) -> bool:
@@ -126,5 +154,6 @@ class Report:
                 },
                 "by_rule": [s.to_dict() for s in self.by_rule()],
             },
+            **({} if self.live is None else {"live": self.live.to_dict()}),
             "findings": [f.to_dict() for f in self.findings],
         }

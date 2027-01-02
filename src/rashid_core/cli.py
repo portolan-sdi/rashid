@@ -16,7 +16,7 @@ from rashid_core import ValidationOptions, _json, _profile, _trace
 from rashid_core._href import is_catalog_url, is_uri_reference, normalize_live_base, split_href
 from rashid_core.data.reader import LocalOnlyReader
 from rashid_core.model import Severity
-from rashid_core.report import Report
+from rashid_core.report import LiveCoverage, Report
 from rashid_core.runner import validate
 
 _SEVERITY_TAGS = {
@@ -314,6 +314,8 @@ def check(  # noqa: PLR0913, PLR0917 - Click passes one argument per CLI option
         click.echo(json_module.dumps(output, indent=2))
     else:
         _print_human(report, list_all=list_all, force_summary=force_summary)
+        if report.live is not None:
+            _print_coverage(report.live)
         if show_timings:
             click.echo(_trace.format_timings(_trace.timings()), err=True)
     raise SystemExit(0 if report.passed else 1)
@@ -332,6 +334,17 @@ def _print_human(report: Report, *, list_all: bool = False, force_summary: bool 
         _print_summary(report, note=not force_summary)
     else:
         _print_listing(report)
+
+
+def _print_coverage(live: LiveCoverage) -> None:
+    """One line on what the live pass could say about the declared assets."""
+    fields = ("served", "absent", "denied", "unreachable", "other", "not_probed")
+    counts = ((name.replace("_", " "), getattr(live, name)) for name in fields)
+    shown = ", ".join(f"{count} {name}" for name, count in counts if count) or "none"
+    click.echo(
+        f"Live: {live.declared} asset(s) declared: {shown}."
+        f" Size checked on {live.size_checked}, ranges on {live.range_checked}."
+    )
 
 
 def _echo_document_text(text: str) -> None:

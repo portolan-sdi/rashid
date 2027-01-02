@@ -54,6 +54,7 @@ from rashid_core.ids import (
     ZAR_CORS,
 )
 from rashid_core.model import Finding, Severity, json_pointer
+from rashid_core.report import LiveCoverage
 
 log = logging.getLogger(__name__)
 
@@ -144,6 +145,16 @@ class ProbeResponse:
         """Every answer of the probe in order, this one last."""
         return (*self.redirects, self)
 
+    def outcome(self) -> str:
+        """The :class:`LiveCoverage` count that this answer belongs to."""
+        if self.not_served():
+            return "absent"
+        if self.access_denied():
+            return "denied"
+        if self.unreachable():
+            return "unreachable"
+        return "served" if _store.is_success(self.status) else "other"
+
     def no_answer(self) -> bool:
         """Whether the file did not answer: it is missing, unreachable, or behind a bad redirect."""
         redirected = self.off_https() is not None or self.stopped is not None
@@ -202,6 +213,10 @@ class _Target:
     # False when no publish base tells the catalog's own hosts from upstream
     # ones (PORTO-CORE-073): the MUSTs may not bind this host, so it warns.
     owned: bool = True
+
+    @property
+    def is_asset(self) -> bool:
+        return self.pointer.startswith(json_pointer("assets"))
 
     @property
     def severity(self) -> Severity:
@@ -402,7 +417,7 @@ def _targets_by_host(graph: CatalogGraph, base_url: str | None = None) -> dict[s
                 node,
                 href,
                 key=key,
-                declared_size=size if isinstance(size, int) else None,
+                declared_size=size if type(size) is int else None,
                 partial_read=is_partial_read_media_type(asset.get("type")),
                 pointer=json_pointer("assets", key, "href"),
                 subject=f"asset '{key}'",
@@ -859,11 +874,15 @@ class _HeadCache:
     """
 
     def __init__(self, prober: Prober, known: Mapping[str, int] | None = None) -> None:
-        self._prober = prober
+        self.prober = prober
         self._responses: dict[str, ProbeResponse] = {}
         self._known: dict[str, int] = {canonical_url(u): s for u, s in (known or {}).items()}
         self.failed: dict[str, Exception] = {}  # host -> the first transport error
         self._errors: dict[str, Exception] = {}  # url -> its prefetch's transport error
+        self.ranged: dict[str, ProbeResponse] = {}  # url -> the answer to its ranged GET
+        self.unanswered: set[str] = set()  # URLs of which one request got no answer
+        self.compared: set[int] = set()  # ids of the targets whose HEAD length was judged
+        self.range_judged: set[str] = set()  # URLs whose ranged GET was judged
         self.denied: dict[str, dict[tuple[int, str], _Denied]] = {}  # host -> (status, who said it)
 
     def deny(self, target: _Target, answer: ProbeResponse, *, ranged: bool = False) -> None:
@@ -900,8 +919,9 @@ class _HeadCache:
     def _try_head(self, url: str) -> ProbeResponse | Exception:
         _trace.count("live.heads")
         try:
-            return self._prober.head(url)
+            return self.prober.head(url)
         except Exception as exc:  # kept for head() to report in order
+            self.unanswered.add(url)
             return exc
 
     def head(self, url: str) -> ProbeResponse | None:
@@ -987,6 +1007,7 @@ def _check_heads(
             heads.deny(target, response)
         elif unanswered is None:
             if target.partial_read:
+                heads.compared.add(id(target))
                 findings.extend(_check_head(target, response))
         elif (
             reported is None
@@ -1020,8 +1041,10 @@ def _probe_host(host: str, rep: _Target, prober: Prober, heads: _HeadCache) -> _
     except Exception as exc:  # an unreachable host is reported once
         log.debug("host %s failed: %s", host, exc)
         heads.failed.setdefault(host, exc)
+        heads.unanswered.add(rep.url)
         message = f"live probes against host '{host}' failed: {_reason(exc)}"
         return _unavailable(message, str(rep.node.path))
+    heads.ranged[rep.url] = ranged
     unanswered = _unranged(rep, ranged)
     preflighted = _preflight(rep, prober) if rep.partial_read and not unanswered else None
     return _HostProbe(ranged, preflighted, unanswered)
@@ -1047,6 +1070,7 @@ def _check_server(
         heads.deny(rep, ranged, ranged=True)
         findings = _check_reads(rep, ranged.redirects)
     else:
+        heads.range_judged.update([rep.url] if rep.partial_read else [])
         findings = _check_range(rep, ranged) if rep.partial_read else []
         cors = _check_cors(rep, ranged)
         if all(finding.rule_id != LIV_CORS_ORIGIN for finding in cors):
@@ -1106,6 +1130,7 @@ def _check_stand_ins(
     host = href_host(first.url)
     findings: list[Finding] = []
     skipped = f"every {'partial-read ' if pools[1] else ''}asset on it {_NO_ANSWER}"
+    judged = frozenset(heads.range_judged)
     refused = _range_refused(first, ranged, heads)
     unchecked = {"range", "CORS"}
     for rep in chain(*(_stand_ins(heads, pool, first.url) for pool in pools)):
@@ -1123,6 +1148,8 @@ def _check_stand_ins(
             continue  # it says nothing about the host, so the next file can settle that
         unchecked.discard("CORS")
         if rep.partial_read == first.partial_read:
+            if refused:  # this file serves ranges, so the refusals judged nothing
+                heads.range_judged = {*judged, rep.url}
             return findings
         break
     if refused:
@@ -1144,7 +1171,10 @@ def _range_refused(rep: _Target, ranged: ProbeResponse, heads: _HeadCache) -> li
     held = heads.response(rep.url)
     served = held is not None and _store.is_success(held.status)
     failed = ranged.status >= HTTPStatus.INTERNAL_SERVER_ERROR
-    return _check_range(rep, ranged) if rep.partial_read and served and failed else []
+    if not (rep.partial_read and served and failed):
+        return []
+    heads.range_judged.add(rep.url)
+    return _check_range(rep, ranged)
 
 
 def _stand_ins(heads: _HeadCache, pool: list[_Target], first_url: str) -> Iterator[_Target]:
@@ -1455,21 +1485,70 @@ _NO_BASE_NOTE = Finding(
 )
 
 
+def _outcome(url: str, heads: _HeadCache) -> str:
+    """The :class:`LiveCoverage` field for a probed URL; a failed request outweighs a served file."""
+    answers = [a for a in (heads.response(url), heads.ranged.get(url)) if a is not None]
+    outcomes = [answer.outcome() for answer in answers]
+    if url in heads.unanswered or not answers:  # or the host failed before this URL had its turn
+        outcomes.append("unreachable")
+    return max(outcomes, key=("served", "other", "unreachable", "denied", "absent").index)
+
+
+def _count_assets(
+    graph: CatalogGraph,
+    by_host: dict[str, list[_Target]],
+    heads: _HeadCache,
+    coverage: LiveCoverage,
+) -> None:
+    """Add each declared asset to one field of ``coverage``, whichever of them share a URL."""
+    readable = (node for node in graph.iter(*_LIVE_KINDS) if node.parse_error is None)
+    coverage.not_probed += sum(len(assets_of(node)) for node in readable)
+    for target in chain.from_iterable(by_host.values()):
+        if not target.is_asset:
+            continue
+        coverage.not_probed -= 1
+        outcome = _outcome(target.url, heads)
+        setattr(coverage, outcome, getattr(coverage, outcome) + 1)
+        held = heads.response(target.url)
+        if id(target) in heads.compared and held is not None and _store.is_success(held.status):
+            length = _store.content_length(held.header("content-length"))
+            coverage.size_checked += target.declared_size is not None and length is not None
+        coverage.range_checked += target.partial_read and target.url in heads.range_judged
+
+
 def validate_live(
     graph: CatalogGraph,
     prober: Prober | None = None,
     *,
     base_url: str | None = None,
     known_statuses: Mapping[str, int] | None = None,
+    coverage: LiveCoverage | None = None,
 ) -> list[Finding]:
     """Probe the hosts behind the catalog's assets, and the publish host behind its links.
 
-    Without ``base_url``, the base comes from the graph, then the root ``self`` (PORTO-CORE-081).
+    The base is ``base_url``, the graph's, or the root ``self``; ``coverage`` gets what was learned.
     """
     if prober is None:
         prober = _DefaultProber()
     base, named = resolve_live_base(base_url, graph.base_url, graph.published_base())
     by_host = _targets_by_host(graph, base)
+    heads = _HeadCache(prober, known_statuses)
+    findings = _probe_all(graph, by_host, heads, base=base, named=named)
+    if coverage is not None:
+        vars(coverage).update(vars(LiveCoverage()))  # the counts of an earlier run go
+        _count_assets(graph, by_host, heads, coverage)
+    return findings
+
+
+def _probe_all(
+    graph: CatalogGraph,
+    by_host: dict[str, list[_Target]],
+    heads: _HeadCache,
+    *,
+    base: str | None,
+    named: bool,
+) -> list[Finding]:
+    """Every check of the live pass; ``named`` when the caller, not the catalog, gave ``base``."""
     stores = _zarr_stores(graph, base)
     findings = _unprobeable_note(graph, base)
     if not by_host and not stores:
@@ -1485,21 +1564,20 @@ def validate_live(
         findings.append(_unavailable(hint, "."))
         if base is None:
             return findings
-    heads = _HeadCache(prober, known_statuses)
     for host in sorted(by_host):
-        findings.extend(_check_host(host, by_host[host], prober, heads))
+        findings.extend(_check_host(host, by_host[host], heads.prober, heads))
     if base is None and any(
         f.severity is Severity.WARNING and f.rule_id != LIV_UNAVAILABLE for f in findings
     ):
         findings.append(_NO_BASE_NOTE)
-    findings.extend(_check_zarr_cors(stores, prober))
+    findings.extend(_check_zarr_cors(stores, heads.prober))
     if base is not None:
         base_host = href_host(base)
         links = _link_targets(graph, base)
         probed = {target.url for targets in by_host.values() for target in targets}
         findings.extend(_check_links(base_host, links, heads, probed))
         if base_host not in by_host:
-            findings.extend(_check_metadata_host(base_host, links, prober, heads))
+            findings.extend(_check_metadata_host(base_host, links, heads.prober, heads))
         if named:
             findings.extend(_check_self_base(graph, base))
     return findings

@@ -31,7 +31,7 @@ from rashid_core.remote import (
     FetchError,
     crawl,
 )
-from rashid_core.report import Report
+from rashid_core.report import LiveCoverage, Report
 from rashid_core.rule import Rule
 from rashid_core.schema import validate_schema
 from rashid_core.structural import validate_structural
@@ -91,12 +91,13 @@ def _optional_passes(
     options: ValidationOptions,
     *,
     known_statuses: Mapping[str, int] | None = None,
-    ran: list[str],
-) -> list[Finding]:
+    coverage: LiveCoverage,
+) -> tuple[list[Finding], list[str]]:
     """Run the structural, extension, schema, data, and live passes, honouring disable ids.
 
-    Appends the name of each pass that runs to ``ran``.
+    Also returns the name of each pass that ran. The live pass fills in ``coverage``.
     """
+    ran: list[str] = []
     findings: list[Finding] = []
     if options.structural and not config.disabled >= check_ids(
         "structural", enables_pass_only=True
@@ -161,11 +162,12 @@ def _optional_passes(
                     options.live_prober,
                     base_url=options.live_base_url,
                     known_statuses=known_statuses,
+                    coverage=coverage,
                 ),
             )
             if f.rule_id not in config.disabled
         )
-    return findings
+    return findings, ran
 
 
 def _stage(name: str, run: Callable[[], Iterable[Finding]]) -> list[Finding]:
@@ -403,10 +405,11 @@ def _validate_graph(
         rules = DEFAULT_RULES
 
     findings.extend(_stage("rules", lambda: _run_rules(graph, rules, config)))
-    ran = ["metadata"]
-    findings.extend(
-        _optional_passes(graph, config, options, known_statuses=known_statuses, ran=ran)
+    coverage = LiveCoverage()
+    found, ran = _optional_passes(
+        graph, config, options, known_statuses=known_statuses, coverage=coverage
     )
+    findings.extend(found)
 
     if config.severity_overrides:
         findings = [
@@ -423,5 +426,6 @@ def _validate_graph(
         findings=findings,
         files_checked=len(graph.nodes),
         declared_profile=declared[0] if len(declared) == 1 else None,
-        passes=tuple(ran),
+        passes=("metadata", *ran),
+        live=coverage if "live" in ran else None,
     )
