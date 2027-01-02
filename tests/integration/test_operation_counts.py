@@ -10,7 +10,6 @@ import sys
 import tracemalloc
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -130,47 +129,6 @@ def test_remote_data_requests_per_asset(cache_dir: Path) -> None:
         if tuple(int(n) for n in rasterio.__gdal_version__.split(".")[:2]) >= (3, 11):
             expected[("HEAD", f"/layers/raster-{i:03d}/data.tif.vat.dbf")] = 1
     assert per_request == expected
-
-
-def _asset_requests(target: scenarios.Target, budget: int | None) -> Counter[tuple[str, str, str]]:
-    """The requests of rashid's own transports, without GDAL's, by kind, path, and range."""
-    target.server.reset()
-    options = replace(target.options, download_budget=budget)
-    rashid_core.validate(target.location, options=options)
-    return Counter(
-        (s.method, s.path, s.headers.get("range", ""))
-        for s in target.server.seen()
-        if not s.path.endswith(DOCUMENT_SUFFIXES) and "GDAL" not in s.headers["user-agent"]
-    )
-
-
-def test_a_download_budget_costs_one_head_for_each_full_read(cache_dir: Path) -> None:
-    pytest.importorskip("pyarrow")
-    pytest.importorskip("rasterio")
-    with scenarios.target("remote-data", "small", cache_dir=cache_dir) as target:
-        plain = _asset_requests(target, None)
-        within = _asset_requests(target, 10**9)
-    full_reads = [path for method, path, byte_range in plain if method == "GET" and not byte_range]
-    assert len(full_reads) == 5
-    assert within - plain == Counter({("HEAD", path, ""): 1 for path in full_reads})
-    assert plain - within == Counter()
-
-
-def test_an_asset_past_the_budget_costs_a_head_and_a_small_range(cache_dir: Path) -> None:
-    pytest.importorskip("pyarrow")
-    pytest.importorskip("rasterio")
-    with scenarios.target("remote-data", "small", cache_dir=cache_dir) as target:
-        plain = _asset_requests(target, None)
-        past = _asset_requests(target, 0)
-    full_reads = {path for method, path, byte_range in plain if method == "GET" and not byte_range}
-    empty = "/layers/thumbnail.png"  # a budget of 0 covers an empty file
-    assert plain - past == Counter({("GET", path, ""): 1 for path in full_reads - {empty}})
-    assert past - plain == Counter(
-        {
-            **{("HEAD", path, ""): 1 for path in full_reads},
-            **{("GET", path, "bytes=0-15"): 1 for path in full_reads - {empty}},
-        }
-    )
 
 
 @pytest.mark.skipif(

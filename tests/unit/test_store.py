@@ -57,6 +57,18 @@ def test_an_error_text_has_no_time_in_it(https_server: HttpsServer, read: str) -
         calls[read]()
 
 
+def test_the_error_text_of_a_format_check_has_no_time_in_it(https_server: HttpsServer) -> None:
+    pytest.importorskip("rasterio")
+    from rashid_core.data.formats._files import AssetFiles, error_text
+    from rashid_core.data.reader import Locator
+
+    https_server.routes["/x"] = Route(302, headers={"Location": "ftp://h/x"})
+    files = AssetFiles(Locator(is_remote=True, source=https_server.url("x")))
+    with pytest.raises(_store.StoreError, match="HTTP error") as raised:
+        _store.get_range(files.located.source, 0, 4)
+    assert " in " not in error_text(raised.value, files)
+
+
 def test_a_failure_is_an_os_error(https_server: HttpsServer) -> None:
     with pytest.raises(OSError, match="returned 404"):
         _store.get(https_server.url("missing.json"))
@@ -474,51 +486,12 @@ def test_head_keeps_the_content_type(https_server: HttpsServer, path: str) -> No
     }
 
 
-@pytest.mark.parametrize("query", ["", "?q=1"], ids=["obstore", "urllib"])
-@pytest.mark.parametrize("size", [1, 15, 16, 17])
-def test_a_range_past_the_end_gives_the_bytes_that_exist(
-    https_server: HttpsServer, size: int, query: str
-) -> None:
-    https_server.routes[f"/x{query}"] = Route(body=b"a" * size)
-    url = https_server.url(f"x{query}")
-    assert _store.get_range(url, 0, 16, or_whole=False) == b"a" * min(size, 16)
-
-
-@pytest.mark.parametrize(
-    "served",
-    ["bytes 0-3/9", "bytes 1-3/4", "bytes 0-3/*", "bytes 0-9/10", "bytes 0-3/5", "", "bytes 0-3"],
-)
-def test_a_range_that_stops_early_is_refused(https_server: HttpsServer, served: str) -> None:
-    https_server.routes["/x?q=1"] = Route(206, headers={"Content-Range": served}, body=b"aaaa")
-    with pytest.raises(_store.StoreError, match="another part"):
-        _store.get_range(https_server.url("x?q=1"), 0, 8, or_whole=False)
-
-
-@pytest.mark.parametrize("limit", [None, 10, 20])
-def test_a_body_shorter_than_its_length_is_no_whole_file(
-    https_server: HttpsServer, limit: int | None
-) -> None:
-    """A checksum of such a body would call a right file wrong."""
-    headers = {"Content-Length": "10", "Connection": "close"}
-    https_server.routes["/x?q=1"] = Route(body=b"abcd", headers=headers, length=False)
-    with pytest.raises(_store.StoreError, match="ended after 4 of 10 bytes"):
-        list(_store.stream(https_server.url("x?q=1"), 100, limit))
-
-
-@pytest.mark.parametrize("status", [202, 203, 204, 206])
-def test_another_success_can_be_another_file(https_server: HttpsServer, status: int) -> None:
-    body = b"" if status == 204 else b"abcd"
-    https_server.routes["/x"] = Route(status, body=body)
-    first, *rest = _store.stream(https_server.url("x"), 100, 4)
-    assert isinstance(first, _store.Unsure)
-    assert first.why == f"answered with status {status}"
-    assert first + b"".join(rest) == body
-
-
-def test_a_head_of_a_part_gives_no_headers(https_server: HttpsServer) -> None:
-    https_server.routes["/x"] = Route(206, headers={"Content-Range": "bytes 0-3/9"}, body=b"abcd")
-    with pytest.raises(_store.StoreError, match="returned 206"):
-        _store.head(https_server.url("x"), {})
+def test_a_head_keeps_its_method_after_a_redirect(https_server: HttpsServer) -> None:
+    """Python 3.11 follows it with a GET, which asks for the whole file."""
+    https_server.routes["/old?q=1"] = Route(302, headers={"Location": https_server.url("new")})
+    https_server.routes["/new"] = Route(body=b"abcd")
+    assert _store.head(https_server.url("old?q=1"))["content-length"] == "4"
+    assert [s.method for s in https_server.seen] == ["HEAD", "HEAD"]
 
 
 def test_urllib_refuses_a_redirect_to_a_url_with_a_password(https_server: HttpsServer) -> None:

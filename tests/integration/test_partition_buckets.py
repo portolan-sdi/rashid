@@ -20,7 +20,7 @@ from hypothesis import strategies as st
 from rashid_core import _store, _trace, validate
 from rashid_core._href import bucket_glob
 from rashid_core.catalog import CatalogGraph, Node
-from rashid_core.data import _reads_remote, validate_data
+from rashid_core.data import _reads_remote
 from rashid_core.data.formats import partitions
 from rashid_core.data.formats._files import glob_regex, listing_prefix
 from rashid_core.data.reader import Locator
@@ -258,22 +258,6 @@ def test_an_unreadable_sampled_file_is_reported(https_server: HttpsServer, tmp_p
     notes = [f for f in _dat(root) if f.rule_id == DAT_UNAVAILABLE]
     assert len(notes) == 1
     assert "partition file 'parts/a.parquet' data validation could not run" in notes[0].message
-
-
-def test_a_budget_keeps_a_partition_from_a_host_without_ranges_unread(
-    https_server: HttpsServer, tmp_path: Path
-) -> None:
-    """Each range read of its footer would download the whole file."""
-    _serve(https_server, tmp_path, ["a"])
-    https_server.routes["/bkt/parts/a.parquet"].honor_range = False
-    graph = CatalogGraph.load(_bucket_catalog(tmp_path, https_server.base))
-
-    findings = validate_data(graph, download_budget=0)
-
-    gets = [s for s in https_server.seen if s.path == "/bkt/parts/a.parquet"]
-    assert gets
-    assert all("range" in s.headers for s in gets)
-    assert [f.severity for f in findings if "a.parquet" in f.message] == [Severity.WARNING]
 
 
 # --- where a bucket is, and refusals by policy -----------------------------------

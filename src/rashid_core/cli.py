@@ -16,7 +16,7 @@ from rashid_core import ValidationOptions, _json, _profile, _trace
 from rashid_core._href import is_catalog_url, is_uri_reference, normalize_live_base, split_href
 from rashid_core.data.reader import LocalOnlyReader
 from rashid_core.model import Severity
-from rashid_core.report import IntegrityCoverage, LiveCoverage, Report
+from rashid_core.report import LiveCoverage, Report
 from rashid_core.runner import validate
 
 _SEVERITY_TAGS = {
@@ -157,20 +157,6 @@ def main(
     ctx.obj = {"timings": timings_mode is not None}
 
 
-def _check_data_options(
-    catalog: Path | str, *, data: bool, scope: str, deep: bool, budget: int | None
-) -> None:
-    asked = {
-        "--data-scope": scope != "all",
-        "--deep-raster": deep,
-        "--download-budget": budget is not None,
-    }
-    for option in (name for name, given in asked.items() if given and not data):
-        raise click.UsageError(f"{option} and --no-data ask for opposite things.")
-    if scope != "all" and isinstance(catalog, str):
-        raise click.UsageError("--data-scope local reads the tree on disk; a catalog URL has none.")
-
-
 def _check_live_options(
     catalog: Path | str, *, live: bool | None, base_url: str | None, strict: bool
 ) -> None:
@@ -232,29 +218,24 @@ def _publish_base(_ctx: click.Context, _param: click.Parameter, value: str | Non
     "data",
     default=True,
     help="Verify asset bytes: checksum, size, format, extent (reads every asset; "
-    "network for remote hrefs). On by default; --no-data skips.",
+    "network for remote hrefs). On by default; --no-data skips. There is no partial check, "
+    "because a checksum needs every byte of the file. Check files before you upload them.",
 )
 @click.option(
     "--data-scope",
     type=click.Choice(["all", "local"]),
     default="all",
     help="Which assets the byte checks may read: all (default), or local to check only "
-    "the assets inside the catalog tree, leaving assets hosted elsewhere unread.",
+    "the assets inside the catalog tree, leaving assets hosted elsewhere unread. A checksum "
+    "needs every byte of the file, so check files before the upload. For files that are already "
+    "hosted, use local with --live: it compares the sizes of the COG, Parquet, PMTiles, and COPC "
+    "files on the publish host without a download.",
 )
 @click.option(
     "--deep-raster",
     is_flag=True,
     help="Also decode every full-resolution block of each COG, to find a raster that lost its "
     "pixels but kept its overviews. Slow: reads each raster in full, also over the network.",
-)
-@click.option(
-    "--download-budget",
-    type=click.IntRange(min=0),
-    metavar="BYTES",
-    default=None,
-    help="Most bytes that full reads of remote assets may download in one run, with the assets "
-    "taken in path order. An asset past it is not read in full, and the report counts it. Range "
-    "reads, such as of a footer or a column, do not count. Default: no limit.",
 )
 @click.option(
     "--live/--no-live",
@@ -301,7 +282,6 @@ def check(  # noqa: PLR0913, PLR0917 - Click passes one argument per CLI option
     data: bool,
     data_scope: str,
     deep_raster: bool,
-    download_budget: int | None,
     live: bool | None,
     live_base_url: str | None,
     live_strict: bool,
@@ -320,9 +300,12 @@ def check(  # noqa: PLR0913, PLR0917 - Click passes one argument per CLI option
         raise click.UsageError("--schema-map requires --schema.")
     if list_all and force_summary:
         raise click.UsageError("--all and --summary ask for opposite things.")
-    _check_data_options(
-        catalog, data=data, scope=data_scope, deep=deep_raster, budget=download_budget
-    )
+    if data_scope != "all" and not data:
+        raise click.UsageError("--data-scope and --no-data ask for opposite things.")
+    if deep_raster and not data:
+        raise click.UsageError("--deep-raster and --no-data ask for opposite things.")
+    if data_scope != "all" and isinstance(catalog, str):
+        raise click.UsageError("--data-scope local reads the tree on disk; a catalog URL has none.")
     _check_live_options(catalog, live=live, base_url=live_base_url, strict=live_strict)
     with _trace.span("check"):
         report = validate(
@@ -336,7 +319,6 @@ def check(  # noqa: PLR0913, PLR0917 - Click passes one argument per CLI option
                 data=data,
                 data_reader_factory=LocalOnlyReader if data_scope == "local" else None,
                 deep_raster=deep_raster,
-                download_budget=download_budget,
                 live=live,
                 live_base_url=live_base_url,
                 live_strict=live_strict,
@@ -353,8 +335,7 @@ def check(  # noqa: PLR0913, PLR0917 - Click passes one argument per CLI option
         click.echo(json_module.dumps(output, indent=2))
     else:
         _print_human(report, list_all=list_all, force_summary=force_summary)
-        if report.integrity is not None:
-            _print_file_fields(report.integrity)
+        _print_not_checked(report)
         if report.live is not None:
             _print_coverage(report.live)
         if show_timings:
@@ -377,21 +358,25 @@ def _print_human(report: Report, *, list_all: bool = False, force_summary: bool 
         _print_listing(report)
 
 
-def _print_file_fields(integrity: IntegrityCoverage) -> None:
-    """One line for each role: the share of its assets that declare each field, and have it verified."""
-    rows = integrity.by_role()
-    if rows:
-        click.echo("Assets with each file field, by role:")
-    for row in rows:
-        # Rounded down, so that 100% means every asset.
-        size, checksum = (
-            f"{100 * row[f'{name}_declared'] // row['assets']}%"
-            f" ({100 * row[f'{name}_verified'] // row['assets']}% verified)"
-            for name in ("size", "checksum")
-        )
-        role = "no role" if row["role"] is None else row["role"]
-        role = "".join(c if c.isprintable() else repr(c)[1:-1] for c in role)
-        _echo_document_text(f"  {role}: size {size}, checksum {checksum}")
+def _print_not_checked(report: Report) -> None:
+    """One line on the files that the options left out, as the totals do not show them."""
+    data = report.data
+    left_out = []
+    if data.unread_remote_assets:
+        left_out.append(f"{data.unread_remote_assets} remote asset(s)")
+    if data.unread_globs:
+        left_out.append(f"the files of {data.unread_globs} remote partition:glob value(s)")
+    # No pass ran when the root catalog could not be read.
+    if not report.passes or (data.scope != "none" and not left_out):
+        return
+    why = f"{' and '.join(left_out)} were not read" if left_out else "--no-data skipped the files"
+    sizes = "COG, Parquet, PMTiles, and COPC assets on the publish host"
+    end = (
+        f", except the sizes that --live compares: those of {sizes}."
+        if report.live is not None
+        else f". Add --live to compare the sizes of {sizes} without a download."
+    )
+    click.echo(f"Not checked: {why}, so their sizes, checksums, and formats are not verified{end}")
 
 
 def _print_coverage(live: LiveCoverage) -> None:

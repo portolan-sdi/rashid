@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import posixpath
 import re
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any, TypeVar
@@ -200,9 +200,8 @@ def _check_sample(
                 f" files and the rows of {len(rows)}{stopped}",
             )
         )
-    remote = reader.locate(node, BUCKET_PROBE) or Locator(is_remote=True, source=BUCKET_PROBE)
     sources: list[tuple[str, Locator, bool | None]] = [
-        (key, replace(remote, source=access.base + quote(key, safe="/"), size=size), None)
+        (key, Locator(is_remote=True, source=access.base + quote(key, safe="/"), size=size), None)
         for key, size in footers
     ]
     collection, found = _read_partitions(node, sources, rows=rows, reader=reader)

@@ -61,7 +61,7 @@ from rashid_core.data.formats.spatial import (
     unreadable_spatial_metadata,
     wgs84_bounds,
 )
-from rashid_core.data.reader import AssetReader, check_ended, plan_of
+from rashid_core.data.reader import AssetReader, check_ended
 from rashid_core.data.storage import expected_format
 from rashid_core.ids import DAT_CONSISTENCY
 from rashid_core.model import Severity
@@ -181,8 +181,7 @@ def _check_asset(
         if expected == "tiff":
             defects.extend(check_raster(key, asset, located, files))
             defects.extend(check_display(node, key, asset, files))
-            plan = plan_of(run.reader)
-            if run.deep_raster and (plan is None or plan.allows_pixels(node, key, located)):
+            if run.deep_raster:
                 ask = partial(check_ended, run.reader)
                 defects.extend(check_base_pixels(key, files, check_ended=ask))
         if expected == "parquet":

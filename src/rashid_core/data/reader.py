@@ -7,16 +7,22 @@ from __future__ import annotations
 
 import io
 from collections.abc import Iterator
-from dataclasses import dataclass, replace
+from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
+from typing import Protocol
 
 from rashid_core import _store
-from rashid_core._href import href_suffix, is_absolute_href, is_https_href, request_target, wire_url
+from rashid_core._href import (
+    bucket_glob,
+    href_suffix,
+    is_absolute_href,
+    is_https_href,
+    request_target,
+    wire_url,
+)
+from rashid_core._stac import asset_refers_to_self, assets_of, read_target
 from rashid_core.catalog import CatalogGraph, Node
-
-if TYPE_CHECKING:
-    from rashid_core.data.budget import DownloadPlan
 
 _CHUNK = 1 << 16  # 64 KiB
 
@@ -35,8 +41,6 @@ class Locator:
     # A size the caller already knows, such as from a bucket listing, so a
     # remote read sends no HEAD to learn it.
     size: int | None = None
-    # Whether a host that ignores Range may send the whole object for each range read.
-    or_whole: bool = True
 
     def gdal_path(self) -> str:
         """The path GDAL/rasterio opens: a local path, or a ``/vsicurl/`` URL."""
@@ -45,7 +49,7 @@ class Locator:
     def open_binary(self) -> io.RawIOBase | io.BufferedIOBase:
         """A seekable binary handle: a local file, or an HTTP-range reader."""
         if self.is_remote:
-            return _HttpRangeFile(self.source, self.size, or_whole=self.or_whole)
+            return _HttpRangeFile(self.source, self.size)
         return Path(self.source).open("rb")
 
 
@@ -64,29 +68,6 @@ def check_ended(reader: AssetReader) -> None:
     check = getattr(reader, "check_ended", None)
     if callable(check):
         check()
-
-
-def plan_of(reader: AssetReader) -> DownloadPlan | None:
-    """The download budget that ``reader`` keeps to, if the run has one."""
-    return getattr(reader, "download_plan", None)
-
-
-def can_limit(reader: AssetReader) -> bool:
-    """Whether ``reader`` can stop a read at a byte limit. A chunk of ``stream`` has any length."""
-    return callable(getattr(reader, "stream_limited", None))
-
-
-def stream_limited(
-    reader: AssetReader, node: Node, href: str, limit: int
-) -> Iterator[bytes] | None:
-    """``reader.stream``, which raises ``TooLargeError`` for a remote object past ``limit`` bytes."""
-    found: Iterator[bytes] | None = reader.stream_limited(node, href, limit)  # type: ignore[attr-defined]
-    return found
-
-
-def ranges_only(located: Locator) -> Locator:
-    """``located``, whose range reads fail on a host that answers them with the whole object."""
-    return replace(located, or_whole=False)
 
 
 class FilesystemHttpReader:
@@ -128,13 +109,6 @@ class FilesystemHttpReader:
             return _http_stream(located.source)
         return _file_stream(Path(located.source))
 
-    def stream_limited(self, node: Node, href: str, limit: int) -> Iterator[bytes] | None:
-        """:meth:`stream`; a remote object past ``limit`` bytes raises ``TooLargeError``."""
-        located = self.locate(node, href)
-        if located is None or not located.is_remote:
-            return self.stream(node, href)
-        return _store.stream(located.source, _CHUNK, limit)
-
 
 class LocalOnlyReader:
     """Resolves only assets inside the catalog tree; remote hrefs are ``None``.
@@ -143,6 +117,7 @@ class LocalOnlyReader:
     """
 
     def __init__(self, graph: CatalogGraph) -> None:
+        self._graph = graph
         self._inner = FilesystemHttpReader(graph)
 
     def locate(self, node: Node, href: str) -> Locator | None:
@@ -155,6 +130,21 @@ class LocalOnlyReader:
         if self.locate(node, href) is None:
             return None
         return self._inner.stream(node, href)
+
+    def count_unread(self) -> tuple[int, int]:
+        """The remote assets and the bucket globs that this reader leaves unread, with no request."""
+        assets = globs = 0
+        for node in self._graph.iter("collection", "item"):
+            glob = node.data.get("partition:glob")
+            globs += isinstance(glob, str) and bucket_glob(glob) is not None
+            for _pointer, _key, asset in assets_of(node):
+                href = read_target(asset)
+                if href is None or asset_refers_to_self(node, href, self._graph):
+                    continue
+                with suppress(Exception):  # a URL that cannot be read, which other checks report
+                    located = self._inner.locate(node, href)
+                    assets += located is not None and located.is_remote
+        return assets, globs
 
 
 def _file_stream(path: Path) -> Iterator[bytes]:
@@ -176,10 +166,9 @@ class _HttpRangeFile(io.RawIOBase):
     Enough for ``pyarrow.parquet.ParquetFile`` and PMTiles to read a footer or header.
     """
 
-    def __init__(self, url: str, size: int | None = None, *, or_whole: bool = True) -> None:
+    def __init__(self, url: str, size: int | None = None) -> None:
         super().__init__()
         self._url = url
-        self._or_whole = or_whole
         self._pos = 0
         # The last block read from the end of the file, where a Parquet footer is.
         self._tail = (0, b"")
@@ -213,7 +202,7 @@ class _HttpRangeFile(io.RawIOBase):
         if start <= self._pos and end <= start + len(tail):
             data = tail[self._pos - start : end - start]
         else:
-            data = _store.get_range(self._url, self._pos, end, or_whole=self._or_whole)
+            data = _store.get_range(self._url, self._pos, end)
             if end >= self._size - PARQUET_TAIL:
                 # A long footer is read in two blocks, and only the first has the last bytes.
                 rest = tail[end - start :] if start <= end else b""

@@ -13,7 +13,7 @@ from rashid_core.data import validate_data
 from rashid_core.live import validate_live
 from rashid_core.model import Finding, Severity
 from rashid_core.registry import CHECKS, CheckInfo, describe
-from rashid_core.report import AssetIntegrity, IntegrityCoverage, LiveCoverage, Report, RuleSummary
+from rashid_core.report import DataCoverage, LiveCoverage, Report, RuleSummary
 from rashid_core.runner import ValidationOptions, validate
 from rashid_core.schema import validate_schema
 from rashid_core.structural import validate_structural
@@ -25,10 +25,9 @@ _trace.configure_from_env()
 
 __all__ = [
     "CHECKS",
-    "AssetIntegrity",
     "CheckInfo",
+    "DataCoverage",
     "Finding",
-    "IntegrityCoverage",
     "LiveCoverage",
     "Report",
     "RuleSummary",
