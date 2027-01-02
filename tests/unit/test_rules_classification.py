@@ -684,3 +684,13 @@ def test_single_band_item_assets_with_the_classes_pass(catalog: CatalogBuilder) 
         mutate_json(path, lambda data: data.update(assets={"data": _single_band_asset()}))
     report = validate(root)
     assert [f for rule in _ALL for f in findings_for(report, rule)] == []
+
+
+def test_a_class_with_many_levels_gives_a_report(catalog: CatalogBuilder) -> None:
+    """The JSON decoder accepts more levels than a recursive comparison can follow."""
+    deep: list[Any] = []
+    for _ in range(700):
+        deep = [deep]
+    bands = [{"classification:classes": [{"value": deep, "name": "a"}, {"value": 1, "name": "b"}]}]
+    catalog.collection("roads", bands=bands)
+    assert validate(catalog.write()).files_checked == 2

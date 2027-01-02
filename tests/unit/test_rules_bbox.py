@@ -62,10 +62,14 @@ def test_an_integer_past_the_largest_float_is_a_sentinel(
     assert "effectively-infinite sentinel value" in findings[0].message
 
 
-def test_literal_nan(catalog: CatalogBuilder) -> None:
+def test_a_number_past_the_float_range(catalog: CatalogBuilder) -> None:
+    """JSON allows 1e400, and Python reads it as infinity."""
     catalog.collection("roads")
     root = catalog.write()
-    _set_collection_bbox(root, [float("nan"), 50.0, 6.0, 52.0])
+    _set_collection_bbox(root, [-77.25, 50.0, 6.0, 52.0])
+    path = root / "roads" / "collection.json"
+    text = path.read_text(encoding="utf-8").replace("-77.25", "1e400")
+    path.write_text(text, encoding="utf-8")
     findings = findings_for(validate(root), "PTL-BBX-001")
     assert len(findings) == 1
     assert "NaN or infinite" in findings[0].message
@@ -78,9 +82,9 @@ def test_literal_infinity_in_item_bbox(catalog: CatalogBuilder) -> None:
         root / "roads" / "roads-2024" / "roads-2024.json",
         lambda d: d.__setitem__("bbox", [4.0, 50.0, float("inf"), 52.0]),
     )
-    findings = findings_for(validate(root), "PTL-BBX-001")
-    assert len(findings) == 1
-    assert findings[0].path == "roads/roads-2024/roads-2024.json"
+    [finding] = findings_for(validate(root), "PTL-GEN-001")
+    assert finding.path == "roads/roads-2024/roads-2024.json"
+    assert "Infinity is not valid JSON" in finding.message
 
 
 def test_antimeridian_crossing_passes(catalog: CatalogBuilder) -> None:

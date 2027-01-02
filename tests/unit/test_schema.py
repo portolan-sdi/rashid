@@ -1,7 +1,4 @@
-"""Schema pass tests, with a fake ``Validator`` because the default one reaches the network.
-
-One self-skipping test uses the real schema when schemas.portolan-sdi.org is reachable.
-"""
+"""Schema pass tests, with a fake ``Validator`` or the schema that ships in the package."""
 
 from __future__ import annotations
 
@@ -21,7 +18,6 @@ from tests.conftest import (
     PORTOLAN_URI,
     CatalogBuilder,
     mutate_json,
-    skip_if_network_flaked,
 )
 
 pytestmark = pytest.mark.unit
@@ -270,22 +266,12 @@ def test_disabling_sch_rule_skips_pass(catalog: CatalogBuilder) -> None:
     assert calls == []  # the pass was skipped entirely, validator never invoked
 
 
-@pytest.mark.network
-def test_real_schema_accepts_the_builder(catalog: CatalogBuilder) -> None:
-    import urllib.request
-
-    try:
-        urllib.request.urlopen(DEFAULT_SCHEMA_URI, timeout=5)
-    except Exception:
-        pytest.skip(f"{DEFAULT_SCHEMA_URI} unreachable")
-
+def test_bundled_schema_accepts_the_builder(catalog: CatalogBuilder) -> None:
     collection = catalog.collection("roads")
     collection.item("seg1")
     report = validate(catalog.write(), options=ValidationOptions(schema=True))
-    schema_errors = [f for f in report.findings if f.rule_id == "PTL-SCH-001"]
-    # Fetching the profile schema can fail after the reachability probe passed.
-    skip_if_network_flaked(f.message for f in schema_errors)
-    assert schema_errors == []  # the builder's tree satisfies the profile schema
+    schema_findings = [f for f in report.findings if f.rule_id.startswith("PTL-SCH-")]
+    assert schema_findings == []  # the builder's tree satisfies the profile schema
 
 
 def test_bundled_schema_is_used_without_network(monkeypatch: pytest.MonkeyPatch) -> None:

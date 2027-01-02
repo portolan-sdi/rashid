@@ -90,7 +90,8 @@ class FilesystemHttpReader:
         if rel is None:
             return None
         path = self._graph.root_path / Path(*rel.parts)
-        if not path.is_relative_to(self._graph.root_path):
+        # On Windows, a backslash in the href separates two parts.
+        if ".." in path.parts or not path.is_relative_to(self._graph.root_path):
             return None
         if path.is_file() and (
             self._graph.base_url is None or not href_suffix(href).startswith("?")

@@ -172,6 +172,10 @@ class DeclaredColumns:
     def defects(self) -> list[DataDefect]:
         shared = _shared_declaration(self.node)
         in_path = self._path_keys()
+        # A lost container above can declare a partition key, which is a column only in the path.
+        certain = self.node.kind == "collection" or not (
+            self.graph and self.graph.has_lost_collection(self.node)
+        )
         found: list[DataDefect] = []
         columns: list[_File] = []  # the files that the shared list describes
         geometry: list[_File] = []  # the files that the shared primary geometry describes
@@ -181,9 +185,10 @@ class DeclaredColumns:
                 continue
             own = _Declaration(asset, f"asset '{key}'", key, pointer)
             if _has_columns(asset):
-                # A column that the shared list documents needs no second entry.
-                found += _absent(own, [file], in_path=in_path)
-                found += _left_out(own, [file], in_path=in_path, documented=shared)
+                if certain:
+                    found += _absent(own, [file], in_path=in_path)
+                    # A column that the shared list documents needs no second entry.
+                    found += _left_out(own, [file], in_path=in_path, documented=shared)
                 found += _wrong_types(own, [file])
             else:
                 columns.append(file)
@@ -193,9 +198,11 @@ class DeclaredColumns:
                 geometry.append(file)
         complete = self._all_read() and not self._describes_more()
         if columns and _has_columns(shared.holder):
-            found += _left_out(shared, columns, in_path=in_path)
-            if complete:
+            if certain:
+                found += _left_out(shared, columns, in_path=in_path)
+            if complete and certain:
                 found += _absent(shared, list(self._files.values()), in_path=in_path)
+            if complete:
                 found += _wrong_types(shared, columns)
         return found + (_wrong_geometry(shared, geometry) if complete else [])
 
@@ -216,7 +223,10 @@ class DeclaredColumns:
         if self.node.kind != "collection":
             return False
         links = self.node.data.get("links")
-        if "partition:glob" in self.node.data or (self.graph and self.graph.items_of(self.node)):
+        if "partition:glob" in self.node.data:
+            return True
+        # Items that a crawl did not read can hang below a catalog.
+        if self.graph and (self.graph.items_of(self.node) or self.graph.is_incomplete(self.node)):
             return True
         return any(
             isinstance(link, dict) and link.get("rel") in ("item", "items")

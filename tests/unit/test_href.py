@@ -76,6 +76,8 @@ def test_structural_prefix_allows_non_https_self_bases() -> None:
     assert crawl_prefix("http://h/cat/", "", "http://h/cat/a") is None
     assert structural_prefix("https://h/cat/a", None) is None
     assert live_host_href("roads", "./a", None) is None
+    assert live_host_href("roads", "#license", "https://h/cat/") is None
+    assert live_host_href("roads", "?v=1", "https://h/cat/") is None
     assert live_host_href("roads", "https://h/a", None) == "https://h/a"
     assert live_host_href("roads", "https://H/a", "https://h/cat/") == "https://H/a"
 
@@ -86,9 +88,12 @@ def test_crawl_filesystem_safety(candidate: str) -> None:
 
 
 def test_graph_and_crawl_keep_their_path_policies() -> None:
-    # Graph rejects a root-level dots prefix; the crawl rejects separators
-    # that could escape the temporary tree on Windows. Preserve both policies.
-    assert relative_path(".", "..hidden/a") is None
+    # The crawl also rejects separators that could escape the temporary tree on Windows.
+    assert relative_path(".", "..hidden/a") == "..hidden/a"
+    assert relative_path("roads", "../..a.md") == "..a.md"
+    assert relative_path(".", "..") is None
+    assert relative_path(".", "..\\a") is None
+    assert relative_path("roads", "../../a") is None
     assert safe_crawl_path("..hidden/a") == "..hidden/a"
     assert relative_path("roads", "../catalog.json") == "catalog.json"
     assert relative_path("roads", "https://h/a") is None

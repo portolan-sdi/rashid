@@ -184,6 +184,7 @@ pythonpath = ["."]
 python_files = "test_*.py"
 addopts = [
     "--tb=short",
+    "-rfEs",
     "--strict-markers",
     "--cov=rashid_core",
     "--cov-report=term-missing",
@@ -227,12 +228,13 @@ layers = [
     "report",
     "registry",
     "rules",
+    "_guides",
     "_media",
     "_profile | _stac | rule",
     "catalog | config",
     "_store",
     "_href | _http | _json",
-    "_trace | _multihash | _spdx | ids | model | _package",
+    "_trace | _markdown | _multihash | _spdx | ids | model | _package",
 ]
 
 [[tool.importlinter.contracts]]

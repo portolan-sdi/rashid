@@ -17,6 +17,8 @@ from rashid_core._href import (
     is_iri_reference,
     local_path,
     object_location,
+    shown_url,
+    shown_value,
     split_href,
     wire_url,
 )
@@ -92,11 +94,11 @@ def _sidecar_gaps(
     if not isinstance(href, str) or not href or is_absolute_href(href):
         gaps.append(
             SidecarLinkGap(
-                f"rel:{rel!r} link href must be a relative path, got {href!r}",
+                f"rel:{rel!r} link href must be a relative path, got {shown_value(href)!r}",
                 json_pointer("links", index, "href"),
                 f'set the href to "./{target}"',
                 f"./{target}",
-                href,
+                shown_value(href),
             )
         )
         return gaps
@@ -105,17 +107,17 @@ def _sidecar_gaps(
     if graph.local_path(node, href) != expected:
         problem = f"does not resolve to the sibling {target}"
         hint = f'set the href to "./{target}" and make sure that file exists next to this object'
-    elif not graph.file_exists(expected):
+    elif not graph.file_exists(expected) and expected not in graph.unread:
         problem = f"names {expected}, which rashid did not find"
         hint = missing_file_hint(expected, case_variant(graph, expected))
     if problem is not None:
         gaps.append(
             SidecarLinkGap(
-                f"rel:{rel!r} link href {href!r} {problem}",
+                f"rel:{rel!r} link href {shown_url(href)!r} {problem}",
                 json_pointer("links", index, "href"),
                 hint,
                 f"./{target}",
-                href,
+                shown_url(href),
             )
         )
     return gaps

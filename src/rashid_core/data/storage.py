@@ -11,7 +11,7 @@ from rashid_core import _store, _trace
 from rashid_core._href import is_absolute_href, shown_text
 from rashid_core._media import is_tiff_media_type
 from rashid_core._multihash import decode_multihash
-from rashid_core._stac import read_target
+from rashid_core._stac import is_integer, read_target
 from rashid_core.catalog import Node
 from rashid_core.data._results import DataDefect
 from rashid_core.data.reader import AssetReader
@@ -61,7 +61,7 @@ def check_bytes(
     decoded = decode_multihash(asset.get("file:checksum"))
     algo, hasher = _hasher_for(decoded)
     declared_size = asset.get("file:size")
-    sized = isinstance(declared_size, int) and not isinstance(declared_size, bool)
+    sized = _is_byte_count(declared_size)
 
     if hasher is None and not sized:
         if expected is None:
@@ -217,9 +217,13 @@ def _verify_checksum(
     return []
 
 
+def _is_byte_count(size: Any) -> bool:
+    return is_integer(size) and size >= 0
+
+
 def _verify_size(key: str, declared: Any, count: int) -> list[DataDefect]:
-    if isinstance(declared, bool) or not isinstance(declared, int):
-        return []  # absent or non-integer: PTL-AST-003 owns that
+    if not _is_byte_count(declared):
+        return []  # PTL-AST-003 reports an absent or malformed size.
     if declared != count:
         return [
             DataDefect(

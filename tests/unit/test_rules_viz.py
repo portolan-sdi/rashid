@@ -4,7 +4,7 @@ from typing import Any
 
 import pytest
 
-from rashid_core import validate
+from rashid_core import ValidationOptions, validate
 from rashid_core.model import Severity
 from rashid_core.rules.viz import _bbox_area
 from tests.conftest import (
@@ -15,6 +15,7 @@ from tests.conftest import (
     table_columns,
     thumbnail_asset,
 )
+from tests.unit.test_remote import DirFetcher
 
 pytestmark = pytest.mark.unit
 
@@ -394,17 +395,18 @@ def test_large_vector_without_visual_is_info(catalog: CatalogBuilder) -> None:
     assert findings[0].severity is Severity.INFO
 
 
+@pytest.mark.parametrize("size", [553_395_618, 553_395_618.0])
 def test_large_undecidable_asset_without_visual_reports_the_uncertainty(
-    catalog: CatalogBuilder,
+    catalog: CatalogBuilder, size: float
 ) -> None:
     big = default_asset()
-    big["file:size"] = 553_395_618
+    big["file:size"] = size
     catalog.collection("prices", assets={"data": big, "thumbnail": thumbnail_asset()})
     findings = findings_for(validate(catalog.write()), "PTL-VIZ-004")
     assert len(findings) == 1
     assert findings[0].severity is Severity.INFO
     assert "cannot be decided from metadata" in findings[0].message
-    assert "553395618 bytes" in findings[0].message
+    assert f"{size} bytes" in findings[0].message
     assert "PMTiles" in (findings[0].fix_hint or "")
 
 
@@ -626,6 +628,18 @@ def test_mosaic_without_overview_warns(catalog: CatalogBuilder) -> None:
     assert "3 raster items" in findings[0].message
 
 
+def test_a_partial_crawl_shows_no_mosaic(catalog: CatalogBuilder) -> None:
+    """An item that was not read may cover the whole extent, so the rest prove nothing."""
+    _mosaic(catalog)
+    root = catalog.write()
+    unread = max(p.relative_to(root).as_posix() for p in root.glob("*/*/*.json"))
+    fetcher = DirFetcher(root, broken={unread})
+    options = ValidationOptions(fetcher=fetcher, live=False, data=False)
+    report = validate(f"{fetcher.base}catalog.json", options=options)
+    assert findings_for(report, "PTL-VIZ-007") == []
+    assert report.files_checked > 3
+
+
 def test_mosaic_with_overview_passes(catalog: CatalogBuilder) -> None:
     _mosaic(catalog, overview=_overview(datetime="2024-01-01T00:00:00Z"))
     report = validate(catalog.write())
@@ -766,6 +780,8 @@ def test_overview_with_datetime_passes(catalog: CatalogBuilder, fields: dict) ->
         ([-1.7e308, 50.0, 1.7e308, 52.0], None),
         ([4.0, 50.0, 10**400, 52.0], None),
         ([4.0, 52.0, 6.0, 50.0], None),
+        ([200.0, 52.0, -200.0, 50.0], None),
+        ([0.0, 0.0, 1e-200, 1e-200], None),
         ([5.0, 51.0, 5.0, 51.0], None),
         ([4.0, 51.0, 6.0, 51.0], None),
     ],
@@ -781,6 +797,8 @@ def test_overview_with_datetime_passes(catalog: CatalogBuilder, fields: dict) ->
         "overflow",
         "past-the-largest-float",
         "reversed-latitudes",
+        "reversed-twice",
+        "underflow",
         "point",
         "line",
     ],

@@ -166,7 +166,11 @@ class VersionExtensionRule(Rule):
         if not isinstance(container, dict):
             return
         used = [field for field in _VERSION_FIELDS if field in container]
-        if not used or _declares_version_extension(node):
+        if not used:
+            return
+        declared = node.data.get("stac_extensions")
+        uris = declared if isinstance(declared, list) else []
+        if any(isinstance(uri, str) and uri.startswith(_VERSION_EXTENSION_PREFIX) for uri in uris):
             return
         tokens = ("properties",) if node.kind == "item" else ()
         yield self.finding(
@@ -176,15 +180,6 @@ class VersionExtensionRule(Rule):
             json_pointer=json_pointer(*tokens, used[0]),
             fix_hint=f"add '{_VERSION_EXTENSION_PREFIX}v1.2.0/schema.json' to stac_extensions",
         )
-
-
-def _declares_version_extension(node: Node) -> bool:
-    extensions = node.data.get("stac_extensions")
-    if not isinstance(extensions, list):
-        return False
-    return any(
-        isinstance(uri, str) and uri.startswith(_VERSION_EXTENSION_PREFIX) for uri in extensions
-    )
 
 
 class ExtensionVersionRule(Rule):

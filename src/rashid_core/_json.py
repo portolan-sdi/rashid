@@ -18,3 +18,14 @@ def loads(raw: bytes | str) -> Any:
     """
     _trace.count("json.parses")
     return json.loads(raw)
+
+
+def loads_document(raw: bytes | str) -> tuple[Any, str | None]:
+    """The value, and the error when it holds NaN or Infinity, which RFC 8259 does not allow."""
+    _trace.count("json.parses")
+    found: dict[str, None] = {}  # At most three names, however often each occurs.
+    try:
+        value = json.loads(raw, parse_constant=found.setdefault)
+    except RecursionError:
+        raise ValueError("the JSON has too many levels") from None
+    return value, f"{next(iter(found))} is not valid JSON" if found else None

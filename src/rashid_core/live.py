@@ -17,6 +17,14 @@ from itertools import chain, islice
 from typing import Any, NamedTuple, Protocol
 
 from rashid_core import _store, _trace
+from rashid_core._guides import (
+    GUIDE_LINK_ID,
+    GuideLink,
+    broken_links,
+    declared_paths,
+    guide_links,
+    is_declared,
+)
 from rashid_core._href import (
     canonical_url,
     containment_href,
@@ -50,6 +58,7 @@ from rashid_core._stac import (
     assets_of,
     https_alternate,
     indexed_links_of,
+    is_integer,
     is_source_asset,
     read_target,
     roles_of,
@@ -163,18 +172,8 @@ class ProbeResponse:
         return self.status in (HTTPStatus.NOT_FOUND, HTTPStatus.GONE)
 
     def unreachable(self) -> bool:
-        """The host, or the target of its redirect, did not answer the request, which settles nothing.
-
-        A 501 settles it: the host does not support the request.
-        """
-        if self.failed is not None:
-            return True
-        if self.status == HTTPStatus.NOT_IMPLEMENTED:
-            return False
-        return (
-            self.status == HTTPStatus.TOO_MANY_REQUESTS
-            or self.status >= HTTPStatus.INTERNAL_SERVER_ERROR
-        )
+        """The host, or the target of its redirect, did not answer the request, which settles nothing."""
+        return self.failed is not None or _store.is_unreachable(self.status)
 
     def chain(self) -> tuple[ProbeResponse, ...]:
         """Every answer of the probe in order, this one last."""
@@ -498,7 +497,7 @@ def _targets_by_host(
                 node,
                 href,
                 key=key,
-                declared_size=size if type(size) is int else None,
+                declared_size=size if is_integer(size) and size >= 0 else None,
                 partial_read=is_partial_read_media_type(asset.get("type")),
                 pointer=json_pointer("assets", key, "href"),
                 subject=f"asset '{key}'",
@@ -1901,6 +1900,78 @@ def _check_external_links(
     return findings, [groups[key] for key in sorted(groups)]
 
 
+def _asked_guide_links(
+    graph: CatalogGraph, base: str, probed: set[str]
+) -> dict[str, dict[str, GuideLink]]:
+    """The URLs to ask for each guide; the asset and link checks report the ``probed`` ones."""
+    declared = declared_paths(graph)
+    asked: dict[str, dict[str, GuideLink]] = {}
+    for link in guide_links(graph):
+        url = _probe_url(graph, link.node, link.href, base)
+        path = graph.local_path(link.node, link.href)
+        if url is None or path is None or is_declared(path, declared):
+            continue  # The metadata pass reports a link that leaves the catalog.
+        url = url.split("#")[0]
+        if url not in probed:
+            asked.setdefault(str(link.guide), {}).setdefault(url, link)
+    return asked
+
+
+def _check_guide_links(
+    graph: CatalogGraph, publish: _Publish, heads: _HeadCache, probed: set[str]
+) -> list[Finding]:
+    """HEAD the relative links of README.md and AGENTS.md that a crawl leaves unread (PTL-FIL-006)."""
+    base = publish.base if graph.base_url is not None and graph.asks_guides else None
+    if base is None or (host := href_host(base)) in heads.failed:
+        return []
+    guides = _asked_guide_links(graph, base, probed)
+    heads.prefetch(host, [url for links in guides.values() for url in links])
+    findings: list[Finding] = []
+    first: tuple[GuideLink, str] | None = None  # Of the links that gave no clear answer.
+    unknown = 0
+    for links in guides.values():
+        broken: list[GuideLink] = []
+        for url, link in links.items():
+            status = heads.status(url)
+            answer = heads.response(url) or (ProbeResponse(status, {}) if status else None)
+            if answer is None or answer.unreachable():
+                unknown += 1
+                first = first or (link, _no_answer(url, answer, heads.failed.get(host)))
+                continue
+            # data.source.coop answers 400 for each key that ends in a slash.
+            refused = status == HTTPStatus.BAD_REQUEST and shown_url(url).endswith("/")
+            if refused or answer.not_served():
+                broken.append(link)
+        if broken:
+            message, data = broken_links(broken, "no file on the host")
+            findings.append(
+                Finding(
+                    rule_id=GUIDE_LINK_ID,
+                    severity=Severity.WARNING,
+                    message=message,
+                    path=str(broken[0].node.path),
+                    object_id=broken[0].node.id,
+                    fix_hint="correct each link, or upload its target",
+                    data=data,
+                )
+            )
+    if first is not None:
+        link, reason = first
+        more = f"; {unknown - 1} more without an answer" if unknown > 1 else ""
+        message = f"guide link '{shown_url(link.href)}' in {link.guide}: {reason}{more}"
+        findings.append(_unreachable(message, link.node, strict=publish.strict))
+    return findings
+
+
+def _no_answer(url: str, answer: ProbeResponse | None, error: str | None) -> str:
+    """Why a HEAD says nothing about the file."""
+    if answer is None:
+        return f"HEAD {shown_url(url)} failed: {error}"
+    if answer.failed is not None:
+        return f"HEAD {shown_url(url)} redirects to {answer.failed}; unreachable"
+    return f"HEAD {shown_url(url)} returned {answer.status}; unreachable"
+
+
 def _check_metadata_host(
     host: str, targets: list[_LinkTarget], prober: Prober, heads: _HeadCache
 ) -> list[Finding]:
@@ -2407,6 +2478,7 @@ def _probe_all(
         findings.extend(_check_links(base_host, links, heads, probed))
         if base_host not in by_host:
             findings.extend(_check_metadata_host(base_host, links, heads.prober, heads))
+        findings.extend(_check_guide_links(graph, publish, heads, probed | {t.url for t in links}))
         if named:
             findings.extend(_check_self_base(graph, base))
         targets.extend(chain(links, *(link.others for link in links)))

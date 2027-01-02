@@ -5,18 +5,42 @@ Existence, linkage, and README content; the graph reads README text on demand, a
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Iterable
+from itertools import groupby
+from pathlib import PurePosixPath
 
-from rashid_core._stac import case_variant, missing_file_hint, sidecar_link_gaps
+from rashid_core._guides import (
+    GUIDE_LINK_ID,
+    Declared,
+    GuideLink,
+    broken_links,
+    declared_paths,
+    guide_links,
+    is_declared,
+)
+from rashid_core._markdown import without_blocks, without_comments
+from rashid_core._stac import (
+    case_variant,
+    missing_file_hint,
+    sidecar_link_gaps,
+)
 from rashid_core.catalog import CatalogGraph, Node
 from rashid_core.model import Finding, Severity
 from rashid_core.rule import Rule
 
 _REQUIRED = ("AGENTS.md", "README.md")
 
-# A Markdown heading of any level — the README's title.
-_HEADING = re.compile(r"(?m)^#{1,6}\s+\S")
+# A Markdown heading of any level, which is the README's title: "# Title", or a line above a rule.
+_HEADING = re.compile(
+    r"""^(?:
+        \ {0,3}\#{1,6}[ \t]++(?!\#*[ \t]*$)[^\S\n]*+\S
+        | [ \t]*+(?!\#{1,6}(?:\s|$) | (?:[-+*]|[0-9]{1,9}[.)])[ \t] | > | [-=*_ \t]+$)
+          \S.*\n\ {0,3}(?:=+|-+)[ \t]*$
+    )""",
+    re.MULTILINE | re.VERBOSE,
+)
 # Heuristic license and provenance markers, matched as substrings of the casefolded text,
 # so "Licensed under", "data sources", and "Provenance:" all count.
 _LICENSE_MARKERS = ("license", "licence", "spdx")
@@ -57,7 +81,7 @@ class RequiredFilesRule(Rule):
             )
             for required in _REQUIRED:
                 path = directory / required
-                if graph.file_exists(path):
+                if graph.file_exists(path) or path in graph.unread:
                     continue
                 message = (
                     f"rashid did not find {required} in the {where};"
@@ -120,7 +144,13 @@ class ReadmeContentRule(Rule):
         readme = node.path.parent / "README.md"
         text = graph.read_text(readme)
         if text is None:
-            return  # PTL-FIL-001 reports the absence
+            if graph.file_exists(readme):  # PTL-FIL-001 reports the absence
+                yield self.finding(
+                    node,
+                    f"rashid cannot read {readme} as UTF-8 text",
+                    fix_hint="check that the file opens and is saved with the UTF-8 encoding",
+                )
+            return
         if not text.strip():
             yield self.finding(
                 node,
@@ -129,7 +159,7 @@ class ReadmeContentRule(Rule):
                 fix_hint="write the README: what the data is, its license, and where it came from",
             )
             return
-        if not _HEADING.search(text):
+        if _HEADING.search(without_comments(without_blocks(text))) is None:
             yield self.finding(
                 node,
                 f"{readme} has no Markdown heading; it must open with a title",
@@ -167,3 +197,51 @@ class ReadmeSectionsRule(Rule):
                 f"{readme} does not appear to mention the data's provenance",
                 fix_hint="say where the data comes from, e.g. 'Source: national cadastre, 2024'",
             )
+
+
+class GuideLinkRule(Rule):
+    """A relative link in README.md or AGENTS.md names a file or a directory of the catalog.
+
+    A crawl has no other files than STAC and the guides, so the live pass asks for these targets.
+    """
+
+    id = GUIDE_LINK_ID
+    spec_ids = ("PORTO-CORE-035",)
+    default_severity = Severity.WARNING
+    description = "relative links in README.md and AGENTS.md should name a file in the catalog"
+
+    def check_graph(self, graph: CatalogGraph) -> Iterable[Finding]:
+        declared = declared_paths(graph)
+        for _, links in groupby(guide_links(graph), key=lambda link: link.guide):
+            broken = [link for link in links if _is_broken(link, graph, declared)]
+            if not broken:
+                continue
+            message, data = broken_links(broken, "no file in the catalog")
+            variants = (_variant(link, graph) for link in broken)
+            right = next((name for name in variants if name is not None), None)
+            yield self.finding(
+                broken[0].node,
+                message,
+                fix_hint="correct each link, or remove it"
+                + (f"; one file is '{right}', with other letter case" if right else ""),
+                data=data,
+            )
+
+
+def _is_broken(link: GuideLink, graph: CatalogGraph, declared: Declared) -> bool:
+    """True when the target is not in the catalog; a crawl shows only a target outside it."""
+    path = graph.local_path(link.node, link.href)
+    missing = graph.lacks_target(link.node, link.href)
+    if path is None or not missing:
+        return missing
+    if graph.base_url is not None or is_declared(path, declared):
+        return False
+    # The walk skips each hidden directory and file.
+    dotfile = path.name.startswith(".") and os.path.exists(graph.root_path / path)
+    return not (dotfile or graph.in_hidden_directory(path))
+
+
+def _variant(link: GuideLink, graph: CatalogGraph) -> PurePosixPath | None:
+    path = graph.local_path(link.node, link.href)
+    name = case_variant(graph, path) if path is not None else None
+    return path.with_name(name) if path is not None and name is not None else None

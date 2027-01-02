@@ -48,7 +48,7 @@ class SingleFileCollectionRule(Rule):
         if _data_asset_state(node) is not _NO_DATA_ASSET:
             return
         items = graph.items_of(node)
-        if len(items) != 1:
+        if len(items) != 1 or graph.is_incomplete(node):
             return
         item = items[0]
         data_assets = [
@@ -129,7 +129,7 @@ class MissingItemTreeRule(Rule):
             return
         # items_of, not children_of: the spec lets a catalog below a
         # collection organize its items, and those items still count.
-        if graph.items_of(node):
+        if graph.items_of(node) or graph.is_incomplete(node):
             return
         scenes = _undeclared_scene_files(node, graph)
         if len(scenes) >= _MIN_SCENES:
@@ -212,11 +212,12 @@ class CollectionIdRule(Rule):
             )
         # Report a duplicate on every collection after the first, so the first
         # occurrence (in path order) stays clean and each clash is flagged once.
-        here = graph.language_root_of(node)
+        here = (graph.language_root_of(node), graph.lost_translations(node.path))
         for other in graph.iter("collection"):
             if other is node or other.id != node.id or other.path >= node.path:
                 continue
-            if graph.language_root_of(other) is here:
+            # The same id is correct in another language tree, and a lost root can make one.
+            if (graph.language_root_of(other), graph.lost_translations(other.path)) == here:
                 yield self.finding(
                     node,
                     f"collection id '{node.id}' is not unique within the catalog"

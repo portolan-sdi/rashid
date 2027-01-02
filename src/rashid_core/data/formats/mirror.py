@@ -91,32 +91,36 @@ def check_mirror(  # noqa: PLR0911 - one guard per skip condition
     rows = _read_mirror_rows(parquet)
     if rows is None:
         return []
-    defects = _mirror_membership_defects(key, identified, rows)
+    defects = _mirror_membership_defects(key, identified, rows, partial=graph.is_incomplete(node))
     defects.extend(_mirror_field_defects(key, identified, rows))
     return defects
 
 
 def _mirror_membership_defects(
-    key: str, identified: dict[str, Node], rows: _MirrorRows
+    key: str, identified: dict[str, Node], rows: _MirrorRows, *, partial: bool
 ) -> list[DataDefect]:
-    """One row per item, and the two id sets equal.
+    """One row per item, and the two id sets equal; a repeated id shows only in the count.
 
-    Counts are compared separately, since a repeated id still satisfies set equality.
+    ``partial``: the crawl did not read every item, so a row of an unknown item does not count.
     """
+    present_ids = [value for value in rows.ids if isinstance(value, str)]
     defects: list[DataDefect] = []
-    if len(rows.ids) != len(identified):
+    unknown = [v for v in rows.ids if _is_id(v) and v not in identified] if partial else []
+    # An unknown id can be an item that was not read, but only once.
+    counted = len(rows.ids) - len(set(unknown))
+    if counted != len(identified):
         defects.append(
             DataDefect(
                 DAT_MIRROR,
                 Severity.ERROR,
-                f"mirror asset '{key}' holds {len(rows.ids)} row(s) for {len(identified)} "
+                f"mirror asset '{key}' holds {counted} row(s) for {len(identified)} "
                 "item(s); the mirror must carry one row per item",
                 key,
             )
         )
-    present = {value for value in rows.ids if isinstance(value, str)}
+    present = set(present_ids)
     missing = sorted(set(identified) - present)
-    extra = sorted(present - set(identified))
+    extra = [] if partial else sorted(present - set(identified))
     parts = []
     if missing:
         parts.append(f"{len(missing)} item(s) absent from the mirror ({_sample(missing)})")
@@ -132,6 +136,10 @@ def _mirror_membership_defects(
             )
         )
     return defects
+
+
+def _is_id(value: object) -> bool:
+    return isinstance(value, str) and bool(value)
 
 
 def _mirror_field_defects(

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import pytest
@@ -16,6 +16,8 @@ import pyarrow.parquet as pq
 
 from rashid_core import validate
 from rashid_core._media import PARQUET_MEDIA_TYPE
+from rashid_core.catalog import CatalogGraph
+from rashid_core.data import validate_data
 from rashid_core.ids import DAT_COLUMN_SCHEMA
 from rashid_core.model import Finding, Severity
 from tests.conftest import (
@@ -89,6 +91,50 @@ def test_a_missing_column_and_a_wrong_type_are_reported(tmp_path: Path) -> None:
         "the collection: table:columns gives a wrong type for 1 column: value (string, but int64"
         " in the file)",
     ]
+
+
+@pytest.mark.parametrize("own", [False, True])
+def test_a_lost_collection_can_explain_a_key_that_no_list_has(tmp_path: Path, own: bool) -> None:
+    columns = table_columns(_columns(geometry="binary"))
+    asset = _asset("data.parquet", **(columns if own else {}))
+    properties = {"datetime": "2024-01-01T00:00:00Z", **({} if own else columns)}
+    catalog = CatalogBuilder(tmp_path)
+    keys: Any = {"partition:keys": [{"name": "value"}]}
+    roads = catalog.collection("roads", assets={}, **keys)
+    roads.item("p", assets={"d": asset}, properties=properties)
+    catalog.write()
+    assets.write_geoparquet(tmp_path / "roads" / "p" / "data.parquet")
+    collection = PurePosixPath("roads/collection.json")
+    for lost in (False, True):
+        graph = CatalogGraph.load(tmp_path)
+        if lost:
+            del graph.nodes[collection]
+            graph.unread = frozenset({collection})
+        assert [f for f in validate_data(graph) if f.rule_id == DAT_COLUMN_SCHEMA] == []
+
+
+@pytest.mark.parametrize("name", ["catalog.json", "p/collection.json"])
+def test_only_a_nearer_collection_can_declare_the_key_of_an_item(tmp_path: Path, name: str) -> None:
+    columns = table_columns(_columns(**_GEO, gone="string"))
+    asset = _asset("data.parquet", **columns)
+    catalog = CatalogBuilder(tmp_path)
+    catalog.collection("roads", assets={}).item("p", assets={"d": asset})
+    catalog.write()
+    assets.write_geoparquet(tmp_path / "roads" / "p" / "data.parquet")
+    (tmp_path / "roads" / name).write_text("{", encoding="utf-8")
+    found = [
+        f for f in validate_data(CatalogGraph.load(tmp_path)) if f.rule_id == DAT_COLUMN_SCHEMA
+    ]
+    assert len(found) == (name == "catalog.json")
+
+
+def test_a_lost_catalog_can_hold_items_that_the_shared_list_describes(tmp_path: Path) -> None:
+    root = _vector(tmp_path, **{"table:columns": _columns(**_GEO, gone="string")})
+    for lost in (False, True):
+        graph = CatalogGraph.load(root)
+        graph.unread = frozenset({PurePosixPath("roads/2024/catalog.json")} if lost else ())
+        found = [f for f in validate_data(graph) if f.rule_id == DAT_COLUMN_SCHEMA]
+        assert len(found) == (not lost)
 
 
 def test_the_covering_column_is_optional(tmp_path: Path) -> None:
@@ -440,3 +486,24 @@ def test_malformed_entries_and_struct_fields_are_ignored(tmp_path: Path) -> None
     columns = [None, "id", {"type": "int64"}, {"name": 3}, *_columns(id="int64"), {"name": "s.x"}]
     files = {"a.parquet": {"id": [1], "s": [{"x": 1}]}}
     assert _messages(_table(tmp_path, files, **{"table:columns": columns})) == []
+
+
+@pytest.mark.parametrize("lost", [False, True])
+@pytest.mark.parametrize("own", [False, True])
+def test_a_lost_collection_can_declare_the_key_that_a_file_leaves_out(
+    tmp_path: Path, *, lost: bool, own: bool
+) -> None:
+    columns = table_columns(_columns(**_GEO, province="string"))
+    asset = _asset("data.parquet", **(columns if own else {}))
+    properties = {"datetime": "2024-01-01T00:00:00Z", **({} if own else columns)}
+    catalog = CatalogBuilder(tmp_path)
+    catalog.collection("roads", assets={}).item("p", assets={"d": asset}, properties=properties)
+    catalog.write()
+    assets.write_geoparquet(tmp_path / "roads" / "p" / "data.parquet")
+    collection = PurePosixPath("roads/collection.json")
+    graph = CatalogGraph.load(tmp_path)
+    if lost:
+        del graph.nodes[collection]
+        graph.unread = frozenset({collection})
+    found = [f for f in validate_data(graph) if f.rule_id == DAT_COLUMN_SCHEMA]
+    assert len(found) == (0 if lost else 1)

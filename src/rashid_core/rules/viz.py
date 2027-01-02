@@ -27,6 +27,7 @@ from rashid_core._stac import (
     declares_geometry,
     has_datetime,
     indexed_links_of,
+    is_integer,
     links_of,
     roles_of,
 )
@@ -357,7 +358,7 @@ class LargeVectorWithoutVisualRule(Rule):
             if asset.get("type") != "application/vnd.apache.parquet":
                 continue
             size = asset.get("file:size")
-            if not isinstance(size, int) or isinstance(size, bool) or size <= _LARGE_VECTOR_BYTES:
+            if not is_integer(size) or size <= _LARGE_VECTOR_BYTES:
                 continue
             if geospatial is None:
                 yield self.finding(
@@ -394,8 +395,9 @@ def _bbox_area(box: Any) -> float | None:
     except OverflowError:  # an integer past the largest float
         return None
     # A west edge east of the east edge crosses the antimeridian.
-    area = (east - west if east >= west else east - west + 360) * (north - south)
-    return area if math.isfinite(area) and area > 0 else None
+    width = east - west if east >= west else east - west + 360
+    area = width * (north - south)
+    return area if width > 0 and area > 0 and math.isfinite(area) else None
 
 
 def _mosaic_items(node: Node, graph: CatalogGraph) -> int:
@@ -405,7 +407,7 @@ def _mosaic_items(node: Node, graph: CatalogGraph) -> int:
     """
     extents = bboxes_of(node)
     extent = _bbox_area(extents[0][1]) if extents else None
-    if extent is None:
+    if extent is None or graph.is_incomplete(node):
         return 0
     boxes: list[Any] = [
         item.data.get("bbox")

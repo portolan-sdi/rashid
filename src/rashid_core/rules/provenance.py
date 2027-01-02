@@ -110,6 +110,8 @@ class MirrorUpdatedRule(Rule):
             if provenances[node.path] == "mirror":
                 yield from self._check_updated(node)
         for catalog in graph.iter("catalog"):
+            if graph.is_incomplete(catalog, containers=True):
+                continue  # A collection that the crawl did not read may be official.
             under = _collections_under(graph, catalog)
             if under and all(provenances.get(c.path) == "mirror" for c in under):
                 yield from self._check_updated(catalog)
@@ -141,14 +143,17 @@ class MirrorUpdatedRule(Rule):
 
 
 def _collections_under(graph: CatalogGraph, catalog: Node) -> list[Node]:
-    """Every collection below ``catalog``, through sub-catalogs and nested collections.
+    """Every collection of its language below ``catalog``, through sub-catalogs and collections.
 
     Containment parents sit in shallower directories, so the walk is a tree.
     """
+    home = graph.language_directory(catalog.path)
     found: list[Node] = []
     pending = [catalog]
     while pending:
         for child in graph.children_of(pending.pop()):
+            if graph.language_directory(child.path) != home:
+                continue  # A translation has its own root, with its own updated field.
             if child.kind == "collection":
                 found.append(child)
             pending.append(child)

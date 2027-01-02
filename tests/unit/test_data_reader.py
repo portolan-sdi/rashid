@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import io
 from importlib.metadata import version
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
 
@@ -171,3 +171,15 @@ def test_range_reads_send_a_named_user_agent_and_keep_range(https_server: HttpsS
     assert ranged.method == "GET"
     assert ranged.headers["user-agent"] == _AGENT
     assert ranged.headers["range"] == "bytes=8-11"
+
+
+@pytest.mark.parametrize("href", ["..\\outside.bin", "a\\..\\..\\outside.bin"])
+def test_a_backslash_in_an_href_reads_no_file_outside_a_mirror(tmp_path: Path, href: str) -> None:
+    """Windows reads a backslash as a separator."""
+    (tmp_path / "outside.bin").write_bytes(b"private")
+    root = tmp_path / "catalog"
+    (root / "a").mkdir(parents=True)
+    graph = CatalogGraph.from_documents(root, {"catalog.json": {"type": "Catalog"}})
+    graph.base_url = "https://data.example.org/cat/"
+    located = FilesystemHttpReader(graph).locate(graph.nodes[PurePosixPath("catalog.json")], href)
+    assert located is None or located.is_remote

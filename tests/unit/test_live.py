@@ -272,6 +272,18 @@ def test_head_missing_content_length_is_error(catalog: CatalogBuilder) -> None:
     assert finding.path == "roads/collection.json"
 
 
+@pytest.mark.parametrize(
+    ("declared", "found"),
+    [(1234.0, False), (999.0, True), (True, False), (-1.0, False)],
+)
+def test_a_whole_float_is_a_declared_size_and_a_boolean_is_not(
+    catalog: CatalogBuilder, declared: Any, found: bool
+) -> None:
+    graph = _graph_with_remote(catalog, size=declared)
+    findings = validate_live(graph, FakeProber(head_response=_good_head("1234")))
+    assert (LIV_HEAD_LENGTH in _ids(findings)) is found
+
+
 def test_head_length_mismatching_declared_size_is_error(catalog: CatalogBuilder) -> None:
     graph = _graph_with_remote(catalog, size=999)
     findings = validate_live(graph, FakeProber(head_response=_good_head("1234")))
@@ -657,6 +669,28 @@ def _nested_tree(catalog: CatalogBuilder) -> CatalogGraph:
     roads.item("seg1")
     roads.item("seg2")
     return CatalogGraph.load(catalog.write())
+
+
+@pytest.mark.parametrize(
+    ("href", "url"),
+    [
+        ("./docs/", "docs/"),
+        ("./docs/.", "docs/"),
+        ("./docs/a/..", "docs/"),
+        ("./docs//a.md", "docs//a.md"),
+        ("./docs/../a.md?v=1", "a.md?v=1"),
+        ("./roads/./a.md", "roads/a.md"),
+    ],
+)
+def test_a_link_is_asked_as_it_is_written(catalog: CatalogBuilder, href: str, url: str) -> None:
+    """A host can serve ``docs/`` and answer 404 for ``docs``."""
+    root = catalog.write()
+    mutate_json(
+        root / "catalog.json", lambda data: data["links"].append({"rel": "about", "href": href})
+    )
+    prober = StatusProber()
+    validate_live(CatalogGraph.load(root), prober, base_url=_BASE)
+    assert f"{_BASE}/{url}" in prober.head_calls
 
 
 def _link_findings(findings: list) -> list:

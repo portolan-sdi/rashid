@@ -217,11 +217,27 @@ def _readme_without_sections(root: Path) -> None:
     (_collection_dir(root) / "README.md").write_text("# Demo\n\nSome words.\n", encoding="utf-8")
 
 
+@breaks("PTL-FIL-006")
+def _guide_link_to_an_absent_file(root: Path) -> None:
+    with (root / "README.md").open("a", encoding="utf-8") as readme:
+        readme.write("\nSee [the guide](./docs/gone.md).\n")
+
+
 # --- titles -----------------------------------------------------------------
 
 
 breaks("PTL-TTL-001")(_edit_collection(lambda data: data.__setitem__("title", "")))
 breaks("PTL-TTL-002")(_edit_collection(lambda data: data.__setitem__("title", "road_lines")))
+
+
+@breaks("PTL-TTL-004")
+def _stale_child_title(root: Path) -> None:
+    def mutate(data: Data) -> None:
+        for link in data["links"]:
+            if link["rel"] == "child":
+                link["title"] += " of last year"
+
+    _edit(root / "catalog.json", mutate)
 
 
 @breaks("PTL-TTL-003")
@@ -403,6 +419,15 @@ breaks("PTL-AST-001")(_edit_collection(lambda data: data["assets"]["data"].pop("
 breaks("PTL-AST-003")(_edit_collection(lambda data: data["assets"]["data"].pop("file:size")))
 
 
+@breaks("PTL-AST-013")
+def _two_sizes_for_one_file(root: Path) -> None:
+    _edit_collection(
+        lambda data: data["assets"].update(
+            again={**data["assets"]["data"], "file:size": data["assets"]["data"]["file:size"] + 1}
+        )
+    )(root)
+
+
 @breaks("PTL-AST-007")
 def _collection_without_data(root: Path) -> None:
     """An itemless collection with no data asset; items would carry it instead."""
@@ -465,11 +490,11 @@ def _newer_profile(root: Path) -> None:
 
 
 @breaks("PTL-VER-001")
-def _dangling_version_link(root: Path) -> None:
-    """test_rules_versions.py: a version link must resolve."""
+def _version_link_to_a_readme(root: Path) -> None:
+    """test_rules_versions.py: a version link must name a STAC object."""
     _edit(
         _items(root)[0],
-        lambda data: data["links"].append({"rel": "successor-version", "href": "./gone.json"}),
+        lambda data: data["links"].append({"rel": "successor-version", "href": "../README.md"}),
     )
 
 

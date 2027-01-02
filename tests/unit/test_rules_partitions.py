@@ -184,7 +184,7 @@ def test_other_absolute_scheme_is_a_warning(catalog: CatalogBuilder, glob: str) 
     assert len(findings) == 1
     assert findings[0].severity.value == "warning"
     assert findings[0].json_pointer == "/partition:glob"
-    assert findings[0].actual == glob
+    assert findings[0].actual == glob.replace("c@", "")
 
 
 @pytest.mark.parametrize("version", ["v1.0.0", "v1.2.3"])

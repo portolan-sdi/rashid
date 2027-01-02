@@ -65,12 +65,17 @@ def _type_error(value: Any, kind: str) -> bool:
     )
 
 
-def _json_key(value: Any) -> Any:
-    """A hashable key equal for equal JSON values: 1 equals 1.0, but not true."""
+def _json_key(value: Any, levels: int = 50) -> Any:
+    """A hashable key equal for equal JSON values: 1 equals 1.0, but not true.
+
+    A value below the last level is equal to no other, because Python limits the recursion.
+    """
+    if levels == 0:
+        return id(value)
     if isinstance(value, dict):
-        return frozenset((key, _json_key(item)) for key, item in value.items())
+        return frozenset((key, _json_key(item, levels - 1)) for key, item in value.items())
     if isinstance(value, list):
-        return tuple(_json_key(item) for item in value)
+        return tuple(_json_key(item, levels - 1) for item in value)
     return (type(value) is bool, value)
 
 

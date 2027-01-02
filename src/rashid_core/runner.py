@@ -6,14 +6,21 @@ import dataclasses
 import logging
 import tempfile
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from rashid_core import _store, _trace
-from rashid_core._href import is_catalog_url, normalize_live_base, shown_url, split_catalog_url
+from rashid_core._guides import GUIDE_LINK_ID
+from rashid_core._href import (
+    is_catalog_url,
+    normalize_live_base,
+    shown_text,
+    shown_url,
+    split_catalog_url,
+)
 from rashid_core._jsonschema import SchemaError
 from rashid_core._profile import declared_schema_uris
-from rashid_core.catalog import ROOT_CATALOG, CatalogGraph
+from rashid_core.catalog import ROOT_CATALOG, UNREADABLE, CatalogGraph
 from rashid_core.config import RulesConfig
 from rashid_core.data import ReaderFactory as DataReaderFactory
 from rashid_core.data import Validator as DataValidator
@@ -98,6 +105,10 @@ def _data_coverage(graph: CatalogGraph, options: ValidationOptions) -> DataCover
     return DataCoverage(None)
 
 
+def _runs_live(config: RulesConfig, options: ValidationOptions) -> bool:
+    return bool(options.live) and not config.disabled >= check_ids("live", enables_pass_only=True)
+
+
 def _optional_passes(
     graph: CatalogGraph,
     config: RulesConfig,
@@ -164,7 +175,7 @@ def _optional_passes(
             )
             if f.rule_id not in config.disabled
         )
-    if options.live and not config.disabled >= check_ids("live", enables_pass_only=True):
+    if _runs_live(config, options):
         ran.append("live")
         findings.extend(
             f
@@ -273,12 +284,22 @@ def _validate_url(
             )
         graph = _load(Path(tmp))
         graph.base_url = base
+        graph.keep_failed_items()  # The base decides which file an item link names.
+        graph.unread = frozenset(PurePosixPath(path) for path in crawled.unread)
+        graph.absent = frozenset(PurePosixPath(path) for path in crawled.absent)
+        rules = DEFAULT_RULES if options.rules is None else options.rules
+        graph.asks_guides = GUIDE_LINK_ID not in config.disabled and any(
+            rule.id == GUIDE_LINK_ID for rule in rules
+        )
+        unasked = graph.asks_guides and not _runs_live(config, options)
         return _validate_graph(
             graph,
             config,
             options,
-            known_statuses=crawled.statuses,
-            preamble=_partial_tree_findings(crawled, root_url),
+            known_statuses={
+                url: answer for url, answer in crawled.statuses.items() if url not in crawled.errors
+            },
+            preamble=_partial_tree_findings(crawled, root_url, unasked=unasked),
         )
 
 
@@ -295,11 +316,12 @@ def _missing_root(detail: str) -> Report:
     )
 
 
-def _partial_tree_findings(crawled: Crawl, root_url: str) -> list[Finding]:
+def _partial_tree_findings(crawled: Crawl, root_url: str, *, unasked: bool) -> list[Finding]:
     """What a tree assembled from links cannot show: one info, and a warning per gap in the crawl.
 
     Every crawl misses unlinked objects (``PTL-LNK-002``) and scene files (``PTL-COL-005``).
     """
+    guides = "; the live pass is off, so the links in README.md and AGENTS.md are not checked"
     findings = [
         Finding(
             rule_id=GEN_PARTIAL_TREE,
@@ -308,6 +330,7 @@ def _partial_tree_findings(crawled: Crawl, root_url: str) -> list[Finding]:
                 f"catalog read by following links from {shown_url(root_url)}: {crawled.documents}"
                 " document(s); a file no link names is invisible, so PTL-LNK-002 cannot"
                 " report an unlinked object and PTL-COL-005 cannot see undeclared scene files"
+                f"{guides if unasked else ''}"
             ),
             path=".",
             fix_hint="sync the tree to disk and run rashid check on the directory for the full view",
@@ -319,8 +342,9 @@ def _partial_tree_findings(crawled: Crawl, root_url: str) -> list[Finding]:
                 rule_id=GEN_PARTIAL_TREE,
                 severity=Severity.WARNING,
                 message=(
-                    f"crawl stopped at {crawled.documents} documents; the links past that"
-                    " point were not followed"
+                    f"crawl stopped at {crawled.documents} documents;"
+                    f" {crawled.over_limit} more linked document(s) were"
+                    " not read, and rashid does not judge the links to them"
                 ),
                 path=".",
                 fix_hint="sync the tree to disk and run rashid check on the directory",
@@ -331,7 +355,7 @@ def _partial_tree_findings(crawled: Crawl, root_url: str) -> list[Finding]:
             Finding(
                 rule_id=GEN_PARTIAL_TREE,
                 severity=Severity.WARNING,
-                message=f"document could not be read: {shown_url(failed_url)}: {error}",
+                message=f"document could not be read: {shown_url(failed_url)}: {shown_text(error, failed_url)}",
                 path=str(ROOT_CATALOG),
                 fix_hint=f"check that the host serves {shown_url(failed_url)} as a plain https document",
             )
@@ -411,7 +435,11 @@ def _validate_graph(
         Finding(
             rule_id=GEN_UNPARSEABLE,
             severity=Severity.ERROR,
-            message=f"file is not valid JSON: {node.parse_error}",
+            message=(
+                node.parse_error
+                if node.parse_error.startswith(UNREADABLE)
+                else f"file is not valid JSON: {node.parse_error}"
+            ),
             path=str(node.path),
         )
         for node in graph.iter()

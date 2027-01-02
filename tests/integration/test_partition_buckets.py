@@ -384,6 +384,41 @@ def test_a_storage_scheme_on_a_parent_names_the_bucket(tmp_path: Path) -> None:
     assert access.config == {"region": "eu-west-3"}
 
 
+@pytest.mark.parametrize("scheme", ["s3", "az"])
+@pytest.mark.parametrize("lost", [True, False])
+def test_a_bucket_below_a_catalog_that_was_not_read_is_not_listed(
+    tmp_path: Path, lost: bool, scheme: str
+) -> None:
+    """An entry without a bucket is no proof, because a lost one that names the bucket wins."""
+    catalog = CatalogBuilder(tmp_path)
+    sub = catalog.subcatalog("sub")
+    unnamed = {"x": {"type": "ms-azure", "account": "other"}}
+    fields: dict[str, Any] = {"storage:schemes": unnamed} if scheme == "az" else {}
+    sub.collection("buildings", **{"partition:glob": f"{scheme}://bkt/p/*.parquet"}, **fields)
+    root = catalog.write()
+    if lost:
+        (root / "sub" / "catalog.json").unlink()
+    else:
+        (root / "sub" / "catalog.json").write_text("{", encoding="utf-8")
+    graph = CatalogGraph.load(root)
+    graph.unread = frozenset({PurePosixPath("sub/catalog.json")} if lost else ())
+    access = partitions._bucket_access(
+        next(graph.iter("collection")), graph, scheme, "bkt", _Remote()
+    )
+    assert access is not None
+    assert not isinstance(access, partitions._Bucket)
+    assert "was not read" in access.message
+
+
+def test_an_unparseable_collection_beside_the_root_hides_no_bucket(tmp_path: Path) -> None:
+    catalog = CatalogBuilder(tmp_path)
+    catalog.collection("buildings", **{"partition:glob": "s3://bkt/parts/*.parquet"})
+    root = catalog.write()
+    (root / "collection.json").write_text("{", encoding="utf-8")
+    graph = CatalogGraph.load(root)
+    assert not partitions._is_cut_off(next(graph.iter("collection")), graph)
+
+
 # --- the bucket region lookup ------------------------------------------------------
 
 

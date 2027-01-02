@@ -225,7 +225,7 @@ def test_invalid_uri_references_are_errors_at_the_href(
     assert len(findings) == 1
     assert findings[0]["severity"] == "error"
     assert findings[0]["json_pointer"] == pointer
-    assert findings[0]["actual"] == href
+    assert findings[0]["actual"] == href.replace("\t", "")
     encoded = quote(href, safe="/")
     if location == "asset":
         mutate_json(path, lambda d: d["assets"]["data"].update(href=encoded))

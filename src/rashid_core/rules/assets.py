@@ -5,12 +5,12 @@ Field presence and form only; the data pass checks sizes and checksums against t
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from pathlib import PurePosixPath
 from typing import Any
 from urllib.parse import unquote
 
-from rashid_core._href import shown_url, shown_value, split_href
+from rashid_core._href import shown_url, shown_value, split_href, store_member_href
 from rashid_core._media import (
     COG_MEDIA_TYPE,
     STYLE_MEDIA_TYPE,
@@ -24,13 +24,14 @@ from rashid_core._media import (
     serves_declared_type,
     suffix_media_type,
 )
-from rashid_core._multihash import is_well_formed_multihash
+from rashid_core._multihash import decode_multihash, is_well_formed_multihash
 from rashid_core._stac import (
     asset_refers_to_self,
     assets_of,
     declares_geometry,
     https_alternate,
     indexed_links_of,
+    is_integer,
     is_on_another_host,
     is_source_asset,
     read_target,
@@ -39,6 +40,9 @@ from rashid_core._stac import (
 from rashid_core.catalog import CatalogGraph, Node
 from rashid_core.model import Finding, Severity, json_pointer
 from rashid_core.rule import Rule
+
+_Target = tuple[str, ...]
+_Fact = tuple[str, str, object]
 
 
 def _has_data_asset(node: Node) -> bool:
@@ -162,14 +166,112 @@ class DataAssetSingleFileRule(Rule):
                 continue
             if "*" not in href and "[" not in href:
                 continue
+            shown = shown_url(href)
+            hidden = "" if {"*", "["} & {*shown} else "; the glob is in a part that is not shown"
             yield self.finding(
                 node,
-                f"data asset '{key}' href is a glob; a data asset links to one file",
+                f"data asset '{key}' href is a glob; a data asset links to one file{hidden}",
                 json_pointer=json_pointer("href", prefix=pointer),
                 fix_hint="link each file in its own asset or item, or set partition:glob"
                 " on the collection",
-                actual=href,
+                actual=shown,
             )
+
+
+class AssetFactsAgreeRule(Rule):
+    """Assets with the same file give the same ``file:size`` and the same digest.
+
+    The values must match the bytes (PORTO-CORE-030), so two values for one file cannot both be right.
+    """
+
+    id = "PTL-AST-013"
+    spec_ids = ("PORTO-CORE-030",)
+    default_severity = Severity.ERROR
+    description = "assets that link the same file must agree on its size and checksum"
+
+    def check_graph(self, graph: CatalogGraph) -> Iterable[Finding]:
+        first: dict[tuple[_Target, str], tuple[object, str]] = {}
+        reported: set[object] = set()
+        for node, pointer, name, place, facts, target in _places(graph):
+            here = f"{name} of {node.path}"
+            for fact, field, value in facts:
+                other, where = first.setdefault((target, fact), (value, here))
+                if other == value or (target, fact) in reported:
+                    continue
+                # Two assets that share two files, such as an alternate, give one finding.
+                pair = (where, here, fact)
+                if pair in reported:
+                    continue
+                reported |= {pair, (target, fact)}
+                shown = shown_url(str(place["href"]))
+                yield self.finding(
+                    node,
+                    f"{name} gives {field} {value} for '{shown}', but {where}"
+                    f" gives {other} for the same file",
+                    json_pointer=json_pointer(field, prefix=pointer),
+                    fix_hint=f"compute {field} from the file again and correct each asset",
+                    expected=other,
+                    actual=value,
+                )
+
+
+_FACT_FIELDS = {"file:size", "file:checksum"}
+
+
+def _places(
+    graph: CatalogGraph,
+) -> Iterator[tuple[Node, str, str, dict[str, Any], list[_Fact], _Target]]:
+    """(object, pointer of the facts, name, place, facts, target) of each asset and each alternate.
+
+    An alternate of the same type without facts is a copy, so the facts of its asset apply to it.
+    """
+    for node in graph.iter("collection", "item"):
+        for pointer, key, asset in assets_of(node):
+            facts = list(_file_facts(asset))
+            places = [(pointer, f"asset '{key}'", asset, facts)]
+            alternates = asset.get("alternate")
+            for name, other in alternates.items() if isinstance(alternates, dict) else ():
+                if not isinstance(other, dict):
+                    continue
+                own = list(_file_facts(other))
+                place = json_pointer("alternate", name, prefix=pointer)
+                label = f"alternate '{name}' of asset '{key}'" if own else f"asset '{key}'"
+                kinds = {_type_parts(e.get("type")) for e in (asset, {**asset, **other})}
+                # A malformed fact of its own hides the fact of the asset.
+                copied = facts if len(kinds) == 1 and not other.keys() & _FACT_FIELDS else []
+                places.append((place if own else pointer, label, other, own or copied))
+            for place, label, holder, known in places:
+                if known and (target := _target(node, graph, asset, holder)) is not None:
+                    yield node, place, label, holder, known, target
+
+
+def _type_parts(media_type: object) -> frozenset[str]:
+    """A media type and its parameters, without their order and case."""
+    return frozenset(part.strip().lower() for part in str(media_type).split(";"))
+
+
+def _target(
+    node: Node, graph: CatalogGraph, asset: dict[str, Any], place: dict[str, Any]
+) -> _Target | None:
+    """The file that an asset or its alternate names; a bucket name alone names no service."""
+    href = place.get("href")
+    if not isinstance(href, str) or _absolute_scheme(href) not in (None, "http", "https"):
+        return None
+    # A store is a prefix, with or without a last slash, and an object can have the same name.
+    store = is_zarr_store_asset({**asset, **place})
+    target = graph.target_of(node, store_member_href(href, "") if store else href)
+    return (*target, "store") if target is not None and store else target
+
+
+def _file_facts(asset: dict[str, Any]) -> Iterator[_Fact]:
+    """(what is compared, its field, its value); digests compare by hash function and length."""
+    size = asset.get("file:size")
+    if is_integer(size) and size >= 0:
+        yield "size", "file:size", int(size)
+    decoded = decode_multihash(asset.get("file:checksum"))
+    if decoded is not None:
+        code, digest = decoded
+        yield f"digest {code:#x} {len(digest)}", "file:checksum", digest.hex()
 
 
 def _absolute_scheme(href: object) -> str | None:
@@ -331,11 +433,11 @@ class CogMediaTypeRule(Rule):
 class AssetFileFieldsRule(Rule):
     """Assets carry ``file:size`` and ``file:checksum``; self-references omit both (PORTO-CORE-085).
 
-    Absence warns, or informs on another host, where PORTO-CORE-028 makes both optional.
+    Absence warns, or informs on another host; a malformed value matches no bytes (PORTO-CORE-030).
     """
 
     id = "PTL-AST-003"
-    spec_ids = ("PORTO-CORE-028", "PORTO-CORE-085")
+    spec_ids = ("PORTO-CORE-028", "PORTO-CORE-030", "PORTO-CORE-085")
     default_severity = Severity.ERROR
     description = "assets should carry file metadata; self-references must omit it"
     kinds = ("collection", "item")
@@ -353,11 +455,10 @@ class AssetFileFieldsRule(Rule):
                             fix_hint=f"remove {field} from the asset that refers to this STAC object",
                         )
                 continue
-            size = asset.get("file:size")
-            # A field that is present and null is malformed, not omitted.
+            yield from self._malformed(node, pointer, key, asset)
             omitted = {"file:size", "file:checksum"} - asset.keys()
             optional = omitted if omitted and is_on_another_host(asset, graph) else set()
-            if size is None:
+            if "file:size" in omitted:
                 yield self.finding(
                     node,
                     f"asset '{key}' has no file:size",
@@ -365,16 +466,7 @@ class AssetFileFieldsRule(Rule):
                     json_pointer=json_pointer("file:size", prefix=pointer),
                     fix_hint="add file:size, the asset's size in bytes as an integer",
                 )
-            elif isinstance(size, bool) or not isinstance(size, int) or size <= 0:
-                yield self.finding(
-                    node,
-                    f"asset '{key}' file:size must be a positive integer, got {size!r}",
-                    severity=Severity.WARNING,
-                    json_pointer=json_pointer("file:size", prefix=pointer),
-                    fix_hint="set file:size to the asset's byte count, unquoted and greater than 0",
-                    actual=size,
-                )
-            if asset.get("file:checksum") is None and not is_zarr_store_asset(asset):
+            if "file:checksum" in omitted and not is_zarr_store_asset(asset):
                 # incubating/zarr.md: a Zarr store is a key prefix with no single digest,
                 # so it needs no checksum; file:size still applies as the total size.
                 yield self.finding(
@@ -385,6 +477,32 @@ class AssetFileFieldsRule(Rule):
                     fix_hint="add file:checksum, the multihash of the asset bytes:"
                     " '1220' followed by the sha256 hex digest",
                 )
+
+    def _malformed(
+        self, node: Node, pointer: str, key: str, asset: dict[str, Any]
+    ) -> Iterable[Finding]:
+        """Values that no file can match; PTL-AST-004 checks the form of the checksum."""
+        size = asset.get("file:size", 0)
+        if not is_integer(size) or size < 0:
+            yield self.finding(
+                node,
+                f"asset '{key}' file:size must be a whole number of bytes, got {size!r}",
+                json_pointer=json_pointer("file:size", prefix=pointer),
+                fix_hint="set file:size to the asset's byte count, without quotes",
+                actual=size,
+            )
+        if asset.get("file:checksum", "") is None:
+            yield self.finding(
+                node,
+                f"asset '{key}' file:checksum is null, which matches no bytes",
+                json_pointer=json_pointer("file:checksum", prefix=pointer),
+                fix_hint="remove file:checksum"
+                + (
+                    ""
+                    if is_zarr_store_asset(asset)
+                    else ", or set it to the multihash of the bytes"
+                ),
+            )
 
 
 class CatalogAssetsRule(Rule):
@@ -429,6 +547,8 @@ class CollectionDataRule(Rule):
             return
         if any(_has_data_asset(item) for item in graph.items_of(node)):
             return
+        if graph.is_incomplete(node):
+            return  # An item that the crawl did not read may hold the data.
         yield self.finding(
             node,
             "collection refers to no primary data: no asset with the data role on the"
@@ -501,9 +621,9 @@ class PMTilesDataRule(Rule):
         if node.kind == "item":
             # Collection checks visit their own items; retain orphan diagnostics.
             if graph.enclosing_collection_of(node) is None:
-                yield from self._check_assets(node, False)
+                yield from self._check_assets(node, graph.has_lost_collection(node))
             return
-        reference = _has_geoparquet_reference(node, graph)
+        reference = _has_geoparquet_reference(node, graph) or graph.is_incomplete(node)
         for owner in [node, *graph.items_of(node)]:
             yield from self._check_assets(owner, reference)
 

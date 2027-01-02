@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
+from functools import cache, partial
 from typing import Any
 
-from rashid_core._href import is_absolute_href, is_iri_reference
-from rashid_core._stac import STRUCTURAL_RELS, assets_of, indexed_links_of, links_of
+from rashid_core._href import is_absolute_href, is_iri_reference, names_directory, shown_url
+from rashid_core._media import is_data_link
+from rashid_core._stac import (
+    STRUCTURAL_RELS,
+    assets_of,
+    indexed_links_of,
+    links_of,
+    sidecar_link_gaps,
+)
 from rashid_core.catalog import (
+    UNREADABLE,
     CatalogGraph,
     Node,
     expected_links,
@@ -23,6 +32,12 @@ _REQUIRED_LINK_TARGETS = {
     "parent": "the JSON of the object that contains this one",
     "collection": "the item's enclosing collection.json",
 }
+
+# The sidecar links that PTL-FIL-002 and PTL-FIL-003 check, with the file each one names.
+_SIDECARS = {"agents": "AGENTS.md", "describedby": "README.md"}
+
+# Version links that name a STAC object, so PTL-VER-001 reports a target that is not one.
+_VERSION_RELS = ("predecessor-version", "successor-version", "latest-version")
 
 # core.md, Catalog Logo: the media types a browser renders in an <img> element.
 # A client drops an icon with any other media type, even when the link is well formed.
@@ -101,7 +116,7 @@ class ChildLinkCompletenessRule(Rule):
             if isinstance(href, str) and href:
                 judgeable, target = graph.resolve_structural_link(node, href)
                 if not judgeable:
-                    unjudged = True
+                    unjudged = unjudged or graph.unread_target(node, href) is None
                 elif target is not None:
                     linked.add(target.path)
         if unjudged:
@@ -110,6 +125,8 @@ class ChildLinkCompletenessRule(Rule):
             return
         for expected in expected_links(graph, node):
             if expected.rel not in ("child", "item") or expected.target.path in linked:
+                continue
+            if graph.may_belong_beside(node, expected.target):
                 continue
             yield self.finding(
                 node,
@@ -148,20 +165,74 @@ class StructuralLinkTypeRule(Rule):
 
 def _unresolved_message(node: Node, graph: CatalogGraph, rel: str, href: str) -> tuple[str, str]:
     """Distinguish missing files from files that are not STAC objects."""
+    shown = shown_url(href)
     resolved = graph.local_path(node, href)
-    if resolved is not None and graph.file_exists(resolved):
+    if resolved is not None and graph.is_lost_symlink(resolved):
+        message = f"link rel:'{rel}' href '{shown}' names a symlink to no file"
+        hint = "replace the symlink with the file"
+    elif resolved is not None and graph.file_exists(resolved) and not names_directory(href):
         message = (
-            f"link rel:'{rel}' href '{href}' resolves to a file"
+            f"link rel:'{rel}' href '{shown}' resolves to a file"
             " that is not a recognizable STAC object"
         )
         hint = "point the href at the target's catalog.json, collection.json, or item JSON"
+    elif resolved is not None and graph.in_hidden_directory(resolved):
+        message = (
+            f"link rel:'{rel}' href '{shown}' names a file in a hidden directory,"
+            " which rashid does not read"
+        )
+        hint = "move the file to a directory whose name does not start with '.'"
     else:
-        message = f"link rel:'{rel}' href '{href}' does not resolve to any file"
+        message = f"link rel:'{rel}' href '{shown}' does not resolve to any file"
         hint = (
             "correct the href to the target's path relative to this file,"
             " or restore the missing file"
         )
-    return message, hint
+    # An unescaped # or ? in a file name ends the path there.
+    hidden = "" if shown == href else "; a part of the href is not shown"
+    return message + hidden, hint
+
+
+def _sidecar_gaps(node: Node, graph: CatalogGraph, rel: str) -> frozenset[int]:
+    """The links whose href PTL-FIL-002 or PTL-FIL-003 reports."""
+    target = _SIDECARS.get(rel)
+    if target is None or node.kind == "item":
+        return frozenset()
+    pointers = {gap.json_pointer for gap in sidecar_link_gaps(graph, node, rel=rel, target=target)}
+    return frozenset(
+        index
+        for index, link in indexed_links_of(node)
+        if link.get("rel") == rel and json_pointer("links", index, "href") in pointers
+    )
+
+
+def _other_container(node: Node, graph: CatalogGraph, rel: str, href: str) -> Node | None:
+    """The known container, when a link to a document that was not read names another directory."""
+    path = graph.unread_target(node, href)
+    known = {"parent": graph.parent_of, "collection": graph.enclosing_collection_of}.get(rel)
+    if rel == "root" and not graph.lost_translations(node.path):
+        known = graph.language_root_of
+    container = known(node) if known is not None and path is not None else None
+    if container is None or path is None or container.path == path:
+        return None
+    shared = container.path.parent == path.parent
+    if rel != "root" and shared and path.name in ("catalog.json", "collection.json"):
+        return None  # A catalog and a collection can share a directory.
+    lost = rel != "root" and graph.has_lost_collection(node)
+    unread = container.parse_error is not None or lost
+    if unread and node.path.is_relative_to(path.parent):
+        return None  # The crawl followed no link of it, so a nearer container can be unread.
+    return container
+
+
+def _is_apart(node: Node, graph: CatalogGraph, rel: str, href: str) -> bool:
+    """True when a document that was not read is no container in a directory above the object."""
+    path = graph.unread_target(node, href) if rel in ("parent", "collection") else None
+    if path is None:
+        return False
+    same_tree = graph.language_directory(path) == graph.language_directory(node.path)
+    container = path.name in ("catalog.json", "collection.json")
+    return not (same_tree and container and node.path.is_relative_to(path.parent))
 
 
 def _wrong_target(node: Node, graph: CatalogGraph, rel: str, target: Node) -> str | None:
@@ -176,7 +247,17 @@ def _wrong_target(node: Node, graph: CatalogGraph, rel: str, target: Node) -> st
         return "must point to the containing object" + (
             f" ({parent.path})" if parent is not None else ""
         )
-    if rel == "collection" and (target.kind != "collection" or target is not enclosing):
+    # Past a container that was not read, any collection above the item may be the nearest one.
+    unknown = (
+        enclosing is None
+        and node.kind == "item"
+        and graph.has_lost_collection(node)
+        and node.path.is_relative_to(target.path.parent)
+        and graph.language_directory(node.path) == graph.language_directory(target.path)
+    )
+    if rel == "collection" and (
+        target.kind != "collection" or not (unknown or target is enclosing)
+    ):
         return "must point to the item's enclosing collection" + (
             f" ({enclosing.path})" if enclosing is not None else ""
         )
@@ -190,7 +271,7 @@ def _wrong_target(node: Node, graph: CatalogGraph, rel: str, target: Node) -> st
 
 
 class LinkResolutionRule(Rule):
-    """Link and asset hrefs use IRI-reference syntax (RFC 3987); structural links resolve.
+    """Link and asset hrefs use IRI-reference syntax (RFC 3987); relative links resolve.
 
     ``collection`` targets the nearest collection ancestor; ``root``, its language tree's root.
     """
@@ -198,7 +279,7 @@ class LinkResolutionRule(Rule):
     id = "PTL-LNK-006"
     spec_ids = ("PORTO-CORE-015", "PORTO-CORE-035", "PORTO-CORE-036", "PORTO-CORE-080")
     default_severity = Severity.ERROR
-    description = "structural links must resolve against the file tree to the correct object"
+    description = "links must resolve against the file tree, structural links to the correct object"
     kinds = ("catalog", "collection", "item")
 
     def _invalid_hrefs(self, node: Node) -> Iterable[Finding]:
@@ -212,19 +293,60 @@ class LinkResolutionRule(Rule):
         )
         for pointer, href in locations:
             if isinstance(href, str) and href and not is_iri_reference(href):
+                shown = shown_url(href)
+                hidden = (
+                    "; the fault is in a part that is not shown" if is_iri_reference(shown) else ""
+                )
                 yield self.finding(
                     node,
-                    f"href {href!r} is not a valid IRI reference",
+                    f"href {shown!r} is not a valid IRI reference{hidden}",
                     json_pointer=pointer,
                     fix_hint="percent-encode characters that RFC 3987 does not permit in an IRI reference, such as spaces",
-                    actual=href,
+                    actual=shown,
                 )
+
+    def _check_file(
+        self,
+        node: Node,
+        graph: CatalogGraph,
+        index: int,
+        link: dict[str, Any],
+        sidecar_gaps: Callable[[str], frozenset[int]],
+    ) -> Iterable[Finding]:
+        """A relative link outside the tree structure names a file that is present."""
+        href, rel = link.get("href"), link.get("rel")
+        if not isinstance(href, str) or not isinstance(rel, str) or not is_iri_reference(href):
+            return
+        if graph.lacks_target(node, href):
+            # A crawl mirror has STAC files only, and git-backed catalogs keep large data out of git.
+            path = graph.local_path(node, href)
+            data = path is not None and is_data_link(link, path) and rel not in _VERSION_RELS
+            # The crawl asks for a path once, so another query can have another answer.
+            unknown = graph.base_url is not None and (path not in graph.absent or "?" in href)
+            if data or unknown or index in sidecar_gaps(rel):
+                return
+        else:
+            target = graph.resolve_link(node, href)
+            readable = target is None or target.kind != "unknown" or target.parse_error is not None
+            # The crawl asks for a path once, so another query can give another document.
+            if target is not None and graph.has_other_request(target.path):
+                return
+            if readable or rel in _VERSION_RELS:
+                return  # PTL-GEN-001 and PTL-VER-001 report the others.
+        message, hint = _unresolved_message(node, graph, rel, href)
+        pointer = json_pointer("links", index, "href")
+        yield self.finding(
+            node, message, json_pointer=pointer, fix_hint=hint, actual=shown_url(href)
+        )
 
     def check(self, node: Node, graph: CatalogGraph) -> Iterable[Finding]:
         yield from self._invalid_hrefs(node)
+        # One answer for all links, because each call reads every link of the object.
+        sidecar_gaps = cache(partial(_sidecar_gaps, node, graph))
         for index, link in indexed_links_of(node):
             rel = link.get("rel")
             if rel not in STRUCTURAL_RELS:
+                yield from self._check_file(node, graph, index, link, sidecar_gaps)
                 continue
             href = link.get("href")
             pointer = json_pointer("links", index, "href")
@@ -239,31 +361,50 @@ class LinkResolutionRule(Rule):
             if not is_iri_reference(href):
                 continue  # The syntax finding above names this exact href.
             judgeable, target = graph.resolve_structural_link(node, href)
-            if not judgeable:
+            container = None if judgeable else _other_container(node, graph, str(rel), href)
+            apart = container is None and not judgeable and _is_apart(node, graph, str(rel), href)
+            if container is not None or apart:
+                right = (
+                    container.path if container is not None else "a file in a directory above it"
+                )
+                yield self.finding(
+                    node,
+                    f"link rel:'{rel}' href '{shown_url(href)}' points to the wrong object:"
+                    f" the {'root' if rel == 'root' else 'container'} of this object is"
+                    f" {right}",
+                    json_pointer=pointer,
+                    fix_hint=f"repoint the href to {right}",
+                    actual=shown_url(href),
+                )
+            if not judgeable or (target is None and graph.names_other_request(node, href)):
                 # The spec permits absolute structural links; without a published base from
                 # the root self link (PORTO-CORE-081) this pass cannot judge one.
                 continue
+            shown = shown_url(href)
             if target is None:
                 message, hint = _unresolved_message(node, graph, rel, href)
-                yield self.finding(node, message, json_pointer=pointer, fix_hint=hint, actual=href)
+                yield self.finding(node, message, json_pointer=pointer, fix_hint=hint, actual=shown)
                 continue
             if target.parse_error is not None:
+                unreadable = target.parse_error.startswith(UNREADABLE)
+                repair = f"repair the JSON in {target.path} so it parses"
                 yield self.finding(
                     node,
-                    f"link rel:'{rel}' href '{href}' resolves to an unparseable file",
+                    f"link rel:'{rel}' href '{shown}' resolves to an"
+                    f" {'unreadable' if unreadable else 'unparseable'} file",
                     json_pointer=pointer,
-                    fix_hint=f"repair the JSON in {target.path} so it parses",
-                    actual=href,
+                    fix_hint=f"let rashid read {target.path}" if unreadable else repair,
+                    actual=shown,
                 )
                 continue
             wrong = _wrong_target(node, graph, rel, target)
             if wrong is not None:
                 yield self.finding(
                     node,
-                    f"link rel:'{rel}' href '{href}' points to the wrong object: {wrong}",
+                    f"link rel:'{rel}' href '{shown}' points to the wrong object: {wrong}",
                     json_pointer=pointer,
                     fix_hint=f"repoint the href: a rel:'{rel}' link {wrong}",
-                    actual=href,
+                    actual=shown,
                 )
 
 
@@ -343,11 +484,11 @@ class IconRelativeHrefRule(Rule):
             elif is_absolute_href(href):
                 yield self.finding(
                     node,
-                    f"logo link rel:'icon' should be relative, got '{href}'",
+                    f"logo link rel:'icon' should be relative, got '{shown_url(href)}'",
                     json_pointer=json_pointer("links", index, "href"),
                     fix_hint="copy the image into the catalog and point the href at it,"
                     " e.g. './_assets/logo.png'",
-                    actual=href,
+                    actual=shown_url(href),
                 )
 
 
@@ -391,5 +532,5 @@ class ContainmentStaysInLanguageRule(Rule):
                 json_pointer=json_pointer("links", index),
                 fix_hint="change the link to rel:'alternate' with type 'application/json'"
                 " and an hreflang naming the target's language",
-                actual=href,
+                actual=shown_url(href),
             )
