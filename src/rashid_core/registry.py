@@ -350,7 +350,7 @@ _PASS_CHECKS: tuple[CheckInfo, ...] = (
         ids.DAT_COG,
         "every raster asset is a valid cloud-optimized GeoTIFF",
         Severity.ERROR,
-        ("PORTO-FMT-001", "PORTO-FMT-023", "PORTO-FMT-024", "PORTO-FMT-045"),
+        ("PORTO-FMT-001", "PORTO-FMT-023", "PORTO-FMT-024", "PORTO-FMT-029", "PORTO-FMT-045"),
         stage="data",
     ),
     CheckInfo(
@@ -385,7 +385,14 @@ _PASS_CHECKS: tuple[CheckInfo, ...] = (
         ids.DAT_COG_STATS,
         "every COG band carries embedded min/max/mean/stddev statistics",
         Severity.ERROR,
-        ("PORTO-FMT-026", "PORTO-FMT-027", "PORTO-FMT-028", "PORTO-FMT-030", "PORTO-FMT-045"),
+        (
+            "PORTO-FMT-026",
+            "PORTO-FMT-027",
+            "PORTO-FMT-028",
+            "PORTO-FMT-030",
+            "PORTO-FMT-045",
+            "PORTO-FMT-063",
+        ),
         stage="data",
     ),
     CheckInfo(

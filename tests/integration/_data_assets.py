@@ -295,6 +295,16 @@ def write_item_mirror(  # noqa: PLR0913 - keyword-only fixture settings vary ind
     )
 
 
+def band_statistics(band: Any) -> dict[str, str]:
+    """The GDAL statistics tags of a band."""
+    return {
+        "STATISTICS_MINIMUM": str(float(band.min())),
+        "STATISTICS_MAXIMUM": str(float(band.max())),
+        "STATISTICS_MEAN": str(float(band.mean())),
+        "STATISTICS_STDDEV": str(float(band.std())),
+    }
+
+
 def write_cog(  # noqa: PLR0913 - keyword-only fixture settings vary independent file properties
     path: Path,
     *,
@@ -345,13 +355,7 @@ def write_cog(  # noqa: PLR0913 - keyword-only fixture settings vary independent
         if colormap is not None:
             dst.write_colormap(1, colormap)
         if stats:
-            band = arr[0]
-            computed = {
-                "STATISTICS_MINIMUM": str(float(band.min())),
-                "STATISTICS_MAXIMUM": str(float(band.max())),
-                "STATISTICS_MEAN": str(float(band.mean())),
-                "STATISTICS_STDDEV": str(float(band.std())),
-            }
+            computed = band_statistics(arr[0])
             if valid_percent:
                 computed["STATISTICS_VALID_PERCENT"] = "100"
             dst.update_tags(1, **{**computed, **(tags or {})})
