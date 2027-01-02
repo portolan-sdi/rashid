@@ -687,6 +687,43 @@ def test_a_denied_file_is_named_with_the_roles_of_each_asset(
     assert "asset 'data', role data; asset 'thumbnail', role thumbnail" in denied.message
 
 
+@pytest.mark.parametrize("media_type", [PARQUET_MEDIA_TYPE, "image/png"])
+def test_a_denied_first_file_leaves_the_host_to_the_next_one(
+    host: HttpsServer, media_type: str
+) -> None:
+    host.routes["/a"] = Route(status=403)
+    host.routes["OPTIONS /a"] = host.routes["OPTIONS /x"]
+    host.routes["/x"] = Route(body=_BODY, headers=_without("Access-Control-Allow-Origin"))
+
+    rules = [f.rule_id for f in _check(host.url("a"), host.url("x"), media_type=media_type)]
+
+    assert sorted(rules) == [LIV_UNAVAILABLE, LIV_CORS_ORIGIN]
+
+
+def test_a_denied_image_says_nothing_about_ranges(
+    host: HttpsServer, catalog: CatalogBuilder
+) -> None:
+    host.routes["/b"] = Route(status=403)
+    types = {"a": PARQUET_MEDIA_TYPE, "b": "image/png", "x": "image/png"}
+    assets = {name: {"href": host.url(name), "type": kind} for name, kind in types.items()}
+    catalog.collection("roads", assets=assets)
+
+    findings = validate_live(CatalogGraph.load(catalog.write()), base_url=host.base)
+
+    assert any("range probes against host" in f.message for f in findings)
+
+
+@pytest.mark.parametrize("status", [403, 404])
+def test_a_host_without_a_partial_read_file_gets_no_range_warning(
+    host: HttpsServer, status: int
+) -> None:
+    host.routes["/b"] = Route(status=status)
+    findings = _check(host.url("missing"), host.url("b"), media_type="image/png")
+    assert not any(
+        "range probes against" in f.message or "range and CORS" in f.message for f in findings
+    )
+
+
 @pytest.mark.parametrize("path", ["x", "x?v=1"], ids=["obstore", "urllib"])
 @pytest.mark.parametrize(("etag", "found"), [('"v1"', [LIV_RANGE]), ('"v2"', [])])
 def test_a_file_that_is_replaced_before_its_head_is_no_fault(

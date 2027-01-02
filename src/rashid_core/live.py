@@ -1556,7 +1556,7 @@ def _check_host(
 ) -> list[Finding]:
     """Range and CORS once per host, through one representative asset; then every HEAD.
 
-    A representative whose GET the file did not answer yields to the next same-kind asset.
+    A representative that did not answer, or denied access, yields to the next same-kind asset.
     """
     candidates = [t for t in targets if t.partial_read] or targets
     first = candidates[0]
@@ -1564,14 +1564,15 @@ def _check_host(
     probed = _probe_host(host, first, prober, heads)
     if isinstance(probed, Finding):
         return [probed]
-    if not probed.unanswered:
+    reported = None
+    if probed.unanswered:
+        findings = list(probed.unanswered)
+        reported = (first, findings[0], probed.ranged.failed)
+    else:
         findings = _check_server(first, probed, prober, heads)
-        findings.extend(_check_heads(host, targets, heads))
-        return findings + _denied_findings(host, heads)
-    head_findings = _check_heads(
-        host, targets, heads, reported=(first, probed.unanswered[0], probed.ranged.failed)
-    )
-    findings = list(probed.unanswered)
+    head_findings = _check_heads(host, targets, heads, reported)
+    if not probed.unanswered and not probed.ranged.access_denied():
+        return findings + head_findings + _denied_findings(host, heads)
     if host in heads.failed:
         findings.extend(_range_refused(first, probed.ranged, heads))
     else:
@@ -1581,7 +1582,18 @@ def _check_host(
         findings.extend(
             _check_stand_ins(first, probed.ranged, (candidates, whole), prober=prober, heads=heads)
         )
-    return findings + head_findings + _denied_findings(host, heads)
+    return _distinct(findings) + head_findings + _denied_findings(host, heads)
+
+
+def _distinct(findings: list[Finding]) -> list[Finding]:
+    """The findings, with each preflight fault of a host once."""
+    faults: set[str] = set()
+    kept: list[Finding] = []
+    for finding in findings:
+        if finding.rule_id != LIV_CORS_PREFLIGHT or finding.message not in faults:
+            kept.append(finding)
+            faults.add(finding.message)
+    return kept
 
 
 def _check_stand_ins(
@@ -1598,7 +1610,9 @@ def _check_stand_ins(
     skipped = f"every {'partial-read ' if pools[1] else ''}asset on it {_NO_ANSWER}"
     judged = frozenset(heads.range_judged)
     refused = _range_refused(first, ranged, heads)
-    unchecked = {"range", "CORS"}
+    # A denial is a finding that says what did not run.
+    unchecked = {"CORS", *(["range"] if first.partial_read else [])}
+    unchecked = set() if ranged.access_denied() else unchecked
     for rep in chain(*(_stand_ins(heads, pool, first.url) for pool in pools)):
         probed = _probe_host(host, rep, prober, heads)
         if isinstance(probed, Finding):
@@ -1610,7 +1624,8 @@ def _check_stand_ins(
             continue
         findings.extend(_check_server(rep, probed, prober, heads))
         if probed.ranged.access_denied():
-            unchecked.clear()  # the denial is a finding that says so
+            # An image that stands in for a partial-read file says nothing about ranges.
+            unchecked -= {"CORS", *(["range"] if rep.partial_read == first.partial_read else [])}
             continue  # it says nothing about the host, so the next file can settle that
         unchecked.discard("CORS")
         if rep.partial_read == first.partial_read:
@@ -1891,16 +1906,16 @@ def _check_metadata_host(
         )
         probed = _probe_host(host, rep, prober, heads)
         if isinstance(probed, Finding):
-            return [*findings, probed]
-        if not probed.unanswered:
-            findings.extend(_check_server(rep, probed, prober, heads))
+            return [*findings, probed, *_denied_findings(host, heads)]
+        findings.extend(probed.unanswered or _check_server(rep, probed, prober, heads))
+        if not probed.unanswered and not probed.ranged.access_denied():
             return findings + _denied_findings(host, heads)
-        findings.extend(probed.unanswered)
-    if findings:
+    denied = _denied_findings(host, heads)
+    if findings and not denied:
         skipped = f"the GET of every document tried {_NO_ANSWER}"
         message = f"CORS probes against host '{host}' did not run: {skipped}"
         findings.append(_unavailable(message, findings[0].path))
-    return findings
+    return _distinct(findings) + denied
 
 
 def _store_url(

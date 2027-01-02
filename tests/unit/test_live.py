@@ -2687,6 +2687,27 @@ def test_two_spellings_of_one_zarr_store_are_asked_once(catalog: CatalogBuilder)
     assert prober.stores == ["https://data.example.org/cat/roads/x.zarr/zarr.json"]
 
 
+@pytest.mark.parametrize("drops", [False, True])
+def test_a_denied_document_leaves_the_host_to_the_next_one(
+    catalog: CatalogBuilder, *, drops: bool
+) -> None:
+    asked: list[str] = []
+
+    class _Denies(FakeProber):
+        def get_range(self, url: str) -> ProbeResponse:
+            asked.append(url)
+            if len(asked) > 1 and drops:
+                raise OSError("connection reset")
+            return ProbeResponse(403 if len(asked) == 1 else 200, {})
+
+    catalog.collection("roads", assets={})
+    graph = CatalogGraph.load(catalog.write())
+    findings = validate_live(graph, _Denies(), base_url=_BASE)
+    assert len(asked) == 2
+    assert (LIV_CORS_ORIGIN in {f.rule_id for f in findings}) is not drops
+    assert any("denied access with 403" in f.message for f in findings)
+
+
 @pytest.mark.parametrize("href", ["https:cdn.example/x.zarr", "https://:8443/x.zarr"])
 def test_a_zarr_href_without_a_host_is_not_asked(catalog: CatalogBuilder, href: str) -> None:
     graph = _graph_with_store(catalog, href)

@@ -131,8 +131,6 @@ def _range_fails(assets: list[_Served]) -> bool:
     if not partial:
         return False
     first, *rest = partial
-    if first.ranged() in _DENIED:  # the denied file stands for the host, and no other is asked
-        return False
     # Another file answers for the host only if its HEAD did.
     tried = [first, *(s for s in rest if s.status not in (*_MISSING, *_BUSY))]
     refused = False

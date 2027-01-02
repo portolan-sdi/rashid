@@ -811,6 +811,35 @@ def test_an_error_over_http_1_0_counts_only_without_an_answer_over_1_1(
     assert not heads.busy  # only a finding that stays keeps the range readers away
 
 
+def test_denied_files_state_one_preflight_fault_once() -> None:
+    class _Private(_Host):
+        def get_range(self, _url: str) -> ProbeResponse:
+            return ProbeResponse(403, _POLICY)
+
+        def preflight(self, _url: str) -> ProbeResponse:
+            return ProbeResponse(403, {})
+
+    parquet = {"type": PARQUET_MEDIA_TYPE, "roles": ["data"]}
+    assets = {name: {**parquet, "href": f"{_BASE}{name}"} for name in "abc"}
+    found = _check_assets(_Private(100), assets)
+    assert [f.rule_id for f in found].count(LIV_CORS_PREFLIGHT) == 1
+
+
+def test_two_missing_files_that_differ_by_their_query_are_two_findings() -> None:
+    class _Gone(_Host):
+        def get_range(self, _url: str) -> ProbeResponse:
+            return ProbeResponse(404, _POLICY)
+
+    builder = CatalogBuilder(Path("catalog"))
+    for name in "ab":
+        asset = {"href": f"{_BASE}x?v={name}", "type": PARQUET_MEDIA_TYPE}
+        builder.collection(name, assets={"x": asset})
+    documents = {f"{c.build()['id']}/collection.json": c.build() for c in builder.collections}
+    found = validate_live(CatalogGraph.from_documents(Path("catalog"), documents), _Gone(100))
+    missing = [f.path for f in found if "404" in f.message and f.rule_id != LIV_UNAVAILABLE]
+    assert missing == ["a/collection.json", "b/collection.json"]
+
+
 def test_a_policy_that_is_reported_for_the_first_byte_is_not_reported_again() -> None:
     def edit(_method: str, headers: dict[str, str], answer: ProbeResponse) -> ProbeResponse:
         if headers.get("Range") == "bytes=50-65":
