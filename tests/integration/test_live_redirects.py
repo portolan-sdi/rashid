@@ -129,7 +129,11 @@ def test_a_redirect_to_another_origin_is_read_as_a_browser_reads_it(
     assert [f.rule_id for f in findings] == ([] if case.rule is None else [case.rule])
     assert all(urls[case.failing] in f.message for f in findings)
     sent = [(s.method, s.headers["origin"]) for s in second.seen if "origin" in s.headers]
-    assert sent == [("GET", "null"), ("OPTIONS", "null")]
+    assert [(method, origin) for method, origin in sent if method != "HEAD"] == [
+        ("GET", "null"),
+        ("OPTIONS", "null"),
+    ]
+    assert {origin for _method, origin in sent} == {"null"}
 
 
 def test_a_redirect_on_one_origin_keeps_the_origin(hosts: list[HttpsServer]) -> None:
@@ -195,7 +199,7 @@ def test_a_bad_redirect_of_the_head_alone_is_not_called_a_get(hosts: list[HttpsS
     host = hosts[0]
     host.routes["/x"] = _route("*", body=_BODY)
     host.routes["OPTIONS /x"] = _route("*", status=204)
-    host.routes["HEAD /x"] = _redirect(None, host.url("y").replace("//", "//user:secret@"))
+    host.routes["HEAD /x"] = _redirect("*", host.url("y").replace("//", "//user:secret@"))
     host.routes["HEAD /y"] = Route(length=False)
 
     findings = _check(host.url("x"))
