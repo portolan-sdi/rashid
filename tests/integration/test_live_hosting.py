@@ -761,3 +761,21 @@ def test_a_pmtiles_link_with_credentials_is_listed_as_not_probed(
     (note,) = [f for f in findings if "user name or password" in f.message]
     assert note.message.startswith("1 asset(s) or link(s) not probed")
     assert note.message.endswith(f": roads/collection.json#/links/{at}")
+
+
+@pytest.mark.parametrize("same", [False, True])
+def test_a_host_that_only_redirects_over_http_1_0_keeps_its_finding(
+    catalog: CatalogBuilder, same: bool
+) -> None:
+    """obstore follows the redirect of a HEAD, so its success says nothing about the first host."""
+    with serving() as old, serving() as other:
+        old.http_1_0 = True
+        target = old if same else other
+        old.routes["/x"] = Route(status=302, headers={**_POLICY, "Location": target.url("y")})
+        old.routes["OPTIONS /x"] = Route(status=204, headers=dict(_POLICY))
+        target.routes["/y"] = Route(body=_BODY, headers=dict(_POLICY))
+        target.routes["OPTIONS /y"] = Route(status=204, headers=dict(_POLICY))
+        catalog.collection("t", assets={"x": {"href": old.url("x"), "type": PARQUET_MEDIA_TYPE}})
+        findings = validate_live(CatalogGraph.load(catalog.write()), base_url=old.base)
+    (found,) = [f for f in findings if f.rule_id == LIV_HTTP_VERSION]
+    assert found.severity is Severity.ERROR

@@ -685,7 +685,7 @@ def test_a_host_that_leads_to_http_1_0_gets_no_request_of_a_range_reader(old: st
             return replace(answer, url="https://cdn.example/x", version=10)
         if old == "redirect" and asked == "bytes=0-0":
             hop = ProbeResponse(302, _POLICY, url=f"{_BASE}x.parquet", version=10)
-            return replace(answer, version=11, redirects=(hop,))
+            return replace(answer, url="https://cdn.example/x", version=11, redirects=(hop,))
         return answer
 
     (finding,) = _check(_Host(100, edit))
@@ -783,7 +783,7 @@ def test_a_host_that_drops_an_optional_request_gets_no_more_of_them() -> None:
         max_size=5,
     )
 )
-def test_an_error_over_http_1_0_counts_only_without_an_answer_over_1_1(
+def test_an_error_or_a_redirect_over_http_1_0_counts_only_without_an_answer_over_1_1(
     answers: list[tuple[int, int]],
 ) -> None:
     catalog = CatalogBuilder(Path("catalog"))
@@ -806,8 +806,7 @@ def test_an_error_over_http_1_0_counts_only_without_an_answer_over_1_1(
         answer = ProbeResponse(status, {}, version=version, failed=failed)
         _note_http_version(rep, answer, heads)
     spoke = {version for version, _status in answers}
-    served = {(10, 206), (10, 302)} & set(answers)
-    assert bool(heads.old_hosts) == (bool(served) or spoke == {10})
+    assert bool(heads.old_hosts) == ((10, 206) in answers or spoke == {10})
     assert not heads.busy  # only a finding that stays keeps the range readers away
 
 
@@ -934,3 +933,31 @@ def test_a_cross_origin_head_shows_that_a_proxy_sent_the_http_1_0_error() -> Non
         return replace(answer, status=416, version=10)
 
     assert LIV_HTTP_VERSION not in [f.rule_id for f in _check(_Proxied(100, faulty))]
+
+
+@pytest.mark.parametrize(("version", "found"), [(11, []), (10, [Severity.ERROR])])
+@pytest.mark.parametrize("moved", ["x.parquet", "x.zarr/zarr.json"])
+def test_an_http_1_0_redirect_is_no_proof_when_its_host_serves_the_file_with_http_1_1(
+    moved: str, version: int, found: list[Severity]
+) -> None:
+    """The file that redirects can come before or after the one that does not."""
+
+    class _Redirects(_Host):
+        def get_range(self, url: str) -> ProbeResponse:
+            answer = replace(super().get_range(url), version=version)
+            if not url.endswith(moved):
+                return answer
+            hop = ProbeResponse(302, _POLICY, url=url, version=10)
+            return replace(answer, url=f"{_BASE}new", redirects=(hop,))
+
+    store = {"href": "./x.zarr", "type": "application/vnd.zarr; version=3", "roles": ["data"]}
+    parquet = {"href": "./x.parquet", "type": PARQUET_MEDIA_TYPE, "roles": ["data"]}
+    builder = CatalogBuilder(Path("catalog"))
+    builder.collection("t", assets={"x": parquet, "z": store})
+    documents = {
+        "catalog.json": builder.build(),
+        "t/collection.json": builder.collections[0].build(),
+    }
+    graph = CatalogGraph.from_documents(Path("catalog"), documents)
+    findings = validate_live(graph, _Redirects(100), base_url=_BASE)
+    assert [f.severity for f in findings if f.rule_id == LIV_HTTP_VERSION] == found

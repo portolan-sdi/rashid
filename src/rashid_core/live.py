@@ -1267,7 +1267,9 @@ class _HeadCache:
         self.answered = False  # a GET without a login got an answer about a file
         self.old_hosts: dict[str, Finding] = {}  # host -> its finding for HTTP/1.0
         self.leads: dict[str, set[str]] = {}  # host -> the hosts of the files that led to it
-        self.old_errors: set[str] = set()  # the hosts in it that only an error speaks for
+        # The hosts in it that no success speaks for -> whether a redirect does, and not only an error.
+        self.unproven: dict[str, bool] = {}
+        self.unversioned: set[str] = set()  # hosts with a success whose version is unknown
         self.modern: set[str] = set()  # hosts that answered with HTTP/1.1 or later
         self.correct: list[tuple[_Target, ProbeResponse]] = []  # a file of each host that passed
         self.versioned = False  # an answer stated its HTTP version
@@ -1286,15 +1288,20 @@ class _HeadCache:
         denied.ranged = denied.ranged or ranged
 
     def note_modern(self, host: str, answer: ProbeResponse) -> None:
-        """Let another answer outrank an HTTP/1.0 error, which a proxy can send.
+        """Let another answer outrank an HTTP/1.0 error or redirect, which a proxy can send.
 
-        obstore does not say the version of a success, which is no HTTP/1.0 answer either.
+        obstore hides the version of a success and its redirects, so that outranks an error alone.
         """
-        unknown = answer.version is None and _store.is_success(answer.status)
-        if unknown or (answer.version or 0) >= _HTTP_1_1:
+        if (answer.version or 0) >= _HTTP_1_1:
             self.modern.add(host)
-            if host in self.old_errors:
-                self.old_hosts.pop(host, None)
+            outranked = host in self.unproven
+        elif answer.version is None and _store.is_success(answer.status):
+            self.unversioned.add(host)
+            outranked = self.unproven.get(host) is False
+        else:
+            return
+        if outranked:
+            self.old_hosts.pop(host, None)
 
     def note_chain(self, url: str, answer: ProbeResponse) -> None:
         """:meth:`note_modern` for each answer of a probe of ``url``."""
@@ -1500,13 +1507,14 @@ def _note_http_version(rep: _Target, ranged: ProbeResponse, heads: _HeadCache) -
         if answer.version is None or answer.version >= _HTTP_1_1:
             heads.note_modern(host, answer)
             continue
-        if answer.status >= HTTPStatus.BAD_REQUEST:
-            if host in heads.modern:
-                continue  # a proxy can answer for a server that is down
-            if host not in heads.old_hosts:
-                heads.old_errors.add(host)
+        if not _store.is_success(answer.status):
+            redirect = answer.status < HTTPStatus.BAD_REQUEST
+            if host in heads.modern or (host in heads.unversioned and not redirect):
+                continue  # a proxy can send an error or a redirect for the server
+            if host not in heads.old_hosts or host in heads.unproven:
+                heads.unproven[host] = redirect or heads.unproven.get(host, False)
         else:
-            heads.old_errors.discard(host)
+            heads.unproven.pop(host, None)
         heads.leads.setdefault(host, set()).add(href_host(rep.url))
         if host in heads.old_hosts and not direct:
             continue
