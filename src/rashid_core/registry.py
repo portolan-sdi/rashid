@@ -556,7 +556,7 @@ _PASS_CHECKS: tuple[CheckInfo, ...] = (
     ),
     CheckInfo(
         ids.DAT_GEO_KEYS,
-        "a Parquet footer has one geo key at most",
+        "the Parquet footer has the geo key of a GeoParquet file, one time",
         Severity.WARNING,
         ("PORTO-FMT-004",),
         stage="data",

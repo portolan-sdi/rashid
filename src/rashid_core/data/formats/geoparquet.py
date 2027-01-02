@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
 import re
 from collections.abc import Iterator
@@ -118,13 +119,27 @@ def _check_compression(key: str, files: AssetFiles, *, subject: str) -> list[Dat
 
 
 def _check_geo_keys(key: str, files: AssetFiles, *, subject: str) -> list[DataDefect]:
-    """GeoParquet: the file metadata has "a ``geo`` key". A second one leaves readers a choice."""
+    """GeoParquet: "a ``geo`` key in the Parquet metadata", so not two, and not only in Arrow's."""
+    parquet = files.parquet()
+    if b"geo" not in (parquet.metadata.metadata or {}) and _arrow_geo(parquet) is not None:
+        message = (
+            f"{subject} has its 'geo' key only inside the Arrow schema, and not in the Parquet"
+            " footer, where a GeoParquet reader looks for it"
+        )
+        geo = geo_metadata(parquet)
+        primary = geo.get("primary_column") if isinstance(geo, dict) else None
+        stale = primary is not None and primary not in parquet.schema_arrow.names
+        hint = (
+            "remove the geo key from the Arrow schema; the file does not have its primary column"
+            if stale
+            else "write the geo key to the key-value metadata of the Parquet footer"
+        )
+        return [DataDefect(DAT_GEO_KEYS, Severity.WARNING, message, key, fix_hint=hint)]
     footer = files.footer()
-    if footer.count(b"\x03geo") <= 1:  # the length and the text of the key
-        return []
-    values = key_values(footer, b"geo")
+    # The length and the text of the key. Only a second one needs the slow read of the footer.
+    values = key_values(footer, b"geo") if footer.count(b"\x03geo") > 1 else []
     if len(values) <= 1:
-        return []
+        return _check_arrow_geo(key, parquet, subject=subject)
     same = "the same value" if len(set(values)) == 1 else "different values"
     return [
         DataDefect(
@@ -136,6 +151,22 @@ def _check_geo_keys(key: str, files: AssetFiles, *, subject: str) -> list[DataDe
             fix_hint="write the file again with one geo key",
         )
     ]
+
+
+def _check_arrow_geo(key: str, parquet: Any, *, subject: str) -> list[DataDefect]:
+    """A reader of the Arrow schema, such as GeoPandas, can use its copy before the footer's."""
+    footer, copy = (parquet.metadata.metadata or {}).get(b"geo", b""), _arrow_geo(parquet)
+    if copy is None or copy == footer:
+        return []
+    with contextlib.suppress(ValueError, TypeError):
+        if _json.loads(copy) == _json.loads(footer):
+            return []
+    message = (
+        f"{subject} has one 'geo' key in its Parquet footer and a different one inside the Arrow"
+        " schema; a reader uses one of them, and another reader can use another one"
+    )
+    hint = "write the file again with one geo key"
+    return [DataDefect(DAT_GEO_KEYS, Severity.WARNING, message, key, fix_hint=hint)]
 
 
 def _check_structure(
@@ -469,12 +500,19 @@ class _MalformedGeo:
     message: str
 
 
+def _arrow_geo(parquet: Any) -> bytes | None:
+    """The ``geo`` key in the copy of the Arrow schema that an Arrow writer stores."""
+    raw: bytes | None = (parquet.schema_arrow.metadata or {}).get(b"geo")
+    return raw
+
+
 def geo_metadata(parquet: Any) -> dict[str, Any] | _MalformedGeo | None:
-    """Distinguish an absent key, malformed JSON, and a parsed metadata object.
+    """The ``geo`` key: absent, malformed, or parsed.
 
     A ``primary_column`` that is not text names no column, so the object is returned without it.
     """
-    raw = (parquet.schema_arrow.metadata or {}).get(b"geo")
+    # The Arrow schema can hold the key that the file had before an edit, so the footer comes first.
+    raw = (parquet.metadata.metadata or {}).get(b"geo", _arrow_geo(parquet))
     if raw is None:
         return None
     try:
