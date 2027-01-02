@@ -31,7 +31,7 @@ from rashid_core.remote import (
     FetchError,
     crawl,
 )
-from rashid_core.report import LiveCoverage, Report
+from rashid_core.report import IntegrityCoverage, LiveCoverage, Report
 from rashid_core.rule import Rule
 from rashid_core.schema import validate_schema
 from rashid_core.structural import validate_structural
@@ -73,6 +73,8 @@ class ValidationOptions:
     data_reader_factory: DataReaderFactory | None = None
     #: Decode every full-resolution COG block for ``PTL-DAT-024``; reads each raster in full.
     deep_raster: bool = False
+    #: The most bytes that full reads of remote assets may download in one run; ``None`` is no limit.
+    download_budget: int | None = None
     #: Probe hosting for range and CORS; ``None`` means on for a catalog URL, off on disk.
     live: bool | None = None
     #: A replacement prober; its ``head`` must be thread-safe.
@@ -87,17 +89,18 @@ class ValidationOptions:
     max_documents: int = DEFAULT_MAX_DOCUMENTS
 
 
-def _optional_passes(
+def _optional_passes(  # noqa: PLR0913 - the two coverage objects are outputs
     graph: CatalogGraph,
     config: RulesConfig,
     options: ValidationOptions,
     *,
     known_statuses: Mapping[str, int] | None = None,
     coverage: LiveCoverage,
+    integrity: IntegrityCoverage | None,
 ) -> tuple[list[Finding], list[str]]:
     """Run the structural, extension, schema, data, and live passes, honouring disable ids.
 
-    Also returns the name of each pass that ran. The live pass fills in ``coverage``.
+    Also returns the name of each pass that ran. The live pass fills in ``coverage``, and the data pass ``integrity``.
     """
     ran: list[str] = []
     findings: list[Finding] = []
@@ -149,6 +152,8 @@ def _optional_passes(
                     options.data_validator,
                     reader_factory=options.data_reader_factory,
                     deep_raster=options.deep_raster,
+                    download_budget=options.download_budget,
+                    integrity=integrity,
                 ),
             )
             if f.rule_id not in config.disabled
@@ -413,8 +418,14 @@ def _validate_graph(
 
     findings.extend(_stage("rules", lambda: _run_rules(graph, rules, config)))
     coverage = LiveCoverage()
+    integrity = None if options.download_budget is None else IntegrityCoverage()
     found, ran = _optional_passes(
-        graph, config, options, known_statuses=known_statuses, coverage=coverage
+        graph,
+        config,
+        options,
+        known_statuses=known_statuses,
+        coverage=coverage,
+        integrity=integrity,
     )
     findings.extend(found)
 
@@ -435,4 +446,5 @@ def _validate_graph(
         declared_profile=declared[0] if len(declared) == 1 else None,
         passes=("metadata", *ran),
         live=coverage if "live" in ran else None,
+        integrity=integrity if "data" in ran else None,
     )

@@ -159,7 +159,7 @@ A `PTL-ZAR` check gives a warning at most, also for a MUST requirement. `rashid_
 
 rashid checks every catalog against the requirements of the newest Portolan profile version that it bundles. `rashid --version` lists the bundled versions and the portolan-spec commit they come from. A root catalog can declare an older or a newer version. Then `PTL-CNF-005` gives one information finding on the root. The finding states the declared version and the version that rashid applies.
 
-The `validator` block of the `--json` report gives the same facts. Its fields are `bundled_profiles`, `applied_profile`, `declared_profile`, `spec_commit`, and `passes`. The `$schema` field names the JSON Schema of the report, and `report_version` gives its version. Each GitHub release of rashid carries that schema as `rashid-report-v1.1.0.schema.json`, and the wheel carries it too. The `live` block is present when the live pass ran. It says for how many declared assets the host served the file, had no such file, denied access, or did not answer, and how many were not probed. Its `hosting` field gives the publish base, the time of the check, and whether each hosting check ran on every file, on a sample, or not at all. The text report gives the same counts in its last line. The `$schema` URI resolves only after the specification site publishes the schema.
+The `validator` block of the `--json` report gives the same facts. Its fields are `bundled_profiles`, `applied_profile`, `declared_profile`, `spec_commit`, and `passes`. The `$schema` field names the JSON Schema of the report, and `report_version` gives its version. Each GitHub release of rashid carries that schema as `rashid-report-v1.1.0.schema.json`, and the wheel carries it too. The `live` block is present when the live pass ran. It says for how many declared assets the host served the file, had no such file, denied access, or did not answer, and how many were not probed. Its `hosting` field gives the publish base, the time of the check, and whether each hosting check ran on every file, on a sample, or not at all. The text report gives the same counts in its last line. The `integrity` block is present when the data pass ran with `--download-budget`; see [Limit full downloads](#limit-full-downloads). The `$schema` URI resolves only after the specification site publishes the schema.
 
 The `--schema` pass is different. It validates each object against the schema of the version that the root declares. It uses a bundled copy when one exists. Otherwise it fetches the schema with `--schema-allow-network`, or it uses a schema from `--schema-map`.
 
@@ -189,7 +189,48 @@ If an asset has neither value, these two checks read only the 16-byte format sig
 
 `PORTO-CORE-028` defines `file:size` and `file:checksum` as SHOULD requirements. A publisher can omit them when it cannot process bytes on another host and remain conformant.
 
-When these values exist, rashid verifies them. Therefore, complete byte validation can transfer every byte of large remote assets. The metadata claims require this transfer; the reader implementation does not.
+When these values exist, rashid verifies them. Therefore, complete byte validation can transfer every byte of large remote assets. The metadata claims require this transfer; the reader implementation does not. To limit it, see [Limit full downloads](#limit-full-downloads). If the host compresses the file on the way, only a match counts, and a difference is an information finding. The same is true for a status other than 200. Without a download budget, rashid sees that status only for a URL that it reads over urllib, such as one with a query.
+
+### Limit full downloads
+
+`--download-budget BYTES` sets the most bytes that full reads of remote assets transfer in one run. Without the option, there is no limit. In the Python API, set `ValidationOptions(download_budget=...)`.
+
+```bash
+rashid check path/to/catalog --download-budget 100000000
+```
+
+Before the first read, rashid goes through the remote assets in path order. It reserves the `file:size` of each asset, or the `Content-Length` from a HEAD when the asset has no `file:size`. An asset that does not fit in the rest of the budget is not read in full, and a later, smaller asset can still fit. An asset with no `file:size`, on a host that states no length, is not read in full. A read never goes past the bytes that were reserved for it. `PTL-DAT-000` information findings count the assets with a check that still needs a full read. Each finding gives one reason: the read would pass the budget, the file is larger than its `file:size` or than the length in its HEAD, or the host states no size.
+
+An asset past the budget still gets two small checks. `PTL-DAT-003` reads the 16-byte format signature, and `PTL-DAT-002` compares its `file:size` with the size that the host states. A file that is larger than its `file:size` is a `PTL-DAT-002` error, also when the host states no length and the read stops at the declared size. A HEAD with another length than `file:size` is not enough for the error, because some hosts answer a HEAD with a wrong length. The answer to a range request must give the same size as the HEAD. If the two differ, or the host ignores ranges, the size is deferred. If the host refuses the HEAD, rashid takes the size from the range answer. The checksum needs every byte, so it is deferred unless the host states a digest.
+
+Some hosts state a digest of the whole file, and then the checksum needs no download. The HEAD asks for it. rashid compares `file:checksum` with `x-amz-checksum-sha256` or `x-amz-checksum-sha512` from S3, or with a `Repr-Digest` ([RFC 9530](https://www.rfc-editor.org/rfc/rfc9530)). A difference is the same `PTL-DAT-001` error that a download gives. S3 states the checksum only when the uploader stored it. rashid accepts only plain `sha-256` and `sha-512` members of a `Repr-Digest`, without parameters. It does not use an `ETag`, an S3 checksum of type `COMPOSITE`, two headers that disagree, or a digest of a compressed answer.
+
+These reads count against the budget:
+
+- The read of a whole asset for its checksum and its size. Two assets with the same URL count twice, because rashid reads the file twice.
+- The pixels of a remote raster with `--deep-raster`, as one more read of the file.
+- The `zarr.json` documents of remote Zarr stores. The stores share what the other assets leave.
+
+Local files do not count. Range reads do not count either: format signatures, Parquet footers and columns, COG headers, and PMTiles headers. A column of a large Parquet file can be many bytes. With a budget, rashid refuses an answer that ignores the `Range` header, because that answer is the whole file.
+
+The report states what happened to each file. The `integrity` block of the `--json` report gives one entry for each asset, with one of these values of `status`:
+
+- `verified`: a digest matches `file:checksum`. It comes from a full read or from the host.
+- `size_mismatch`: the file does not have the size that `file:size` gives.
+- `digest_mismatch`: a digest does not match `file:checksum`.
+- `digest_unavailable`: rashid had no digest to compare. The asset has no `file:checksum`, rashid cannot compute its hash function, the file could not be read, or the host sent other bytes than the file, such as a compressed answer.
+- `deferred`: the checksum needs a full read that did not fit in the budget.
+
+The `method` field gives the source of the result: `full_read`, `partial_read`, `server_digest`, `headers`, or `none`. The `coverage` field counts, for each role and for each directory at the root of the catalog, the assets that declare each field and those with a verified value. The text report gives one line for each role, such as `thumbnail: size 100% (100% verified), checksum 40% (25% verified)`. Each first number is the share of assets that declare the field, and the number in parentheses is the share with a verified value. Zarr stores and assets that refer to their own STAC object are not in the block.
+
+The budget counts the bytes that rashid reads. The network can carry more. When a file is larger than its host or its `file:size` states, rashid stops at the limit and closes the connection. The host can have sent up to one network buffer more by then, for each read that stops. This is often some hundred kilobytes, and it can be some megabytes on a fast connection.
+
+Two reads can pass the budget:
+
+- `--deep-raster` reads pixels through GDAL, which has no byte limit. rashid reserves the size that the host states, so a file that grows during the run, or a host that states too small a size, can take more.
+- A custom reader that gives no location for a relative `href`, or for an `s3://` or `gs://` `href`, and reads it from a host. rashid takes it for a local file.
+
+A custom `data_reader_factory` needs a `stream_limited(node, href, limit)` method, as `FilesystemHttpReader` has. Without it, rashid cannot stop a read at the budget, and it reads no remote asset in full. The `stream` method must download nothing before rashid asks for the first chunk.
 
 ## Limit Data Checks to Local Assets
 

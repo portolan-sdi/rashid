@@ -17,8 +17,9 @@ from rashid_core._stac import (
 )
 from rashid_core.catalog import CatalogGraph, Node
 from rashid_core.data._results import DataDefect
-from rashid_core.data.reader import AssetReader
-from rashid_core.data.storage import check_bytes, expected_format
+from rashid_core.data.budget import check_within_budget
+from rashid_core.data.reader import AssetReader, plan_of
+from rashid_core.data.storage import expected_format
 from rashid_core.data.zarr import check_zarr
 from rashid_core.ids import DAT_COLUMN_DESCRIPTIONS, DAT_UNAVAILABLE
 from rashid_core.model import Severity, json_pointer
@@ -71,13 +72,21 @@ def check_asset(
 
     Appends to ``defects``, so a check that raises keeps the findings before it.
     """
+    plan = plan_of(reader)
     if is_zarr_store_asset(asset) and not is_source_asset(asset):
         # A prefix has no bytes of its own; read the zarr.json documents inside it.
+        if plan is not None:
+            plan.cut.discard(node.path)
         defects.extend(check_zarr(node, key=key, asset=asset, reader=reader))
+        if plan is not None and node.path in plan.cut:
+            plan.cut.remove(node.path)
+            plan.withheld.add((node.path, key))
         return
     media_type = asset.get("type")
     expected = expected_format(media_type) if isinstance(media_type, str) else None
-    defects.extend(check_bytes(key, asset=asset, expected=expected, node=node, reader=reader))
+    defects.extend(
+        check_within_budget(key, asset=asset, expected=expected, node=node, reader=reader)
+    )
     if expected == "parquet":
         # Metadata only: an unreachable file still gets this check.
         defects.extend(check_column_descriptions(node, key, asset))
