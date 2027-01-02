@@ -6,6 +6,7 @@ import tempfile
 from functools import partial
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote, unquote
 
 import pytest
 from hypothesis import given
@@ -40,7 +41,7 @@ class _Lossy(DirFetcher):
 
     def get(self, url: str) -> Fetched:
         answer = super().get(url)
-        lost = url.removeprefix(self.base) in self.unavailable
+        lost = unquote(url.removeprefix(self.base)) in self.unavailable
         return Fetched(status=503) if lost else answer
 
 
@@ -97,7 +98,7 @@ def test_a_partial_crawl_adds_no_error(
                 up = "../" * (inside.count("/") + 1)
                 link = {
                     "rel": "alternate",
-                    "href": f"{up}{LANGUAGE_DIR}/{inside}/collection.json",
+                    "href": f"{up}{LANGUAGE_DIR}/{quote(inside)}/collection.json",
                     "type": "application/json",
                 }
                 mutate_json(path / "collection.json", partial(_add_link, link))

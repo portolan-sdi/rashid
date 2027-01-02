@@ -58,13 +58,15 @@ Tests use the `unit`, `integration`, and `network` markers. Network tests check 
 
 ### Property tests
 
-`tests/property` uses [Hypothesis](https://hypothesis.readthedocs.io) to generate valid catalogs and check two properties:
+`tests/property` uses [Hypothesis](https://hypothesis.readthedocs.io) to generate valid catalogs and check two properties. The catalogs in `strategies.py` have up to two levels of sub-catalogs and names that need escapes in an href. Some have a root `self` link and absolute links under it.
 
 - `test_invariance.py`: a generated catalog has no findings, and still has none after changes the spec permits. These changes are the `MAY` forms in `permitted.py`, JSON key order and whitespace (RFC 8259), and asset keys (STAC 1.1.0).
-- `test_rules_fire.py`: each check ID appears in the report for a catalog its breaker built to violate it. Breakers register through `@breaks` in `registry.py`. A completeness test requires a breaker for every ID in `rashid_core.registry.CHECKS`, or a reason in `UNBREAKABLE`.
+- `test_rules_fire.py`: each check reports a catalog that its breaker built to violate it, and nowhere else. Breakers register through `@breaks` in `registry.py`, with the object path and JSON pointer of each finding they cause. The test compares the findings with those of the same catalog before the damage. `test_rules_fire_data_live.py` does this for the data and live checks. A completeness test requires a breaker for every ID in `rashid_core.registry.CHECKS`, or a reason in `UNBREAKABLE`.
 
-When you add a check, add its breaker. When you add a `MAY` form, add it to `permitted.FORMS`.
-The `HYPOTHESIS_PROFILE` environment variable selects a profile from `tests/conftest.py`: `default` runs 20 examples per test, and `ci` runs the same with derandomized examples.
+When you add a check, add its breaker and the sites of its findings. Only a fault of a whole host has no site (`None`), because rashid picks the file it reports on. When you add a `MAY` form, add it to `permitted.FORMS`.
+The `HYPOTHESIS_PROFILE` environment variable selects a profile from `tests/conftest.py`: `default` runs 20 examples per test, and `ci` runs the same with derandomized examples. `nightly` draws new random examples and runs ten times as many, also for a test that sets its own `max_examples`.
+
+`nightly-properties.yml` runs the `nightly` profile each night. A failure prints the smallest failing example and a `@reproduce_failure` line to paste above the test. The log also gives the seed of the run, which repeats all of it. Pin the example with `@example` when you fix the bug.
 
 ```bash
 HYPOTHESIS_PROFILE=ci uv run pytest -n 8 tests/property

@@ -1,0 +1,43 @@
+# The property tests with new random examples and ten times as many as a pull request runs.
+# It only notifies: a failure is a bug to fix on main, and no pull request waits for it.
+name: Nightly property tests
+
+on:
+  schedule:
+    - cron: "41 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  properties:
+    runs-on: >-
+      ${{
+        vars.RUNSON_ENABLED == 'true'
+        && format('runs-on={0}/runner=16cpu-linux-x64', github.run_id)
+        || 'ubuntu-latest'
+      }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+      - name: Install dependencies
+        run: |
+          uv python install 3.13
+          uv sync --locked --all-packages --all-extras
+      - name: Run the property tests
+        env:
+          HYPOTHESIS_PROFILE: nightly
+        # The run ID is the seed, so the printed command repeats the whole run.
+        run: |
+          echo "Repeat with: HYPOTHESIS_PROFILE=nightly uv run pytest tests/property --hypothesis-seed=$GITHUB_RUN_ID"
+          uv run pytest -n auto --no-cov tests/property --hypothesis-seed="$GITHUB_RUN_ID"

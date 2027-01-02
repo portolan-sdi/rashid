@@ -146,6 +146,13 @@ def language_tree(root: Path, tag: str = "ro") -> None:
     """
     target = root / LANGUAGE_DIR
     shutil.copytree(root, target, ignore=lambda d, _: [LANGUAGE_DIR] if Path(d) == root else [])
+    links = json.loads((root / "catalog.json").read_text(encoding="utf-8"))["links"]
+    for base in [
+        link["href"].removesuffix("catalog.json") for link in links if link["rel"] == "self"
+    ]:
+        for path in target.rglob("*.json"):
+            text = path.read_text(encoding="utf-8")
+            path.write_text(text.replace(f'"{base}', f'"{base}{LANGUAGE_DIR}/'), encoding="utf-8")
 
     def declare(data: dict[str, Any], code: str, other: str, href: str) -> None:
         _extend(data, LANGUAGE_URI)
