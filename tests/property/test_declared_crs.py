@@ -11,7 +11,7 @@ import pytest
 pytest.importorskip("pyarrow")
 pytest.importorskip("rasterio")
 
-from hypothesis import given
+from hypothesis import example, given
 from hypothesis import strategies as st
 from pyproj import CRS
 
@@ -76,6 +76,54 @@ def test_each_field_is_right_exactly_when_it_names_the_crs_of_the_file(
         root = parquet_item(Path(tmp), {field: declared_as(field, declared)}, epsg=actual)
         found = [f for f in _consistency(root) if f.json_pointer == f"/properties/{field}"]
         assert len(found) == (declared != actual)
+
+
+#: The EPSG code of each CRS of a file, or of its horizontal part when it has a height.
+_MEANINGS = {
+    "EPSG:4326": 4326,
+    "EPSG:4979": 4326,
+    "EPSG:9518": 4326,
+    "EPSG:4269": 4269,
+    "EPSG:28992": 28992,
+    "EPSG:7415": 28992,
+    "ESRI:102100": 3857,
+}
+_NAMES = {
+    "EPSG:4326": 4326,
+    "EPSG:4269": 4269,
+    "EPSG:3857": 3857,
+    "ESRI:102100": 3857,
+    "EPSG:28992": 28992,
+}
+
+
+def _named_as(field: str, name: str) -> Any:
+    """The CRS ``name`` as the value of one field of Projection v2."""
+    crs = CRS.from_user_input(name)
+    forms = {"proj:code": name, "proj:wkt2": crs.to_wkt(), "proj:projjson": crs.to_json_dict()}
+    return forms[field]
+
+
+@given(
+    actual=st.sampled_from(sorted(_MEANINGS)),
+    name=st.sampled_from(sorted(_NAMES)),
+    field=st.sampled_from(["proj:code", "proj:wkt2", "proj:projjson"]),
+)
+@example(actual="EPSG:4326", name="EPSG:3857", field="proj:code")
+@example(actual="EPSG:7415", name="EPSG:28992", field="proj:projjson")
+@example(actual="ESRI:102100", name="EPSG:3857", field="proj:wkt2")
+def test_a_name_is_right_exactly_when_it_means_the_crs_of_the_file(
+    actual: str, name: str, field: str
+) -> None:
+    """One CRS can have several names, such as ESRI:102100 and EPSG:3857."""
+    definition = CRS.from_user_input(actual).to_json_dict()
+    with TemporaryDirectory() as tmp:
+        claim = {field: _named_as(field, name)}
+        root = parquet_item(Path(tmp), claim, geo_column={"crs": definition})
+        messages = [finding.message for finding in _consistency(root)]
+    assert len([text for text in messages if f" declares {field} " in text]) == (
+        _NAMES[name] != _MEANINGS[actual]
+    )
 
 
 @given(

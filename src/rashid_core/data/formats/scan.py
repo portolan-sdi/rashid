@@ -37,6 +37,7 @@ from rashid_core.data.formats.geoparquet import (
     _native_primary,
     _primary_entry,
     _resolve_native_crs,
+    distinct_values,
     geo_metadata,
 )
 from rashid_core.data.formats.spatial import (
@@ -496,21 +497,9 @@ def _batches(files: AssetFiles, parquet: Any, name: str) -> Iterator[tuple[int, 
 
 
 def _batch(values: Any, encoding: str) -> _Batch:
-    array = values.combine_chunks()
-    if isinstance(array, pa.ChunkedArray):
-        array = pa.concat_arrays(array.chunks)
-    if isinstance(array, pa.ExtensionArray):
-        array = array.storage
-    index = None
-    if pa.types.is_dictionary(array.type):
-        # Many rows can share one large geometry, so only the different ones are decoded.
-        codes = array.indices.fill_null(-1).to_numpy(zero_copy_only=False)
-        used, index = np.unique(codes, return_inverse=True)
-        if used.size and used[0] < 0:
-            used, index = used[1:], index - 1
-        array = array.dictionary.take(pa.array(used))
+    array, index = distinct_values(values)
     if _is_binary(array.type):
-        return _wkb_batch(array, np.arange(len(array)) if index is None else index)
+        return _wkb_batch(array, index)
     return _arrow_batch(array, encoding)
 
 
